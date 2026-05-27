@@ -446,6 +446,51 @@ for linux_user in "${!USER_SEEN[@]}"; do
     log_info "Wrote ${total} managed key(s) to ${auth_keys}"
 done
 
+# ---------------------------------------------------------------------------
+# Prune orphaned managed blocks
+#
+# If a Linux user that previously had a managed block is no longer present
+# in the config at all, the main loop above never visits them and their old
+# (now unauthorised) keys would persist. Scan known authorized_keys
+# locations and strip the managed block from any file whose owner is no
+# longer in USER_SEEN.
+# ---------------------------------------------------------------------------
+shopt -s nullglob
+for auth_keys in /home/*/.ssh/authorized_keys /root/.ssh/authorized_keys; do
+    [[ -f "${auth_keys}" ]] || continue
+    grep -qF "${MARKER_BEGIN}" "${auth_keys}" || continue
+
+    # Derive the owning Linux user from the path.
+    if [[ "${auth_keys}" == /root/* ]]; then
+        linux_user="root"
+    else
+        # /home/<user>/.ssh/authorized_keys
+        linux_user="${auth_keys#/home/}"
+        linux_user="${linux_user%%/*}"
+    fi
+
+    # Still in the config — main loop already handled (or deliberately
+    # skipped due to a transient failure).
+    [[ -n "${USER_SEEN[${linux_user}]:-}" ]] && continue
+
+    if [[ "${DRY_RUN}" == true ]]; then
+        log_info "[dry-run] Would remove orphaned managed block from ${auth_keys} (no mapping for ${linux_user})."
+        continue
+    fi
+
+    TEMP_FILE="$(mktemp)"
+    sed "/${MARKER_BEGIN}/,/${MARKER_END}/d" "${auth_keys}" > "${TEMP_FILE}"
+    # Tidy trailing blank lines left behind by the deletion.
+    sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' "${TEMP_FILE}" 2>/dev/null || true
+
+    mv "${TEMP_FILE}" "${auth_keys}"
+    chmod 600 "${auth_keys}"
+    chown "${linux_user}:${linux_user}" "${auth_keys}" 2>/dev/null || true
+
+    log_info "Removed orphaned managed block from ${auth_keys} (no mapping for ${linux_user})."
+done
+shopt -u nullglob
+
 if [[ "${DRY_RUN}" == true ]]; then
     log_info "Dry-run complete. No files were modified."
 else
