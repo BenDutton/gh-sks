@@ -412,6 +412,19 @@ for linux_user in "${!USER_SEEN[@]}"; do
 
     managed_keys="${USER_KEYS[${linux_user}]:-}"
     user_home="$(getent passwd "${linux_user}" | cut -d: -f6)"
+
+    # Guard against accounts with no/empty home dir (some service accounts).
+    # Without this, ssh_dir would become "/.ssh" and we'd clobber the
+    # filesystem root.
+    if [[ -z "${user_home}" ]]; then
+        log_warn "Skipping ${linux_user}: no home directory in passwd entry."
+        continue
+    fi
+    if [[ ! -d "${user_home}" ]]; then
+        log_warn "Skipping ${linux_user}: home directory '${user_home}' does not exist."
+        continue
+    fi
+
     ssh_dir="${user_home}/.ssh"
     auth_keys="${ssh_dir}/authorized_keys"
 
