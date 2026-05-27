@@ -275,9 +275,54 @@ fi
 log_info "Found ${#LINES[@]} mapping(s) to sync."
 
 # ---------------------------------------------------------------------------
-# Fetch keys from GitHub and group by Linux user
+# Fetch a GitHub user's keys, distinguishing transient failures from a
+# confirmed empty key set.
+#
+# Echoes the key body (possibly empty) on stdout and returns:
+#   0 — success (HTTP 200, body may be empty)
+#   1 — confirmed "no such user" (HTTP 404); treat as zero keys
+#   2 — transient failure (network error, timeout, 5xx, rate limit, etc.)
+# ---------------------------------------------------------------------------
+fetch_github_keys() {
+    local user="$1"
+    local url="${GITHUB_API_URL}/${user}.keys"
+    local tmp http
+    tmp="$(mktemp)"
+    # Capture body to tmp, status code to stdout. --fail is intentionally
+    # omitted so 404s come back as a real status code instead of exit 22.
+    http="$(curl -sSL --max-time 10 -o "${tmp}" -w '%{http_code}' "${url}" 2>/dev/null || true)"
+    case "${http}" in
+        200)
+            cat "${tmp}"
+            rm -f "${tmp}"
+            return 0
+            ;;
+        404)
+            rm -f "${tmp}"
+            return 1
+            ;;
+        *)
+            rm -f "${tmp}"
+            return 2
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Fetch keys from GitHub and group by Linux user.
+#
+# USER_KEYS[user]    — accumulated, annotated key lines (may be empty string
+#                      when GitHub confirmed zero keys for every mapping;
+#                      that empty value is still meaningful and triggers a
+#                      rewrite that clears the managed block).
+# USER_FAILED[user]  — set to 1 if ANY mapping for this user hit a transient
+#                      failure. Such users are skipped at write time so we
+#                      never lock them out by erasing keys we just failed to
+#                      re-fetch.
 # ---------------------------------------------------------------------------
 declare -A USER_KEYS
+declare -A USER_FAILED
+declare -A USER_SEEN
 
 for line in "${LINES[@]}"; do
     # Parse: <linux_user> <github_username>
@@ -297,41 +342,60 @@ for line in "${LINES[@]}"; do
         continue
     fi
 
+    USER_SEEN["${linux_user}"]=1
+    # Ensure an entry exists so an all-empty result still triggers a rewrite
+    # (this is what clears revoked keys from the managed block).
+    USER_KEYS["${linux_user}"]="${USER_KEYS[${linux_user}]:-}"
+
     url="${GITHUB_API_URL}/${github_user}.keys"
     log_info "Fetching keys for github:${github_user} -> ${linux_user} from ${url}"
 
-    keys="$(curl -fsSL --max-time 10 "${url}" 2>/dev/null || true)"
+    keys="$(fetch_github_keys "${github_user}")"
+    fetch_rc=$?
 
-    if [[ -z "${keys}" ]]; then
-        log_warn "No keys returned for github user '${github_user}' — skipping."
-        continue
-    fi
-
-    key_count="$(echo "${keys}" | wc -l | xargs)"
-    log_info "  -> Retrieved ${key_count} key(s) for github:${github_user}"
-
-    # Annotate and accumulate keys per linux user
-    while IFS= read -r key; do
-        [[ -z "${key}" ]] && continue
-        USER_KEYS["${linux_user}"]+="${key} github:${github_user}"$'\n'
-    done <<< "${keys}"
+    case "${fetch_rc}" in
+        0)
+            if [[ -z "${keys}" ]]; then
+                log_warn "  -> github:${github_user} has zero public keys (confirmed); their entries will be removed."
+                continue
+            fi
+            key_count="$(printf '%s' "${keys}" | grep -c '^' || true)"
+            log_info "  -> Retrieved ${key_count} key(s) for github:${github_user}"
+            while IFS= read -r key; do
+                [[ -z "${key}" ]] && continue
+                USER_KEYS["${linux_user}"]+="${key} github:${github_user}"$'\n'
+            done <<< "${keys}"
+            ;;
+        1)
+            log_warn "  -> github:${github_user} does not exist (HTTP 404); their entries will be removed."
+            ;;
+        2)
+            log_error "  -> Transient failure fetching keys for github:${github_user}; ${linux_user}'s authorized_keys will be left unchanged this run."
+            USER_FAILED["${linux_user}"]=1
+            ;;
+    esac
 done
 
-if [[ ${#USER_KEYS[@]} -eq 0 ]]; then
-    log_warn "No keys were retrieved from GitHub. No authorized_keys files will be modified."
+if [[ ${#USER_SEEN[@]} -eq 0 ]]; then
+    log_warn "No usable mappings found. No authorized_keys files will be modified."
     exit 0
 fi
 
 # ---------------------------------------------------------------------------
 # Update each Linux user's authorized_keys
 # ---------------------------------------------------------------------------
-for linux_user in "${!USER_KEYS[@]}"; do
-    managed_keys="${USER_KEYS[${linux_user}]}"
+for linux_user in "${!USER_SEEN[@]}"; do
+    if [[ -n "${USER_FAILED[${linux_user}]:-}" ]]; then
+        log_warn "Skipping ${linux_user}: at least one key fetch failed this run (existing keys preserved)."
+        continue
+    fi
+
+    managed_keys="${USER_KEYS[${linux_user}]:-}"
     user_home="$(getent passwd "${linux_user}" | cut -d: -f6)"
     ssh_dir="${user_home}/.ssh"
     auth_keys="${ssh_dir}/authorized_keys"
 
-    total="$(echo -n "${managed_keys}" | grep -c '^' || true)"
+    total="$(printf '%s' "${managed_keys}" | grep -c '^' || true)"
 
     # -- dry-run: print what would be written and move on ----------------
     if [[ "${DRY_RUN}" == true ]]; then
