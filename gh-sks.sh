@@ -263,6 +263,26 @@ if ! command -v curl &>/dev/null; then
 fi
 
 # ---------------------------------------------------------------------------
+# Concurrency lock
+#
+# Prevent overlapping sync runs (e.g. the systemd timer firing while an
+# admin runs `sudo gh-sks` manually) from racing on authorized_keys.
+# Skipped in dry-run mode, which is read-only and may be invoked unprivileged.
+# ---------------------------------------------------------------------------
+if [[ "${DRY_RUN}" == false ]]; then
+    if command -v flock &>/dev/null; then
+        LOCK_FILE="/var/lock/gh-sks.lock"
+        exec 9>"${LOCK_FILE}"
+        if ! flock -n 9; then
+            log_warn "Another gh-sks run is already in progress (lock: ${LOCK_FILE}). Exiting."
+            exit 0
+        fi
+    else
+        log_warn "flock not available — concurrent runs are not protected against."
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # Read config (skip blanks and comments)
 # ---------------------------------------------------------------------------
 mapfile -t LINES < <(grep -vE '^\s*(#|$)' "${CONFIG_FILE}")
