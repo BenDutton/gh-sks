@@ -237,8 +237,31 @@ func TestWithheldLines(t *testing.T) {
 	if err != nil || !ok || got != e {
 		t.Errorf("ParseLine = %+v, %v, %v; want %+v", got, ok, err, e)
 	}
-	data := []byte(line + "\nssh-rsa OK github:x\n#gh-sks-withheld ssh-rsa W github:y expires=2099-01-01T00:00:00Z\n")
-	if out := string(Active(data, time.Now())); out != "ssh-rsa OK github:x\n" {
-		t.Errorf("Active = %q, want withheld lines dropped", out)
+}
+
+func TestActiveReevaluatesWithheldLines(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	restricted := `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n"
+	open := "#gh-sks-withheld ssh-ed25519 K comment github:shared expires=2025-06-30T15:00:00Z\n"
+	other := "ssh-rsa OK github:x\n"
+	for _, tc := range []struct {
+		name string
+		data string
+		now  time.Time
+		want string
+	}{
+		{"conflict still live", restricted + open + other, exp.Add(-time.Second), other},
+		{"conflicting grant expired", restricted + open + other, exp, `from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n" + other},
+		{"conflicting grant revoked", other + open, exp.Add(-time.Second), other + "ssh-ed25519 K comment github:shared expires=2025-06-30T15:00:00Z\n"},
+		{"same restriction twice", restricted + `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:twin` + "\n", exp,
+			`from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n" + `from="10.8.0.0/16" ssh-ed25519 K github:twin` + "\n"},
+		{"three restrictions, one expired", restricted + open + `#gh-sks-withheld from="10.9.0.0/16" ssh-ed25519 K github:z` + "\n", exp, ""},
+		{"damaged conflicting line still counts as gone", restricted + `#gh-sks-withheld from="bad" ssh-ed25519 K github:z` + "\n", exp,
+			`from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n"},
+		{"untagged withheld line", "#gh-sks-withheld ssh-ed25519 K\n" + other, exp, other},
+	} {
+		if got := string(Active([]byte(tc.data), tc.now)); got != tc.want {
+			t.Errorf("%s: Active = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

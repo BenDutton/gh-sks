@@ -378,7 +378,7 @@ func markConflicts(entries []keycache.Entry, l *slog.Logger) {
 	byKey := map[string]*seen{}
 	var order []string
 	for _, e := range entries {
-		id := keyID(e.Key)
+		id := keycache.KeyID(e.Key)
 		s := byKey[id]
 		if s == nil {
 			s = &seen{}
@@ -409,18 +409,8 @@ func markConflicts(entries []keycache.Entry, l *slog.Logger) {
 			"key", fingerprint(id), "github_users", strings.Join(s.ghUsers, ","), "from", strings.Join(from, " | "))
 	}
 	for i := range entries {
-		entries[i].Withheld = byKey[keyID(entries[i].Key)].conflict
+		entries[i].Withheld = byKey[keycache.KeyID(entries[i].Key)].conflict
 	}
-}
-
-// keyID identifies a public key by its type and base64 blob, ignoring any
-// comment, so the same key from different GitHub users compares equal.
-func keyID(key string) string {
-	f := strings.Fields(key)
-	if len(f) > 2 {
-		f = f[:2]
-	}
-	return strings.Join(f, " ")
 }
 
 // fingerprint formats a key ID like ssh-keygen -l does, falling back to the

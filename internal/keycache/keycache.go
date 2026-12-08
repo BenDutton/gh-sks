@@ -116,24 +116,65 @@ func ParseLine(line string) (e Entry, ok bool, err error) {
 // now. Lines whose expiration has passed, or whose expiration or source
 // address restriction cannot be parsed, are dropped, so expiry is enforced
 // at login without contacting GitHub or waiting for the next sync and a
-// damaged restriction never turns into unrestricted access. Withheld lines
-// are dropped too.
+// damaged restriction never turns into unrestricted access.
+//
+// Withheld lines are dropped while their key still has unexpired lines
+// with different source restrictions. Once only one restriction is left
+// for the key, because the conflicting grant expired or 'gh-sks remove'
+// revoked it, they are served again without the withheld marker, so the
+// remaining grant does not wait for the next sync.
 func Active(data []byte, now time.Time) []byte {
+	type line struct {
+		text  string
+		entry Entry
+		ok    bool
+	}
+	var live []line
+	restrictions := map[string][]string{} // key ID -> distinct From values
+	for _, text := range strings.SplitAfter(string(data), "\n") {
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		e, ok, err := ParseLine(text)
+		if err != nil || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
+			continue
+		}
+		if e.Withheld && !ok {
+			continue
+		}
+		if ok {
+			id := KeyID(e.Key)
+			if !slices.Contains(restrictions[id], e.From) {
+				restrictions[id] = append(restrictions[id], e.From)
+			}
+		}
+		live = append(live, line{text, e, ok})
+	}
 	var out []byte
-	for _, line := range strings.SplitAfter(string(data), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
+	for _, l := range live {
+		text := l.text
+		if l.entry.Withheld {
+			if len(restrictions[KeyID(l.entry.Key)]) != 1 {
+				continue
+			}
+			text = strings.TrimPrefix(strings.TrimLeft(text, " \t"), withheldPrefix)
 		}
-		e, _, err := ParseLine(line)
-		if err != nil || e.Withheld || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
-			continue
-		}
-		out = append(out, line...)
-		if !strings.HasSuffix(line, "\n") {
+		out = append(out, text...)
+		if !strings.HasSuffix(text, "\n") {
 			out = append(out, '\n')
 		}
 	}
 	return out
+}
+
+// KeyID identifies a public key by its type and base64 blob, ignoring any
+// comment, so the same key from different GitHub users compares equal.
+func KeyID(key string) string {
+	f := strings.Fields(key)
+	if len(f) > 2 {
+		f = f[:2]
+	}
+	return strings.Join(f, " ")
 }
 
 // Cache is a directory with one file per Linux user.
