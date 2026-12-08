@@ -38,12 +38,17 @@ type Options struct {
 	SettingsPath string
 	Cache        keycache.Cache
 	LockPath     string // ignored in dry-run mode
-	DryRun       bool
-	Fetcher      Fetcher
-	Logger       *slog.Logger
-	Out          io.Writer // dry-run key listings
-	Concurrency  int
-	Now          func() time.Time // defaults to time.Now
+	// CacheLockPath, when set, serialises cache writes with Remove. The
+	// sync holds it only while committing, after keys have been fetched,
+	// and re-reads the config under it so a mapping removed mid-sync is
+	// never written back. Ignored in dry-run mode.
+	CacheLockPath string
+	DryRun        bool
+	Fetcher       Fetcher
+	Logger        *slog.Logger
+	Out           io.Writer // dry-run key listings
+	Concurrency   int
+	Now           func() time.Time // defaults to time.Now
 }
 
 func (o Options) now() time.Time {
@@ -109,41 +114,48 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	// Drop expired grants before fetching so they never reach the cache.
-	// When a pair is listed more than once, the latest expiration wins and a
-	// non-expiring line wins over any expiring one.
 	now := opts.now()
-	type pair struct{ linux, gh string }
-	expiry := map[pair]time.Time{}
-	var active []config.Mapping
-	for _, m := range cfg.Mappings {
-		if m.Expired(now) {
-			log.Info("Skipping expired mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expired", config.FormatExpiry(m.Expires))
-			continue
-		}
-		p := pair{m.LinuxUser, m.GitHubUser}
-		cur, dup := expiry[p]
-		switch {
-		case !dup:
-			active = append(active, m)
-			expiry[p] = m.Expires
-		case cur.IsZero():
-		case m.Expires.IsZero() || m.Expires.After(cur):
-			expiry[p] = m.Expires
-		}
-	}
+	active, expiry := activeMappings(cfg.Mappings, now, log)
 
 	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency)
 
-	var errs []error
-	for _, gh := range slices.Sorted(maps.Keys(results)) {
-		if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
-			errs = append(errs, fmt.Errorf("github %s: %w", gh, err))
+	if !opts.DryRun && opts.CacheLockPath != "" {
+		unlock, err := waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
+		if err != nil {
+			return err
 		}
+		defer unlock()
+		// The config may have changed while keys were being fetched. Commit
+		// only what it says now, so a concurrent 'gh-sks remove' cannot be
+		// undone and a changed expiration is honoured. Pairs whose GitHub
+		// user was not fetched by this run are picked up by the next sync.
+		latest, err := config.Load(opts.ConfigPath)
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("config file not found: %s", opts.ConfigPath)
+		}
+		if err != nil {
+			return fmt.Errorf("reading config: %w", err)
+		}
+		cfg = latest // max_stale is resolved from the config being committed
+		active, expiry = activeMappings(latest.Mappings, now, nil)
+		active = slices.DeleteFunc(active, func(m config.Mapping) bool {
+			_, ok := results[m.GitHubUser]
+			return !ok
+		})
 	}
 
 	userMappings := map[string][]string{}
+	fetched := map[string]bool{}
 	for _, m := range active {
+		fetched[m.GitHubUser] = true
 		userMappings[m.LinuxUser] = append(userMappings[m.LinuxUser], m.GitHubUser)
+	}
+
+	var errs []error
+	for _, gh := range slices.Sorted(maps.Keys(fetched)) {
+		if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("github %s: %w", gh, err))
+		}
 	}
 
 	var updated, unchanged, removed, failed int
@@ -296,6 +308,36 @@ func Run(ctx context.Context, opts Options) error {
 		log.Info("Sync complete", "updated", updated, "unchanged", unchanged, "removed", removed, "failed", failed)
 	}
 	return errors.Join(errs...)
+}
+
+type pair struct{ linux, gh string }
+
+// activeMappings drops expired grants and repeated pairs, returning each
+// remaining pair once with its effective expiration. When a pair is listed
+// more than once, the latest expiration wins and a non-expiring line wins
+// over any expiring one. Skipped grants are logged when log is non-nil.
+func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]config.Mapping, map[pair]time.Time) {
+	expiry := map[pair]time.Time{}
+	var active []config.Mapping
+	for _, m := range ms {
+		if m.Expired(now) {
+			if log != nil {
+				log.Info("Skipping expired mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expired", config.FormatExpiry(m.Expires))
+			}
+			continue
+		}
+		p := pair{m.LinuxUser, m.GitHubUser}
+		cur, dup := expiry[p]
+		switch {
+		case !dup:
+			active = append(active, m)
+			expiry[p] = m.Expires
+		case cur.IsZero():
+		case m.Expires.IsZero() || m.Expires.After(cur):
+			expiry[p] = m.Expires
+		}
+	}
+	return active, expiry
 }
 
 func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {

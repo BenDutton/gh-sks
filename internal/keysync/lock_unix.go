@@ -3,17 +3,24 @@
 package keysync
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"syscall"
+	"time"
 )
 
-// acquireLock takes an exclusive, non-blocking flock. The file is opened
-// read-only with O_NOFOLLOW so a lock file created by root stays usable by
-// the service user and cannot be redirected via a symlink.
-func acquireLock(path string, uid, gid int) (func(), error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY|syscall.O_NOFOLLOW, 0o644)
+// lockPollInterval is how often waitLock retries a contended lock.
+const lockPollInterval = 20 * time.Millisecond
+
+// openLockFile opens (creating if needed) a lock file. It is opened read-only
+// with O_NOFOLLOW so a lock file created by root stays usable by the service
+// user and cannot be redirected via a symlink. O_NONBLOCK keeps a FIFO
+// planted at path from blocking the open, so the regular-file check below
+// can reject it; it does not affect flock.
+func openLockFile(path string, uid, gid int) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("opening lock file: %w", err)
 	}
@@ -29,6 +36,22 @@ func acquireLock(path string, uid, gid int) (func(), error) {
 	if uid >= 0 && gid >= 0 {
 		_ = f.Chown(uid, gid)
 	}
+	return f, nil
+}
+
+func unlocker(f *os.File) func() {
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}
+}
+
+// acquireLock takes an exclusive, non-blocking flock.
+func acquireLock(path string, uid, gid int) (func(), error) {
+	f, err := openLockFile(path, uid, gid)
+	if err != nil {
+		return nil, err
+	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
@@ -36,8 +59,29 @@ func acquireLock(path string, uid, gid int) (func(), error) {
 		}
 		return nil, fmt.Errorf("locking %s: %w", path, err)
 	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		f.Close()
-	}, nil
+	return unlocker(f), nil
+}
+
+// waitLock takes an exclusive flock, waiting until it is free or ctx is done.
+func waitLock(ctx context.Context, path string, uid, gid int) (func(), error) {
+	f, err := openLockFile(path, uid, gid)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return unlocker(f), nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			f.Close()
+			return nil, fmt.Errorf("locking %s: %w", path, err)
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, fmt.Errorf("waiting for lock %s: %w", path, ctx.Err())
+		case <-time.After(lockPollInterval):
+		}
+	}
 }

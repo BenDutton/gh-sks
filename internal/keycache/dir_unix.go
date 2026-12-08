@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"syscall"
 )
 
@@ -20,4 +21,27 @@ func checkDir(dir string) error {
 	}
 	_ = syscall.Close(fd)
 	return nil
+}
+
+// openEntry opens a cache entry for reading without following a symlink and
+// rejects anything that is not a regular file, so a planted link or FIFO can
+// never make a reader disclose or block on another file.
+func openEntry(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("cache entry %s is a symlink: %w", path, ErrNotRegular)
+		}
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("cache entry %s: %w", path, ErrNotRegular)
+	}
+	return f, nil
 }
