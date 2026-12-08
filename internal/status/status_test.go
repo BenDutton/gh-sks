@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -461,4 +463,81 @@ func TestPartiallyMissingCachedKeys(t *testing.T) {
 			t.Errorf("%s status = %q, want %q", m.LinuxUser, m.Status, want)
 		}
 	}
+}
+
+// holdSyncLock takes the sync lock exclusively the way a running sync does.
+func holdSyncLock(t *testing.T, path string) (release func()) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			f.Close()
+		})
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// partialFixture has history recording 2 keys but only 1 cached, which is
+// what status could see mid-way through a sync that shrinks the key set.
+func partialFixture(t *testing.T) *fixture {
+	f := newFixture(t, "alice octocat\n")
+	f.opts.Paths.LockFile = filepath.Join(t.TempDir(), "sync.lock")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 2)}))
+	return f
+}
+
+func TestStatusWaitsForRunningSync(t *testing.T) {
+	f := partialFixture(t)
+	f.opts.LockWait = 5 * time.Second
+	release := holdSyncLock(t, f.opts.Paths.LockFile)
+	time.AfterFunc(200*time.Millisecond, release)
+
+	start := time.Now()
+	r := Check(context.Background(), f.opts)
+	if waited := time.Since(start); waited < 150*time.Millisecond {
+		t.Errorf("status returned after %v without waiting for the sync lock", waited)
+	}
+	if len(r.Unchecked) != 0 {
+		t.Errorf("Unchecked = %q, want none once the sync finished", r.Unchecked)
+	}
+	assertProblem(t, r, "only 1 of 2 key(s)")
+}
+
+func TestStatusSkipsKeyComparisonDuringLongSync(t *testing.T) {
+	f := partialFixture(t)
+	f.opts.LockWait = 50 * time.Millisecond
+	holdSyncLock(t, f.opts.Paths.LockFile)
+
+	r := Check(context.Background(), f.opts)
+	if !r.Healthy() {
+		t.Errorf("mid-sync snapshot reported as problems: %q", r.Problems)
+	}
+	if len(r.Unchecked) != 1 || !strings.Contains(r.Unchecked[0], "A sync was still running") {
+		t.Errorf("Unchecked = %q, want a sync-in-progress note", r.Unchecked)
+	}
+	if m := findMapping(t, r, "octocat"); m.Status != "ok" || m.CachedKeys != 1 {
+		t.Errorf("mapping = %+v", m)
+	}
+}
+
+func TestStatusWithoutLockFile(t *testing.T) {
+	f := partialFixture(t) // lock file path set but never created
+	r := Check(context.Background(), f.opts)
+	if len(r.Unchecked) != 0 {
+		t.Errorf("Unchecked = %q", r.Unchecked)
+	}
+	if _, err := os.Stat(f.opts.Paths.LockFile); err == nil {
+		t.Error("status created the sync lock file")
+	}
+	assertProblem(t, r, "only 1 of 2 key(s)")
 }

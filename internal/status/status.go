@@ -49,7 +49,13 @@ type Options struct {
 	// Uptime returns time elapsed on CLOCK_MONOTONIC, which systemd uses
 	// for the timer's OnBootSec/OnUnitActiveSec deadlines.
 	Uptime func() (time.Duration, error)
+	// LockWait is how long to wait for a running sync to finish before
+	// reading its state and caches. Defaults to DefaultLockWait.
+	LockWait time.Duration
 }
+
+// DefaultLockWait bounds how long status waits for an in-progress sync.
+const DefaultLockWait = 15 * time.Second
 
 // Mapping is the status of one configured mapping.
 type Mapping struct {
@@ -117,10 +123,24 @@ func Check(ctx context.Context, opts Options) *Report {
 		}
 	}
 
+	if opts.LockWait <= 0 {
+		opts.LockWait = DefaultLockWait
+	}
+
 	r := &Report{Now: opts.Now(), StateFile: opts.Paths.StateFile}
 	mappings := r.checkConfig(opts)
+
+	// Sync rewrites the caches and then the state file while holding the
+	// sync lock exclusively. Hold it shared while reading both so they
+	// describe the same run.
+	release, consistent := sharedSyncLock(ctx, opts.Paths.LockFile, opts.LockWait)
+	if !consistent {
+		r.unchecked("A sync was still running after %s; cached key counts were not compared with the last fetch", opts.LockWait)
+	}
 	st := r.checkState(opts)
-	r.checkMappings(opts, mappings, st)
+	r.checkMappings(opts, mappings, st, consistent)
+	release()
+
 	r.checkTimer(ctx, opts)
 	r.checkSSHD(ctx, opts, mappings)
 	return r
@@ -194,7 +214,10 @@ func (r *Report) checkState(opts Options) *syncstate.State {
 	return st
 }
 
-func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *syncstate.State) {
+// checkMappings compares each mapping's cache with its fetch history. When
+// consistent is false a sync may be mid-way through updating the cache, so
+// cached key counts are not compared with the last fetch.
+func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *syncstate.State, consistent bool) {
 	cache := keycache.Cache{Dir: opts.Paths.CacheDir, UID: -1, GID: -1}
 	type cached struct {
 		byUser map[string]int // keys that still authorize logins
@@ -268,6 +291,7 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			// keys means some keys cannot authenticate (a failed cache write,
 			// a hand-edited cache, or a mapping added since).
 			switch {
+			case !consistent:
 			case ms.CachedKeys == 0:
 				ms.Status = "missing keys"
 				r.problem("%s: %d key(s) on GitHub but none cached; run 'sudo gh-sks sync'", label, u.Keys)
