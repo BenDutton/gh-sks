@@ -306,7 +306,7 @@ func (in *Installer) Install(ctx context.Context, self string) error {
 	if err := in.installBinary(self); err != nil {
 		return err
 	}
-	if err := in.ensureConfig(); err != nil {
+	if err := in.ensureConfig(uid, gid); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(p.StateDir), 0o755); err != nil {
@@ -404,7 +404,7 @@ func (in *Installer) installBinary(self string) error {
 	return nil
 }
 
-func (in *Installer) ensureConfig() error {
+func (in *Installer) ensureConfig(uid, gid int) error {
 	p := in.Paths
 	if err := os.MkdirAll(p.ConfigDir, 0o755); err != nil {
 		return err
@@ -412,15 +412,81 @@ func (in *Installer) ensureConfig() error {
 	if err := os.Chmod(p.ConfigDir, 0o755); err != nil {
 		return err
 	}
-	if _, err := os.Stat(p.ConfigFile); err == nil {
+	f, err := os.OpenFile(p.ConfigFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err == nil {
+		defer f.Close()
+		if err := in.ensureConfigReadable(f, uid, gid, (*os.File).Chown); err != nil {
+			return err
+		}
 		in.Log.Info("Keeping existing config", "path", p.ConfigFile)
 		return nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("opening config %s: %w", p.ConfigFile, err)
 	}
 	if err := atomicfile.Write(p.ConfigFile, []byte(configTemplate), 0o644, -1, -1, nil); err != nil {
 		return err
 	}
 	in.Log.Info("Created config", "path", p.ConfigFile)
 	return nil
+}
+
+// ensureConfigReadable ensures an existing config file can be read by the
+// service user (uid, gid) without making it world-readable. For example, a v1
+// config owned by root:root with mode 0600 is updated to root:gh-sks 0640.
+func (in *Installer) ensureConfigReadable(f *os.File, uid, gid int, chown atomicfile.ChownFunc) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stating config %s: %w", f.Name(), err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("config %s is not a regular file", f.Name())
+	}
+	if uid < 0 || gid < 0 {
+		return nil
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	perm := fi.Mode().Perm()
+	switch {
+	case st.Uid == uint32(uid):
+		if perm&0o400 != 0 {
+			return nil
+		}
+		newPerm := perm | 0o400
+		if err := f.Chmod(newPerm); err != nil {
+			return fmt.Errorf("updating permissions on %s for %s: %w", f.Name(), ServiceUser, err)
+		}
+		in.Log.Info("Updated config permissions for service user", "path", f.Name(), "user", ServiceUser, "mode", fmt.Sprintf("%04o", newPerm))
+		return nil
+	case st.Gid == uint32(gid):
+		if perm&0o040 != 0 {
+			return nil
+		}
+		newPerm := perm | 0o040
+		if err := f.Chmod(newPerm); err != nil {
+			return fmt.Errorf("updating permissions on %s for %s: %w", f.Name(), ServiceUser, err)
+		}
+		in.Log.Info("Updated config permissions for service user", "path", f.Name(), "user", ServiceUser, "mode", fmt.Sprintf("%04o", newPerm))
+		return nil
+	default:
+		if perm&0o004 != 0 {
+			return nil
+		}
+		if chown != nil {
+			if err := chown(f, int(st.Uid), gid); err != nil {
+				return fmt.Errorf("updating group ownership on %s for %s: %w", f.Name(), ServiceUser, err)
+			}
+		}
+		newPerm := perm | 0o040
+		if err := f.Chmod(newPerm); err != nil {
+			return fmt.Errorf("updating permissions on %s for %s: %w", f.Name(), ServiceUser, err)
+		}
+		in.Log.Info("Updated config permissions for service user", "path", f.Name(), "user", ServiceUser, "mode", fmt.Sprintf("%04o", newPerm))
+		return nil
+	}
 }
 
 func (in *Installer) installUnits(ctx context.Context) error {

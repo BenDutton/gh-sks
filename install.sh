@@ -34,7 +34,9 @@ TMP="$(mktemp -d)"
 STAGE=""
 cleanup() {
     rm -rf "$TMP"
-    [ -n "$STAGE" ] && rm -f "$STAGE"
+    if [ -n "$STAGE" ]; then
+        rm -f "$STAGE"
+    fi
 }
 trap cleanup EXIT
 

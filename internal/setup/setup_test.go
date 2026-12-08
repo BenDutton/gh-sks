@@ -399,6 +399,183 @@ func TestUninstallFailsSafelyWhenLegacyLockHeld(t *testing.T) {
 	}
 }
 
+func TestEnsureConfigReadableMakes0600ReadableByServiceUser(t *testing.T) {
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, "github_authorized_users")
+	const wantBody = "alice octocat\n"
+	if err := os.WriteFile(cfgPath, []byte(wantBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.OpenFile(cfgPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := fi.Sys().(*syscall.Stat_t)
+	svcUID := int(st.Uid) + 100
+	svcGID := int(st.Gid) + 100
+
+	var chownCalled bool
+	var gotUID, gotGID int
+	stubChown := func(_ *os.File, uid, gid int) error {
+		chownCalled = true
+		gotUID, gotGID = uid, gid
+		return nil
+	}
+
+	in := &Installer{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if err := in.ensureConfigReadable(f, svcUID, svcGID, stubChown); err != nil {
+		t.Fatalf("ensureConfigReadable() err = %v", err)
+	}
+
+	if !chownCalled {
+		t.Fatal("expected chown to be called for unreadable 0600 config")
+	}
+	if gotUID != int(st.Uid) || gotGID != svcGID {
+		t.Errorf("chown called with (%d, %d), want (%d, %d)", gotUID, gotGID, st.Uid, svcGID)
+	}
+	after, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := after.Mode().Perm(); perm != 0o640 {
+		t.Errorf("mode = %04o, want 0640", perm)
+	}
+	if got, _ := os.ReadFile(cfgPath); string(got) != wantBody {
+		t.Errorf("config contents = %q, want %q", got, wantBody)
+	}
+}
+
+func TestEnsureConfigReadablePreservesAlreadyReadableConfigs(t *testing.T) {
+	in := &Installer{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	tests := []struct {
+		name    string
+		mode    os.FileMode
+		sameUID bool
+		sameGID bool
+	}{
+		{"world-readable 0644", 0o644, false, false},
+		{"group-readable 0640", 0o640, false, true},
+		{"owner-readable 0600", 0o600, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "github_authorized_users")
+			if err := os.WriteFile(cfgPath, []byte("alice octocat\n"), tt.mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(cfgPath, tt.mode); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(cfgPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+
+			fi, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := fi.Sys().(*syscall.Stat_t)
+			uid := int(st.Uid) + 100
+			gid := int(st.Gid) + 100
+			if tt.sameUID {
+				uid = int(st.Uid)
+			}
+			if tt.sameGID {
+				gid = int(st.Gid)
+			}
+
+			chownCalled := false
+			stubChown := func(*os.File, int, int) error {
+				chownCalled = true
+				return nil
+			}
+			if err := in.ensureConfigReadable(f, uid, gid, stubChown); err != nil {
+				t.Fatalf("ensureConfigReadable() err = %v", err)
+			}
+			if chownCalled {
+				t.Error("chown was called for already-readable config")
+			}
+			after, err := os.Stat(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := after.Mode().Perm(); perm != tt.mode {
+				t.Errorf("mode = %04o, want %04o", perm, tt.mode)
+			}
+		})
+	}
+}
+
+func TestEnsureConfigRejectsSymlinkAndUpdatesGroupRead(t *testing.T) {
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, "etc", "gh-sks")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink at ConfigFile must be rejected without modifying the target.
+	target := filepath.Join(root, "secret")
+	if err := os.WriteFile(target, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgLink := filepath.Join(cfgDir, "github_authorized_users")
+	if err := os.Symlink(target, cfgLink); err != nil {
+		t.Fatal(err)
+	}
+	in := &Installer{
+		Paths: Paths{ConfigDir: cfgDir, ConfigFile: cfgLink},
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := in.ensureConfig(os.Getuid()+100, os.Getgid()); err == nil {
+		t.Fatal("ensureConfig() succeeded on symlink, want error")
+	}
+	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("symlink target mode changed or stat failed: fi=%v err=%v", fi, err)
+	}
+
+	// Regular 0600 config with matching gid gets group-read added (0640) and
+	// keeps its existing contents.
+	if err := os.Remove(cfgLink); err != nil {
+		t.Fatal(err)
+	}
+	const wantBody = "bob defunkt\n"
+	if err := os.WriteFile(cfgLink, []byte(wantBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgLink, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.ensureConfig(os.Getuid()+100, os.Getgid()); err != nil {
+		t.Fatalf("ensureConfig() err = %v", err)
+	}
+	fi, err := os.Stat(cfgLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o640 {
+		t.Errorf("mode = %04o, want 0640", perm)
+	}
+	if got, _ := os.ReadFile(cfgLink); string(got) != wantBody {
+		t.Errorf("config contents = %q, want %q", got, wantBody)
+	}
+}
+
 func TestReloadSSHD(t *testing.T) {
 	newInst := func(activeUnit string) *Installer {
 		return &Installer{
