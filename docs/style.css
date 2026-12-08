@@ -88,10 +88,31 @@ pre code {
   background: radial-gradient(60% 50% at 50% 0%, rgba(63, 185, 80, 0.12), transparent 70%);
 }
 
-.hero-badge {
+.hero-meta {
   display: inline-flex;
   align-items: center;
-  margin-bottom: 1rem;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+.hero-meta img {
+  display: block;
+}
+
+.gh-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.88rem;
+  font-family: var(--mono);
+  color: var(--text-muted);
+}
+
+.gh-link:hover {
+  color: var(--text);
+  text-decoration: none;
 }
 
 .hero h1 {
@@ -123,7 +144,7 @@ pre code {
   display: flex;
   align-items: stretch;
   max-width: 740px;
-  margin: 0 auto 1.75rem;
+  margin: 0 auto;
   background: var(--bg-code);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -172,50 +193,6 @@ pre code {
 
 .copy-btn.copied {
   color: var(--accent);
-}
-
-.hero-actions {
-  display: flex;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 0.75rem;
-}
-
-.btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  padding: 0.65rem 1.25rem;
-  border-radius: 8px;
-  font-weight: 600;
-  font-size: 0.95rem;
-  border: 1px solid var(--border);
-  transition: background 0.15s, border-color 0.15s;
-}
-
-.btn:hover {
-  text-decoration: none;
-}
-
-.btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #041208;
-}
-
-.btn-primary:hover {
-  background: #4cc75d;
-  border-color: #4cc75d;
-}
-
-.btn-secondary {
-  background: var(--bg-elevated);
-  color: var(--text);
-}
-
-.btn-secondary:hover {
-  border-color: var(--text-muted);
-  background: #21262d;
 }
 
 /* Sections */
