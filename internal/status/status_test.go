@@ -443,3 +443,22 @@ func TestExpiredGrantWithActiveCachedKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestPartiallyMissingCachedKeys(t *testing.T) {
+	f := newFixture(t, "alice octocat\nbob octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "bob", "ssh-ed25519 A github:octocat\nssh-rsa B github:octocat\nssh-ed25519 C github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 3)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: only 1 of 3 key(s) from GitHub are cached")
+	if len(r.Problems) != 1 {
+		t.Errorf("problems = %q, want only alice's", r.Problems)
+	}
+	for _, m := range r.Mappings {
+		want := map[string]string{"alice": "missing keys", "bob": "ok"}[m.LinuxUser]
+		if m.Status != want {
+			t.Errorf("%s status = %q, want %q", m.LinuxUser, m.Status, want)
+		}
+	}
+}

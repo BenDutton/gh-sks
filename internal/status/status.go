@@ -264,9 +264,16 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 		switch u.Result {
 		case syncstate.ResultOK:
 			ms.Status = "ok"
-			if ms.CachedKeys == 0 {
+			// The last fetch wrote every key it got, so fewer usable cached
+			// keys means some keys cannot authenticate (a failed cache write,
+			// a hand-edited cache, or a mapping added since).
+			switch {
+			case ms.CachedKeys == 0:
 				ms.Status = "missing keys"
 				r.problem("%s: %d key(s) on GitHub but none cached; run 'sudo gh-sks sync'", label, u.Keys)
+			case ms.CachedKeys > 0 && ms.CachedKeys < u.Keys:
+				ms.Status = "missing keys"
+				r.problem("%s: only %d of %d key(s) from GitHub are cached; run 'sudo gh-sks sync'", label, ms.CachedKeys, u.Keys)
 			}
 		case syncstate.ResultNoKeys:
 			ms.Status = "no keys"
