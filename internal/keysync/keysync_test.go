@@ -468,3 +468,27 @@ func TestRunWaitsForStatusReaderAndSavesStateUnderCacheLock(t *testing.T) {
 		t.Errorf("state after run = %+v, %v", st, err)
 	}
 }
+
+// A FIFO planted at the service-writable state path must not hang sync; the
+// state is rebuilt and the FIFO replaced by a regular file.
+func TestRunReplacesFIFOStateFile(t *testing.T) {
+	opts, _ := setup(t, "alice octocat\n")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}
+	if err := syscall.Mkfifo(opts.StatePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), opts) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sync blocked on a FIFO state file")
+	}
+	if fi, err := os.Lstat(opts.StatePath); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("state file after sync: %v, %v", fi, err)
+	}
+}

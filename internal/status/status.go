@@ -17,9 +17,11 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -120,7 +122,11 @@ func Check(ctx context.Context, opts Options) *Report {
 	}
 	if opts.CheckBinary == nil {
 		opts.CheckBinary = func(path string) []string {
-			return append(setup.CheckBinaryPermissions(path), executableIssues(path)...)
+			issues := append(setup.CheckBinaryPermissions(path), executableIssues(path)...)
+			if len(issues) > 0 {
+				return issues
+			}
+			return serviceAccountIssues(path)
 		}
 	}
 
@@ -681,4 +687,78 @@ func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping,
 			r.problem("%s: %d cached key(s) not added by gh-sks still authorize logins; run 'sudo gh-sks sync' to remove them", linuxUser, untagged)
 		}
 	}
+}
+
+// serviceAccountIssues checks that the AuthorizedKeysCommandUser can run the
+// binary. sshd runs 'gh-sks keys' as that account, so a binary that is
+// executable only by root (for example mode 0700) breaks every login.
+func serviceAccountIssues(path string) []string {
+	u, err := user.Lookup(setup.ServiceUser)
+	if err != nil {
+		return []string{fmt.Sprintf("service account %s not found (%v); run 'sudo gh-sks install'", setup.ServiceUser, err)}
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return []string{fmt.Sprintf("service account %s has non-numeric uid %q", setup.ServiceUser, u.Uid)}
+	}
+	var gids []int
+	ids, _ := u.GroupIds()
+	for _, s := range append([]string{u.Gid}, ids...) {
+		if g, err := strconv.Atoi(s); err == nil {
+			gids = append(gids, g)
+		}
+	}
+	return accessIssues(path, setup.ServiceUser, uid, gids)
+}
+
+// accessIssues reports whether the account (uid, gids) lacks search access
+// to any directory on the way to path or execute access to path itself,
+// using the owner, group or other permission class that applies to it.
+// uid 0 is not special-cased: the service account is never root.
+func accessIssues(path, account string, uid int, gids []int) []string {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil // reported by CheckBinaryPermissions
+	}
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		return nil
+	}
+	canExec := func(p string) (bool, error) {
+		fi, err := os.Stat(p)
+		if err != nil {
+			return false, err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return true, nil
+		}
+		perm := fi.Mode().Perm()
+		switch {
+		case int(st.Uid) == uid:
+			return perm&0o100 != 0, nil
+		case slices.Contains(gids, int(st.Gid)):
+			return perm&0o010 != 0, nil
+		default:
+			return perm&0o001 != 0, nil
+		}
+	}
+
+	var dirs []string
+	for d := filepath.Dir(resolved); ; d = filepath.Dir(d) {
+		dirs = append(dirs, d)
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	slices.Reverse(dirs)
+	for _, d := range dirs {
+		if ok, err := canExec(d); err == nil && !ok {
+			return []string{fmt.Sprintf("%s cannot traverse %s, so sshd cannot run %s as AuthorizedKeysCommandUser; run 'sudo chmod o+x %s'", account, d, resolved, d)}
+		}
+	}
+	if ok, err := canExec(resolved); err == nil && !ok {
+		return []string{fmt.Sprintf("%s cannot execute %s, so sshd cannot run it as AuthorizedKeysCommandUser; run 'sudo chmod 0755 %s'", account, resolved, resolved)}
+	}
+	return nil
 }

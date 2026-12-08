@@ -623,3 +623,71 @@ func TestUnconfiguredCachedGrants(t *testing.T) {
 		t.Errorf("configured mapping = %+v", m)
 	}
 }
+
+func TestStatusDoesNotBlockOnFIFOState(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	if err := syscall.Mkfifo(f.opts.Paths.StateFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *Report, 1)
+	go func() { done <- Check(context.Background(), f.opts) }()
+	select {
+	case r := <-done:
+		assertProblem(t, r, "Cannot read sync state")
+	case <-time.After(5 * time.Second):
+		t.Fatal("status blocked on a FIFO state file")
+	}
+}
+
+// openTree makes every directory from dir up to (not including) /tmp
+// traversable by others, since t.TempDir creates them 0700.
+func openTree(t *testing.T, dir string) {
+	t.Helper()
+	for d := dir; d != os.TempDir() && d != filepath.Dir(d); d = filepath.Dir(d) {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAccessIssuesForServiceAccount(t *testing.T) {
+	dir := t.TempDir()
+	openTree(t, dir)
+	bin := filepath.Join(dir, "gh-sks")
+	write(t, bin, "#!/bin/sh\n")
+	other, otherGroups := 65534, []int{65534} // nobody: not the file's owner or group
+	myGroups := []int{os.Getgid()}
+
+	if err := os.Chmod(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := accessIssues(bin, "gh-sks", other, otherGroups); len(got) != 1 || !strings.Contains(got[0], "gh-sks cannot execute") {
+		t.Errorf("0700 binary: %q", got)
+	}
+	if got := accessIssues(bin, "gh-sks", os.Getuid(), myGroups); len(got) != 0 {
+		t.Errorf("owner of 0700 binary: %q", got)
+	}
+
+	if err := os.Chmod(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if got := accessIssues(bin, "gh-sks", other, myGroups); len(got) != 0 {
+		t.Errorf("group member, 0750 binary: %q", got)
+	}
+	if got := accessIssues(bin, "gh-sks", other, otherGroups); len(got) != 1 {
+		t.Errorf("non-member, 0750 binary: %q", got)
+	}
+
+	if err := os.Chmod(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := accessIssues(bin, "gh-sks", other, otherGroups); len(got) != 0 {
+		t.Errorf("0755 binary: %q", got)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := accessIssues(bin, "gh-sks", other, otherGroups); len(got) != 1 || !strings.Contains(got[0], "cannot traverse "+dir) {
+		t.Errorf("0700 parent directory: %q", got)
+	}
+}

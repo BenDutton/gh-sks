@@ -59,7 +59,7 @@ const currentVersion = 1
 // fs.ErrNotExist so callers can tell "never synced" from a read failure.
 func Load(path string) (*State, error) {
 	st := &State{Version: currentVersion, Users: map[string]*User{}}
-	data, err := os.ReadFile(path)
+	data, err := readRegular(path)
 	if err != nil {
 		return st, err
 	}
