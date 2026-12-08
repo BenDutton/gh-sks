@@ -1,6 +1,6 @@
 # gh-sks (GitHub SSH Key Sync)
 
-Let GitHub users log in to your Linux server over SSH using the public keys on their GitHub account. Grant or revoke access by adding or removing one line of config.
+Grant specific GitHub users SSH access to your Linux server using the public keys on their GitHub account. Only the GitHub users you explicitly map to a Linux account are allowed - grant or revoke access by adding or removing one line of config.
 
 ## How It Works
 

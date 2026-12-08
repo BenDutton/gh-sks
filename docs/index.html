@@ -7,16 +7,15 @@
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
   <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
-</head>
   <!-- Google tag (gtag.js) -->
-<script async src="https://www.googletagmanager.com/gtag/js?id=G-C7G82TG4G8"></script>
-<script>
-  window.dataLayer = window.dataLayer || [];
-  function gtag(){dataLayer.push(arguments);}
-  gtag('js', new Date());
-
-  gtag('config', 'G-C7G82TG4G8');
-</script>
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-C7G82TG4G8"></script>
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+    gtag('config', 'G-C7G82TG4G8');
+  </script>
+</head>
 <body>
 
   <div class="container py-5">
@@ -28,18 +27,19 @@
       <a href="https://github.com/BenDutton/gh-sks/releases/latest" target="_blank" rel="noopener">
         <img src="https://img.shields.io/github/v/release/BenDutton/gh-sks?color=3fb950&label=latest" alt="Latest version" />
       </a>
-      <p class="mx-auto text-body-secondary mb-4 mt-3" style="max-width:600px">
-        Let GitHub users log in to your server over SSH using the public keys on their GitHub account.
-        Keys refresh automatically every 15 minutes.
+      <p class="mx-auto text-body-secondary mb-4 mt-3" style="max-width:640px">
+        Grant <strong>specific GitHub users</strong> SSH access to your Linux server using the public keys on their GitHub account.
+        Only the GitHub usernames you explicitly map to a Linux account are allowed - keys are cached locally and refreshed every 15 minutes.
       </p>
 
       <!-- Install command -->
-      <div class="input-group input-group-lg mx-auto mb-4" style="max-width:fit-content">
-        <span class="input-group-text bg-dark border-secondary font-monospace text-success-emphasis fs-6 px-4 py-3" style="letter-spacing:.02em"><span class="text-secondary me-2">$</span>curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash</span>
+      <div class="input-group input-group-lg mx-auto mb-2" style="max-width:100%;width:fit-content">
+        <span class="input-group-text bg-dark border-secondary font-monospace text-success-emphasis fs-6 px-4 py-3 text-break" style="letter-spacing:.02em;white-space:normal"><span class="text-secondary me-2">$</span>curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash</span>
         <button class="btn btn-outline-secondary px-3" type="button" title="Copy to clipboard" onclick="navigator.clipboard.writeText('curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash').then(()=>{this.innerHTML='<i class=&quot;bi bi-check-lg&quot;></i>';setTimeout(()=>this.innerHTML='<i class=&quot;bi bi-clipboard&quot;></i>',1500)})">
           <i class="bi bi-clipboard"></i>
         </button>
       </div>
+      <p class="text-body-secondary small mb-4">Linux (amd64 / arm64) &middot; systemd &middot; OpenSSH</p>
 
       <div class="d-flex gap-2 justify-content-center flex-wrap">
         <a href="https://github.com/BenDutton/gh-sks#readme" class="btn btn-success btn-lg" target="_blank" rel="noopener">
@@ -48,6 +48,51 @@
         <a href="https://github.com/BenDutton/gh-sks" class="btn btn-outline-light btn-lg" target="_blank" rel="noopener">
           View on GitHub
         </a>
+      </div>
+    </div>
+
+    <!-- ───────── How It Works ───────── -->
+    <div class="row g-4 mb-5" style="max-width:900px;margin-left:auto;margin-right:auto">
+      <div class="col-md-4">
+        <div class="card cmd-card h-100">
+          <div class="card-body">
+            <div class="d-flex align-items-center mb-2">
+              <i class="bi bi-shield-check text-success fs-4 me-2"></i>
+              <h5 class="card-title mb-0">Explicit Allowlist</h5>
+            </div>
+            <p class="card-text text-body-secondary small mb-0">
+              Only GitHub accounts you explicitly map to a Linux user in <code>/etc/gh-sks/github_authorized_users</code> can log in.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-md-4">
+        <div class="card cmd-card h-100">
+          <div class="card-body">
+            <div class="d-flex align-items-center mb-2">
+              <i class="bi bi-hdd-stack text-info fs-4 me-2"></i>
+              <h5 class="card-title mb-0">Offline-Safe Cache</h5>
+            </div>
+            <p class="card-text text-body-secondary small mb-0">
+              A hardened systemd timer caches keys locally every 15 minutes as an unprivileged user, so logins keep working if GitHub is unreachable.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-md-4">
+        <div class="card cmd-card h-100">
+          <div class="card-body">
+            <div class="d-flex align-items-center mb-2">
+              <i class="bi bi-key text-warning fs-4 me-2"></i>
+              <h5 class="card-title mb-0">No Touched Files</h5>
+            </div>
+            <p class="card-text text-body-secondary small mb-0">
+              Served directly to <code>sshd</code> via <code>AuthorizedKeysCommand</code>. Your existing <code>~/.ssh/authorized_keys</code> files are never modified.
+            </p>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -158,7 +203,5 @@
       </p>
     </div>
   </footer>
-
-  <script src="https://ajax.googleapis.com/ajax/libs/bootstrap/5.3.3/js/bootstrap.min.js"></script>
 </body>
 </html>
