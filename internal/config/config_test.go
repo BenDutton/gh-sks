@@ -121,7 +121,7 @@ func TestParseExpiry(t *testing.T) {
 			t.Errorf("ParseExpiry(%q) = %v, %v; want %v UTC", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"", "2025-06-30", "2025-06-30T15:00:00", "2025-06-30 15:00:00Z", "2025-06-30T15:00:00.5Z", "1719759600", "tomorrow"} {
+	for _, bad := range []string{"", "2025-06-30", "2025-06-30T15:00:00", "2025-06-30 15:00:00Z", "2025-06-30T15:00:00.5Z", "1719759600", "tomorrow", "0001-01-01T00:00:00Z", "0001-01-01T01:00:00+01:00"} {
 		if _, err := ParseExpiry(bad); err == nil {
 			t.Errorf("ParseExpiry(%q) succeeded, want error", bad)
 		}

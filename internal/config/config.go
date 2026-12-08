@@ -53,7 +53,9 @@ func (m Mapping) Expired(now time.Time) bool {
 // not depend on the server's time zone. Fractional seconds are rejected.
 func ParseExpiry(s string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339, s)
-	if err != nil || t.Nanosecond() != 0 {
+	// The zero time means "never expires" throughout gh-sks, so an explicit
+	// 0001-01-01T00:00:00Z must not be accepted as a real expiration.
+	if err != nil || t.Nanosecond() != 0 || t.IsZero() {
 		return time.Time{}, fmt.Errorf("invalid expiration %q: want an RFC 3339 timestamp such as 2025-06-30T17:00:00Z", s)
 	}
 	return t.UTC(), nil

@@ -96,6 +96,7 @@ func TestActive(t *testing.T) {
 	data := []byte("ssh-ed25519 PERM github:alice\n" +
 		"ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z\n" +
 		"ssh-ed25519 BAD github:carol expires=junk\n" +
+		"ssh-ed25519 ZERO github:erin expires=0001-01-01T00:00:00Z\n" +
 		"ssh-rsa LEGACY\n" +
 		"ssh-ed25519 NOEOL github:dave")
 
