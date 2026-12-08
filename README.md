@@ -1,107 +1,70 @@
-# gh-sks (GitHub SSH Key Sync)
+# gh-sks
 
-Grant specific GitHub users SSH access to your Linux server using the public keys on their GitHub account. Only the GitHub users you explicitly map to a Linux account are allowed - grant or revoke access by adding or removing one line of config.
+Let specific GitHub users log in to your Linux server over SSH using the public keys on their GitHub account.
 
-## How It Works
+Only the GitHub users you explicitly map to a Linux account are allowed. Grant or revoke access with a single command.
 
-1. You map Linux users to GitHub users in `/etc/gh-sks/github_authorized_users`.
-2. A **systemd timer** runs `gh-sks sync` every 15 minutes. It fetches `https://github.com/<user>.keys` for each mapped GitHub user and caches the keys in `/var/lib/gh-sks/keys/`.
-3. When someone connects, **sshd** asks `gh-sks keys <linux_user>` for the allowed keys (via `AuthorizedKeysCommand`). This only reads the local cache, so logins keep working if GitHub is unreachable.
+## Quick Start
 
-Your users' `~/.ssh/authorized_keys` files are never modified, so keys you add there manually keep working as normal.
-
-## Install
-
-Run as **root** (or with `sudo`):
+Install on Linux (amd64 or arm64):
 
 ```bash
 curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash
 ```
 
-This downloads and verifies the `gh-sks` binary, then runs `gh-sks install`, which:
-
-1. Installs the binary to `/usr/local/bin/gh-sks`.
-2. Creates an unprivileged `gh-sks` system user that fetches and serves keys.
-3. Creates `/etc/gh-sks/github_authorized_users` if it doesn't already exist.
-4. Installs and starts the `gh-sks.timer` systemd timer.
-5. Adds `/etc/ssh/sshd_config.d/10-gh-sks.conf`, checks it with `sshd -t` and reloads sshd.
-
-Then add a mapping:
+Grant a GitHub user access to a Linux account and sync right away:
 
 ```bash
-sudo gh-sks add azureuser octocat
+sudo gh-sks add ubuntu octocat
 sudo gh-sks sync
 ```
 
-## Managing Mappings
+## How It Works
+
+- You map Linux accounts to GitHub usernames in `/etc/gh-sks/github_authorized_users`.
+- A `systemd` timer syncs `https://github.com/<user>.keys` every 15 minutes into a local cache (`/var/lib/gh-sks/keys/`), running as an unprivileged `gh-sks` user.
+- OpenSSH queries `gh-sks keys <linux_user>` at login via `AuthorizedKeysCommand`. Because it only reads the local cache, logins keep working even if GitHub is unreachable.
+- Your users' `~/.ssh/authorized_keys` files are never touched, so manually added keys keep working as normal.
+
+## Usage
 
 ```bash
 sudo gh-sks add <linux_user> <github_user>      # grant access
 sudo gh-sks remove <linux_user> <github_user>   # revoke access
-gh-sks list                                     # show mappings
+gh-sks list                                     # list current mappings
+sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
+sudo gh-sks sync --dry-run                      # preview changes without writing
+gh-sks keys <linux_user>                        # show cached keys for a user
+sudo gh-sks update                              # update to the latest release
+sudo gh-sks uninstall                           # remove gh-sks, timer, sshd config, and cache
 ```
 
-Changes apply on the next sync (within 15 minutes). Run `sudo gh-sks sync` to apply them immediately.
-
-You can also edit the config file directly. Use one `<linux_user> <github_user>` mapping per line. Blank lines and lines starting with `#` are ignored.
-
-```
-# Grant azureuser access via two GitHub accounts
-azureuser octocat
-azureuser defunkt
-
-# Separate deploy user
-deploy torvalds
-```
-
-## Checking Status
+To check sync logs or timer status:
 
 ```bash
-systemctl status gh-sks.timer      # when the next sync runs
-journalctl -u gh-sks               # sync logs
-sudo gh-sks sync --dry-run         # show the keys that would be cached
-gh-sks keys azureuser              # show the keys sshd will accept
+journalctl -u gh-sks
+systemctl status gh-sks.timer
+```
+
+You can also edit `/etc/gh-sks/github_authorized_users` directly, using one `<linux_user> <github_user>` pair per line (`#` comments and blank lines are ignored):
+
+```
+ubuntu octocat
+ubuntu defunkt
+deploy torvalds
 ```
 
 ## Requirements
 
-- Linux on amd64 or arm64
-- **systemd**
-- **OpenSSH** with `Include /etc/ssh/sshd_config.d/*.conf` in `sshd_config` (the default on current Ubuntu, Debian, Fedora and RHEL)
-- Network access to `github.com`
+- Linux (`amd64` or `arm64`) with `systemd`
+- OpenSSH with `Include /etc/ssh/sshd_config.d/*.conf` enabled (default on modern Ubuntu, Debian, Fedora, and RHEL)
+- Outbound HTTPS access to `github.com`
 
-## CLI Reference
+## Upgrading from v1
 
-| Command | Description |
-|---------|-------------|
-| `sudo gh-sks add <linux_user> <github_user>` | Add a mapping |
-| `sudo gh-sks remove <linux_user> <github_user>` | Remove a mapping |
-| `gh-sks list` | List mappings |
-| `sudo gh-sks sync [--dry-run]` | Refresh cached keys from GitHub now |
-| `gh-sks keys <linux_user>` | Print cached keys for a user (used by sshd) |
-| `sudo gh-sks install` | Install or repair the system integration |
-| `sudo gh-sks update` | Update to the latest release |
-| `sudo gh-sks uninstall` | Remove gh-sks, its timer, sshd config, cache and config |
-| `gh-sks version` | Print the installed version |
+Re-run the install command above. Your existing `/etc/gh-sks/github_authorized_users` file is kept, and legacy `# --- BEGIN gh-sks managed keys ---` blocks are removed from `authorized_keys` automatically once the initial sync and `sshd` reload succeed.
 
-## Upgrading from v1 (Bash version)
-
-Re-run the install one-liner. Your existing config file is kept. Once the first sync succeeds, the installer removes the old `# --- BEGIN gh-sks managed keys ---` blocks from `authorized_keys` files, since keys are now served through sshd instead.
-
-Breaking changes:
-
-- Commands are now subcommands (`gh-sks add`, not `gh-sks --add`). Running `gh-sks` with no arguments shows help instead of syncing.
-- Keys are no longer written to `~/.ssh/authorized_keys`.
-- The timer runs every 15 minutes instead of hourly.
-- Linux usernames in the config are case-sensitive, and lines with more than two fields are ignored with a warning.
-- `gh-sks --update` from v1 can't install v2. Use the install one-liner instead.
-
-## Development
-
-```bash
-go test ./...
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/gh-sks
-```
+Note that v2 uses subcommands (`gh-sks add`) instead of flags (`gh-sks --add`), and `gh-sks --update` from v1 cannot upgrade to v2.
 
 ---
 
