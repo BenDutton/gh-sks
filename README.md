@@ -30,7 +30,7 @@ sudo gh-sks sync
 
 ```bash
 sudo gh-sks add <linux_user> <github_user>      # grant access
-sudo gh-sks remove <linux_user> <github_user>   # revoke access
+sudo gh-sks remove <linux_user> <github_user>   # revoke access immediately (works offline)
 gh-sks list                                     # list current mappings
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing

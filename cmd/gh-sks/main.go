@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
@@ -83,7 +84,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "add":
 		err = a.add(rest)
 	case "remove":
-		err = a.remove(rest)
+		err = a.remove(ctx, rest)
 	case "list":
 		err = a.list(rest)
 	case "sync":
@@ -169,7 +170,7 @@ func (a *app) add(args []string) error {
 	return nil
 }
 
-func (a *app) remove(args []string) error {
+func (a *app) remove(ctx context.Context, args []string) error {
 	m, err := mappingArgs("remove", args)
 	if err != nil {
 		return err
@@ -177,20 +178,34 @@ func (a *app) remove(args []string) error {
 	if err := requireRoot("remove"); err != nil {
 		return err
 	}
-	removed, err := config.Remove(a.paths.ConfigFile, m)
-	if errors.Is(err, fs.ErrNotExist) {
+	ctx, cancel := context.WithTimeout(ctx, removeLockTimeout)
+	defer cancel()
+	removed, err := keysync.Remove(ctx, keysync.RemoveOptions{
+		ConfigPath:    a.paths.ConfigFile,
+		Cache:         a.cache(),
+		CacheLockPath: a.paths.CacheLock,
+	}, m)
+	var re *keysync.RevokeError
+	switch {
+	case errors.As(err, &re):
+		a.log.Error("Removed mapping, but its cached keys are still valid: access has NOT been revoked",
+			"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "err", re.Err)
+		return fmt.Errorf("fix the error above and run 'sudo gh-sks sync', or delete %s to revoke access",
+			filepath.Join(a.paths.CacheDir, m.LinuxUser))
+	case errors.Is(err, fs.ErrNotExist):
 		return fmt.Errorf("config file not found: %s", a.paths.ConfigFile)
-	}
-	if err != nil {
+	case err != nil:
 		return err
-	}
-	if !removed {
+	case !removed:
 		return fmt.Errorf("mapping not found: %s", m)
 	}
-	a.log.Info("Removed mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
-	a.log.Info("Run 'sudo gh-sks sync' to revoke access now, or wait for the next scheduled sync")
+	a.log.Info("Removed mapping and revoked its cached keys", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
 	return nil
 }
+
+// removeLockTimeout bounds how long 'remove' waits for a sync to finish
+// writing the cache. Syncs only hold the lock for local file writes.
+const removeLockTimeout = 30 * time.Second
 
 func (a *app) list(args []string) error {
 	if err := noArgs("list", args); err != nil {
@@ -258,13 +273,14 @@ func (a *app) sync(ctx context.Context, args []string) error {
 		}
 	}
 	return keysync.Run(ctx, keysync.Options{
-		ConfigPath: a.paths.ConfigFile,
-		Cache:      a.cache(),
-		LockPath:   a.paths.LockFile,
-		DryRun:     *dryRun,
-		Fetcher:    github.New("gh-sks/" + version),
-		Logger:     a.log,
-		Out:        a.stdout,
+		ConfigPath:    a.paths.ConfigFile,
+		Cache:         a.cache(),
+		LockPath:      a.paths.LockFile,
+		CacheLockPath: a.paths.CacheLock,
+		DryRun:        *dryRun,
+		Fetcher:       github.New("gh-sks/" + version),
+		Logger:        a.log,
+		Out:           a.stdout,
 	})
 }
 

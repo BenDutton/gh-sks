@@ -31,14 +31,19 @@ type Fetcher interface {
 
 // Options configures a sync run.
 type Options struct {
-	ConfigPath  string
-	Cache       keycache.Cache
-	LockPath    string // ignored in dry-run mode
-	DryRun      bool
-	Fetcher     Fetcher
-	Logger      *slog.Logger
-	Out         io.Writer // dry-run key listings
-	Concurrency int
+	ConfigPath string
+	Cache      keycache.Cache
+	LockPath   string // ignored in dry-run mode
+	// CacheLockPath, when set, serialises cache writes with Remove. The
+	// sync holds it only while committing, after keys have been fetched,
+	// and re-reads the config under it so a mapping removed mid-sync is
+	// never written back. Ignored in dry-run mode.
+	CacheLockPath string
+	DryRun        bool
+	Fetcher       Fetcher
+	Logger        *slog.Logger
+	Out           io.Writer // dry-run key listings
+	Concurrency   int
 }
 
 type fetchResult struct {
@@ -88,21 +93,46 @@ func Run(ctx context.Context, opts Options) error {
 
 	results := fetchAll(ctx, opts.Fetcher, cfg.Mappings, opts.Concurrency)
 
-	var errs []error
-	for _, gh := range slices.Sorted(maps.Keys(results)) {
-		if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
-			errs = append(errs, fmt.Errorf("github %s: %w", gh, err))
+	mappings := cfg.Mappings
+	if !opts.DryRun && opts.CacheLockPath != "" {
+		unlock, err := waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
+		if err != nil {
+			return err
 		}
+		defer unlock()
+		// The config may have changed while keys were being fetched. Only
+		// commit mappings that are still configured so a concurrent
+		// 'gh-sks remove' cannot be undone; mappings added meanwhile are
+		// picked up by the next sync.
+		latest, err := config.Load(opts.ConfigPath)
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("config file not found: %s", opts.ConfigPath)
+		}
+		if err != nil {
+			return fmt.Errorf("reading config: %w", err)
+		}
+		mappings = slices.DeleteFunc(slices.Clone(mappings), func(m config.Mapping) bool {
+			return !slices.ContainsFunc(latest.Mappings, m.Equal)
+		})
 	}
 
 	userMappings := map[string][]string{}
 	seen := map[config.Mapping]bool{}
-	for _, m := range cfg.Mappings {
+	fetched := map[string]bool{}
+	for _, m := range mappings {
+		fetched[m.GitHubUser] = true
 		if seen[m] {
 			continue
 		}
 		seen[m] = true
 		userMappings[m.LinuxUser] = append(userMappings[m.LinuxUser], m.GitHubUser)
+	}
+
+	var errs []error
+	for _, gh := range slices.Sorted(maps.Keys(fetched)) {
+		if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("github %s: %w", gh, err))
+		}
 	}
 
 	var updated, unchanged, removed, failed int
