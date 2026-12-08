@@ -73,14 +73,17 @@ sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span>
               <span>/etc/gh-sks/github_authorized_users</span>
               <span>Config format</span>
             </div>
-            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt;</span>
+            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt; [expires=&lt;time&gt;]</span>
 <span class="cmd-cmt"># Multiple GitHub users can share a Linux user.</span>
 
 ubuntu octocat
 ubuntu defunkt
 
 <span class="cmd-cmt"># Separate deploy account</span>
-deploy torvalds</code></pre>
+deploy torvalds
+
+<span class="cmd-cmt"># Temporary access: new logins stop at this RFC 3339 time</span>
+deploy contractor expires=2025-06-30T17:00:00Z</code></pre>
           </div>
         </div>
       </div>

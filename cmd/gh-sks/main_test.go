@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/BenDutton/gh-sks/internal/setup"
 )
@@ -102,5 +103,98 @@ func TestConsoleHandler(t *testing.T) {
 	wantJ := "<4>WARN   Check config  path=/etc/ssh/sshd_config\n"
 	if buf.String() != wantJ {
 		t.Errorf("journal got:\n%q\nwant:\n%q", buf.String(), wantJ)
+	}
+}
+
+func TestKeysEnforcesExpiryOffline(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cached := "ssh-ed25519 PERM github:octocat\n" +
+		"ssh-ed25519 TEMP github:defunkt expires=2025-06-30T15:00:00Z\n"
+	if err := os.WriteFile(filepath.Join(cacheDir, "alice"), []byte(cached), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// No config file and no network: keys must rely on the cache alone.
+	var out, errBuf bytes.Buffer
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	a := &app{
+		paths:  setup.Paths{ConfigFile: filepath.Join(dir, "missing"), CacheDir: cacheDir},
+		stdout: &out,
+		stderr: &errBuf,
+		log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
+	}
+
+	a.clock = func() time.Time { return exp.Add(-time.Second) }
+	if err := a.keys([]string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != cached {
+		t.Errorf("keys before expiry = %q, want %q", out.String(), cached)
+	}
+
+	out.Reset()
+	a.clock = func() time.Time { return exp }
+	if err := a.keys([]string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "ssh-ed25519 PERM github:octocat\n"; out.String() != want {
+		t.Errorf("keys at expiry = %q, want %q", out.String(), want)
+	}
+}
+
+func TestAddArgs(t *testing.T) {
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	a := &app{clock: func() time.Time { return now }}
+	exp := time.Date(2025, 7, 1, 0, 0, 0, 0, time.UTC)
+	for _, args := range [][]string{
+		{"ubuntu", "OctoCat", "--expires", "2025-07-01T00:00:00Z"},
+		{"ubuntu", "octocat", "--expires=2025-07-01T02:00:00+02:00"},
+		{"--expires", "2025-07-01T00:00:00Z", "ubuntu", "octocat"},
+	} {
+		m, err := a.addArgs(args)
+		if err != nil || m.LinuxUser != "ubuntu" || m.GitHubUser != "octocat" || !m.Expires.Equal(exp) {
+			t.Errorf("addArgs(%q) = %+v, %v", args, m, err)
+		}
+	}
+	if m, err := a.addArgs([]string{"ubuntu", "octocat"}); err != nil || !m.Expires.IsZero() {
+		t.Errorf("addArgs without expiry = %+v, %v", m, err)
+	}
+	for _, args := range [][]string{
+		{"ubuntu", "octocat", "--expires"},
+		{"ubuntu", "octocat", "--expires", "2025-07-01"},
+		{"ubuntu", "octocat", "--expires", "2025-06-30T15:00:00Z"}, // not in the future
+		{"ubuntu", "octocat", "--expires", "2025-07-01T00:00:00Z", "--expires", "2025-07-02T00:00:00Z"},
+		{"ubuntu", "octocat", "--bogus"},
+		{"ubuntu", "--expires", "2025-07-01T00:00:00Z"},
+	} {
+		var ue usageError
+		if _, err := a.addArgs(args); !errors.As(err, &ue) {
+			t.Errorf("addArgs(%q) err = %v, want usage error", args, err)
+		}
+	}
+}
+
+func TestListShowsExpiry(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	if err := os.WriteFile(cfg, []byte("alice octocat\nbob defunkt expires=2025-06-30T15:00:00Z\ncarol ghost expires=2025-07-01T00:00:00Z\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC) },
+	}
+	if err := a.list(nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"EXPIRES", "never", "2025-06-30T15:00:00Z (expired)", "2025-07-01T00:00:00Z\n"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("list output missing %q:\n%s", want, out.String())
+		}
 	}
 }

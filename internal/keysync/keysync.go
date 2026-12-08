@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
@@ -44,6 +45,14 @@ type Options struct {
 	Logger        *slog.Logger
 	Out           io.Writer // dry-run key listings
 	Concurrency   int
+	Now           func() time.Time // defaults to time.Now
+}
+
+func (o Options) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
 }
 
 type fetchResult struct {
@@ -91,19 +100,22 @@ func Run(ctx context.Context, opts Options) error {
 		log.Info("No mappings configured", "config", opts.ConfigPath)
 	}
 
-	results := fetchAll(ctx, opts.Fetcher, cfg.Mappings, opts.Concurrency)
+	// Drop expired grants before fetching so they never reach the cache.
+	now := opts.now()
+	active, expiry := activeMappings(cfg.Mappings, now, log)
 
-	mappings := cfg.Mappings
+	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency)
+
 	if !opts.DryRun && opts.CacheLockPath != "" {
 		unlock, err := waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
 		if err != nil {
 			return err
 		}
 		defer unlock()
-		// The config may have changed while keys were being fetched. Only
-		// commit mappings that are still configured so a concurrent
-		// 'gh-sks remove' cannot be undone; mappings added meanwhile are
-		// picked up by the next sync.
+		// The config may have changed while keys were being fetched. Commit
+		// only what it says now, so a concurrent 'gh-sks remove' cannot be
+		// undone and a changed expiration is honoured. Pairs whose GitHub
+		// user was not fetched by this run are picked up by the next sync.
 		latest, err := config.Load(opts.ConfigPath)
 		if errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("config file not found: %s", opts.ConfigPath)
@@ -111,20 +123,17 @@ func Run(ctx context.Context, opts Options) error {
 		if err != nil {
 			return fmt.Errorf("reading config: %w", err)
 		}
-		mappings = slices.DeleteFunc(slices.Clone(mappings), func(m config.Mapping) bool {
-			return !slices.ContainsFunc(latest.Mappings, m.Equal)
+		active, expiry = activeMappings(latest.Mappings, now, nil)
+		active = slices.DeleteFunc(active, func(m config.Mapping) bool {
+			_, ok := results[m.GitHubUser]
+			return !ok
 		})
 	}
 
 	userMappings := map[string][]string{}
-	seen := map[config.Mapping]bool{}
 	fetched := map[string]bool{}
-	for _, m := range mappings {
+	for _, m := range active {
 		fetched[m.GitHubUser] = true
-		if seen[m] {
-			continue
-		}
-		seen[m] = true
 		userMappings[m.LinuxUser] = append(userMappings[m.LinuxUser], m.GitHubUser)
 	}
 
@@ -165,19 +174,24 @@ func Run(ctx context.Context, opts Options) error {
 		var keys []string
 		for _, gh := range ghUsers {
 			r := results[gh]
+			exp := expiry[pair{name, gh}]
 			ml := l.With("github_user", gh)
 			switch {
 			case errors.Is(r.err, github.ErrNotFound):
 				ml.Warn("GitHub user not found (HTTP 404)")
 			case r.err != nil:
 				ml.Error("Failed to fetch keys; keeping cached keys", "err", r.err)
-				keys = append(keys, cachedByUser[gh]...)
+				// Re-tag preserved keys with the current expiration so a
+				// changed expiry takes effect even while GitHub is down.
+				for _, k := range cachedByUser[gh] {
+					keys = append(keys, keycache.Line(k, gh, exp))
+				}
 			case len(r.keys) == 0:
 				ml.Warn("GitHub user has no public SSH keys")
 			default:
 				ml.Debug("Fetched keys", "keys", len(r.keys))
 				for _, k := range r.keys {
-					keys = append(keys, k+" github:"+gh)
+					keys = append(keys, keycache.Line(k, gh, exp))
 				}
 			}
 		}
@@ -253,6 +267,36 @@ func Run(ctx context.Context, opts Options) error {
 	return errors.Join(errs...)
 }
 
+type pair struct{ linux, gh string }
+
+// activeMappings drops expired grants and repeated pairs, returning each
+// remaining pair once with its effective expiration. When a pair is listed
+// more than once, the latest expiration wins and a non-expiring line wins
+// over any expiring one. Skipped grants are logged when log is non-nil.
+func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]config.Mapping, map[pair]time.Time) {
+	expiry := map[pair]time.Time{}
+	var active []config.Mapping
+	for _, m := range ms {
+		if m.Expired(now) {
+			if log != nil {
+				log.Info("Skipping expired mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expired", config.FormatExpiry(m.Expires))
+			}
+			continue
+		}
+		p := pair{m.LinuxUser, m.GitHubUser}
+		cur, dup := expiry[p]
+		switch {
+		case !dup:
+			active = append(active, m)
+			expiry[p] = m.Expires
+		case cur.IsZero():
+		case m.Expires.IsZero() || m.Expires.After(cur):
+			expiry[p] = m.Expires
+		}
+	}
+	return active, expiry
+}
+
 func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {
 	var users []string
 	seen := make(map[string]bool, len(mappings))
@@ -283,28 +327,17 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 	return results
 }
 
+// parseCachedKeys returns the bare keys in cached data grouped by the GitHub
+// user they came from. Lines with an unparseable expiration are dropped.
 func parseCachedKeys(data []byte) map[string][]string {
 	byUser := map[string][]string{}
 	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if user, ok := cachedKeyOwner(line); ok {
-			byUser[user] = append(byUser[user], line)
+		if key, user, _, ok, err := keycache.ParseLine(line); ok && err == nil {
+			byUser[user] = append(byUser[user], key)
 		}
 	}
 	return byUser
-}
-
-func cachedKeyOwner(line string) (string, bool) {
-	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return "", false
-	}
-	user, ok := strings.CutPrefix(fields[len(fields)-1], "github:")
-	if !ok || user == "" {
-		return "", false
-	}
-	return strings.ToLower(user), true
 }

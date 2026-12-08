@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -219,4 +220,86 @@ func TestLocksRejectFIFO(t *testing.T) {
 			t.Fatal("opening a FIFO lock path blocked")
 		}
 	}
+}
+
+func TestRunExpiringMappings(t *testing.T) {
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	opts, cache := setup(t, "alice octocat expires=2025-06-30T15:00:00Z\n"+ // expires exactly now
+		"alice defunkt\n"+ // unrelated mapping for the same Linux user
+		"bob octocat expires=2025-07-01T00:00:00Z\n"+ // same GitHub user, still active
+		"carol ghost expires=2025-06-01T00:00:00Z\n"+ // carol's only mapping, expired
+		"dave temp expires=2025-07-01T00:00:00Z\n"+
+		"dave temp expires=2025-08-01T00:00:00Z\n") // latest duplicate wins
+	if _, err := cache.Write("carol", []string{"ssh-ed25519 OLD github:ghost"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Now = func() time.Time { return now }
+	fetched := map[string]int{}
+	opts.Fetcher = countingFetcher{fakeFetcher{
+		"octocat": []string{"ssh-ed25519 OCTO"},
+		"defunkt": []string{"ssh-rsa DEF"},
+		"ghost":   []string{"ssh-ed25519 GHOST"},
+		"temp":    []string{"ssh-ed25519 TEMP"},
+	}, &sync.Mutex{}, fetched}
+
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(t, cache, "alice"), "ssh-rsa DEF github:defunkt\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+	if got, want := read(t, cache, "bob"), "ssh-ed25519 OCTO github:octocat expires=2025-07-01T00:00:00Z\n"; got != want {
+		t.Errorf("bob = %q, want %q", got, want)
+	}
+	if got := read(t, cache, "carol"); got != "" {
+		t.Errorf("carol = %q, want removed", got)
+	}
+	if got, want := read(t, cache, "dave"), "ssh-ed25519 TEMP github:temp expires=2025-08-01T00:00:00Z\n"; got != want {
+		t.Errorf("dave = %q, want %q", got, want)
+	}
+	if fetched["ghost"] != 0 {
+		t.Error("fetched keys for a GitHub user whose only grant expired")
+	}
+}
+
+func TestRunExpiryAppliesDuringOutage(t *testing.T) {
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	// alice's grant expires now; bob's expiration changed since the last sync.
+	opts, cache := setup(t, "alice flaky expires=2025-06-30T15:00:00Z\nalice good\nbob flaky expires=2025-06-30T16:00:00Z\n")
+	for user, keys := range map[string][]string{
+		"alice": {"ssh-rsa FLAKY github:flaky", "ssh-ed25519 GOOD github:good"},
+		"bob":   {"ssh-rsa FLAKY github:flaky expires=2025-12-31T00:00:00Z"},
+	} {
+		if _, err := cache.Write(user, keys); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts.Now = func() time.Time { return now }
+	opts.Fetcher = fakeFetcher{
+		"flaky": errors.New("github unreachable"),
+		"good":  errors.New("github unreachable"),
+	}
+
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+	if got, want := read(t, cache, "alice"), "ssh-ed25519 GOOD github:good\n"; got != want {
+		t.Errorf("alice = %q, want %q (expired grant dropped, unrelated kept)", got, want)
+	}
+	if got, want := read(t, cache, "bob"), "ssh-rsa FLAKY github:flaky expires=2025-06-30T16:00:00Z\n"; got != want {
+		t.Errorf("bob = %q, want %q (re-tagged with current expiration)", got, want)
+	}
+}
+
+type countingFetcher struct {
+	fakeFetcher
+	mu *sync.Mutex
+	n  map[string]int
+}
+
+func (c countingFetcher) Keys(ctx context.Context, user string) ([]string, error) {
+	c.mu.Lock()
+	c.n[user]++
+	c.mu.Unlock()
+	return c.fakeFetcher.Keys(ctx, user)
 }

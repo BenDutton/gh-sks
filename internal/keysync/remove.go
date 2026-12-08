@@ -91,7 +91,10 @@ func revoke(c keycache.Cache, m config.Mapping) error {
 		if line == "" {
 			continue
 		}
-		if owner, ok := cachedKeyOwner(line); ok && owner == gh {
+		_, owner, _, ok, err := keycache.ParseLine(line)
+		if err != nil || (ok && owner == gh) {
+			// Lines with an unparseable expiration never authorize a
+			// login, so dropping them changes nothing.
 			continue
 		}
 		keep = append(keep, line)

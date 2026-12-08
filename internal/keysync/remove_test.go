@@ -307,3 +307,41 @@ func TestRemoveCacheOwnerFailureLeavesConfig(t *testing.T) {
 		t.Error("config changed although the cache lock was never taken")
 	}
 }
+
+func TestRemoveRevokesExpiringGrant(t *testing.T) {
+	opts, cache := setupRemove(t, "alice octocat expires=2999-01-01T00:00:00Z\nalice defunkt\n", map[string][]string{
+		"alice": {
+			"ssh-ed25519 A github:octocat expires=2999-01-01T00:00:00Z",
+			"ssh-rsa B github:defunkt",
+		},
+	})
+	if _, err := Remove(context.Background(), removeOpts(opts), mapping(t, "alice", "octocat")); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(t, cache, "alice"), "ssh-rsa B github:defunkt\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+}
+
+// An expiration changed while a sync is fetching must be the one written.
+func TestRunCommitsExpiryChangedDuringFetch(t *testing.T) {
+	opts, cache := setupRemove(t, "alice octocat\n", nil)
+	opts.Now = func() time.Time { return time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC) }
+	shorter := mapping(t, "alice", "octocat")
+	shorter.Expires = time.Date(2030, 6, 1, 0, 0, 0, 0, time.UTC)
+	opts.Fetcher = &hookFetcher{
+		keys: map[string][]string{"octocat": {"ssh-ed25519 A"}},
+		done: make(chan struct{}),
+		hook: func() {
+			if _, err := config.Add(opts.ConfigPath, shorter); err != nil {
+				t.Error(err)
+			}
+		},
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(t, cache, "alice"), "ssh-ed25519 A github:octocat expires=2030-06-01T00:00:00Z\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+}

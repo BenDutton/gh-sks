@@ -1,7 +1,7 @@
 // Package config reads and edits the gh-sks mapping file.
 //
-// The file contains one "<linux_user> <github_username>" mapping per line.
-// Blank lines and lines starting with # are ignored.
+// The file contains one "<linux_user> <github_username> [expires=<RFC 3339>]"
+// mapping per line. Blank lines and lines starting with # are ignored.
 package config
 
 import (
@@ -14,19 +14,77 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/BenDutton/gh-sks/internal/atomicfile"
 )
 
+// ExpiresPrefix introduces the optional expiration field of a mapping line.
+const ExpiresPrefix = "expires="
+
 // Mapping grants a GitHub user's public keys access to a Linux account.
 type Mapping struct {
 	LinuxUser  string
 	GitHubUser string
+	// Expires, when non-zero, is the instant the grant stops authorizing
+	// logins. It is always stored in UTC with second precision.
+	Expires time.Time
 }
 
-func (m Mapping) String() string { return m.LinuxUser + " " + m.GitHubUser }
+// String formats m as a mapping file line.
+func (m Mapping) String() string {
+	s := m.LinuxUser + " " + m.GitHubUser
+	if !m.Expires.IsZero() {
+		s += " " + ExpiresPrefix + FormatExpiry(m.Expires)
+	}
+	return s
+}
+
+// Expired reports whether the grant no longer authorizes logins at now. A
+// grant is expired from its expiration instant onwards.
+func (m Mapping) Expired(now time.Time) bool {
+	return !m.Expires.IsZero() && !now.Before(m.Expires)
+}
+
+// ParseExpiry parses an RFC 3339 timestamp such as 2025-06-30T17:00:00Z or
+// 2025-06-30T17:00:00+02:00. A UTC offset is required so the instant does
+// not depend on the server's time zone. Fractional seconds are rejected.
+func ParseExpiry(s string) (time.Time, error) {
+	invalid := fmt.Errorf("invalid expiration %q: want an RFC 3339 timestamp such as 2025-06-30T17:00:00Z", s)
+	// time.Parse is lenient: it accepts fractional seconds even when the
+	// layout has none and normalizes out-of-range offsets such as +02:60.
+	// Check the exact syntax and offset range first so a typo is rejected
+	// rather than turned into a different cutoff.
+	sub := expiryRE.FindStringSubmatch(s)
+	if sub == nil {
+		return time.Time{}, invalid
+	}
+	if sub[1] != "" {
+		if h, _ := strconv.Atoi(sub[1]); h > 23 {
+			return time.Time{}, invalid
+		}
+		if m, _ := strconv.Atoi(sub[2]); m > 59 {
+			return time.Time{}, invalid
+		}
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	// The zero time means "never expires" throughout gh-sks, so an explicit
+	// 0001-01-01T00:00:00Z must not be accepted as a real expiration.
+	if err != nil || t.Nanosecond() != 0 || t.IsZero() {
+		return time.Time{}, invalid
+	}
+	return t.UTC(), nil
+}
+
+// expiryRE matches YYYY-MM-DDTHH:MM:SS followed by Z or ±HH:MM, capturing
+// the offset hours and minutes.
+var expiryRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-](\d{2}):(\d{2}))$`)
+
+// FormatExpiry formats t as stored in the mapping file and key cache.
+func FormatExpiry(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
 // Equal reports whether two mappings refer to the same pair. Linux usernames
 // are case-sensitive; GitHub usernames are not.
@@ -64,11 +122,23 @@ func parseLine(line string) (m Mapping, skip bool, err error) {
 		return Mapping{}, true, nil
 	}
 	fields := strings.Fields(trimmed)
-	if len(fields) != 2 {
-		return Mapping{}, false, fmt.Errorf("expected 2 fields, got %d", len(fields))
+	if len(fields) != 2 && len(fields) != 3 {
+		return Mapping{}, false, fmt.Errorf("expected 2 or 3 fields, got %d", len(fields))
 	}
 	m, err = NewMapping(fields[0], fields[1])
-	return m, false, err
+	if err != nil {
+		return Mapping{}, false, err
+	}
+	if len(fields) == 3 {
+		v, ok := strings.CutPrefix(fields[2], ExpiresPrefix)
+		if !ok {
+			return Mapping{}, false, fmt.Errorf("unexpected field %q", fields[2])
+		}
+		if m.Expires, err = ParseExpiry(v); err != nil {
+			return Mapping{}, false, err
+		}
+	}
+	return m, false, nil
 }
 
 // Parse reads mappings from r.
@@ -99,40 +169,69 @@ func Load(path string) (File, error) {
 	return Parse(fh)
 }
 
-// Add appends m to the file at path, creating it if needed. It returns false
-// if an equivalent mapping already exists.
-func Add(path string, m Mapping) (bool, error) {
+// AddResult describes what Add did.
+type AddResult int
+
+const (
+	// Unchanged means an equivalent mapping with the same expiration exists.
+	Unchanged AddResult = iota
+	// Added means a new mapping line was appended.
+	Added
+	// Updated means existing lines for the pair now carry m's expiration.
+	Updated
+)
+
+// Add appends m to the file at path, creating it if needed. If the pair is
+// already mapped, its lines are rewritten with m's expiration instead, so
+// re-adding a pair extends, shortens or clears its expiration.
+func Add(path string, m Mapping) (AddResult, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return false, err
+		return Unchanged, err
 	}
 	unlock, err := lockConfig(path)
 	if err != nil {
-		return false, err
+		return Unchanged, err
 	}
 	defer unlock()
 
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, err
+		return Unchanged, err
 	}
-	f, err := Parse(bytes.NewReader(data))
-	if err != nil {
-		return false, err
-	}
-	for _, existing := range f.Mappings {
-		if existing.Equal(m) {
-			return false, nil
+	var out bytes.Buffer
+	found, changed := false, false
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := sc.Text()
+		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {
+			found = true
+			if !existing.Expires.Equal(m.Expires) {
+				changed = true
+				line = m.String()
+			}
 		}
+		out.WriteString(line)
+		out.WriteByte('\n')
+	}
+	if err := sc.Err(); err != nil {
+		return Unchanged, err
+	}
+	switch {
+	case found && !changed:
+		return Unchanged, nil
+	case found:
+		return Updated, writePreservingMeta(path, out.Bytes())
 	}
 	if len(data) > 0 && data[len(data)-1] != '\n' {
 		data = append(data, '\n')
 	}
 	data = append(data, m.String()+"\n"...)
-	return true, writePreservingMeta(path, data)
+	return Added, writePreservingMeta(path, data)
 }
 
-// Remove deletes every line matching m from the file at path, preserving
-// comments and other lines. It returns false if no matching line was found.
+// Remove deletes every line matching m's pair from the file at path,
+// whatever its expiration, preserving comments and other lines. It returns
+// false if no matching line was found.
 func Remove(path string, m Mapping) (bool, error) {
 	if _, err := os.Stat(path); err != nil {
 		return false, err
