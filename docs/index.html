@@ -1,164 +1,249 @@
 <!DOCTYPE html>
-<html lang="en" data-bs-theme="dark">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>gh-sks — GitHub SSH Key Sync</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" />
+  <title>gh-sks - GitHub SSH Key Sync for Linux</title>
+  <meta name="description" content="Grant specific GitHub users SSH access to your Linux server using their GitHub public keys, cached every 15 minutes and served via OpenSSH AuthorizedKeysCommand." />
   <link rel="stylesheet" href="style.css" />
-</head>
   <!-- Google tag (gtag.js) -->
-<script async src="https://www.googletagmanager.com/gtag/js?id=G-C7G82TG4G8"></script>
-<script>
-  window.dataLayer = window.dataLayer || [];
-  function gtag(){dataLayer.push(arguments);}
-  gtag('js', new Date());
-
-  gtag('config', 'G-C7G82TG4G8');
-</script>
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-C7G82TG4G8"></script>
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+    gtag('config', 'G-C7G82TG4G8');
+  </script>
+</head>
 <body>
 
-  <div class="container py-5">
+  <main>
 
-    <!-- ───────── Hero ───────── -->
-    <div class="text-center mb-5">
-      <h1 class="display-3 fw-bold text-success">gh-sks</h1>
-      <p class="lead text-body-secondary">GitHub SSH Key Sync for Linux Servers</p>
-      <a href="https://github.com/BenDutton/gh-sks/releases/latest" target="_blank" rel="noopener">
-        <img src="https://img.shields.io/github/v/release/BenDutton/gh-sks?color=3fb950&label=latest" alt="Latest version" />
-      </a>
-      <p class="mx-auto text-body-secondary mb-4 mt-3" style="max-width:600px">
-        Automatically sync GitHub users' public SSH keys into your server's
-        <code>~/.ssh/authorized_keys</code>. Runs automatically hourly.
-      </p>
+    <!-- Hero -->
+    <div class="hero">
+      <div class="container">
+        <h1><span>gh-sks</span></h1>
+        <div class="hero-meta">
+          <a href="https://github.com/BenDutton/gh-sks/releases/latest" target="_blank" rel="noopener">
+            <img src="https://img.shields.io/github/v/release/BenDutton/gh-sks?color=3fb950&label=latest" alt="Latest release" />
+          </a>
+          <a class="gh-link" href="https://github.com/BenDutton/gh-sks" target="_blank" rel="noopener">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+            BenDutton/gh-sks
+          </a>
+        </div>
+        <p class="hero-sub">
+          Grant <strong>specific GitHub users</strong> SSH access to your Linux server using the public keys on their GitHub profile.
+          Only the usernames you explicitly allow can log in, and keys stay up to date automatically every 15 minutes.
+        </p>
 
-      <!-- Install command -->
-      <div class="input-group input-group-lg mx-auto mb-4" style="max-width:fit-content">
-        <span class="input-group-text bg-dark border-secondary font-monospace text-success-emphasis fs-6 px-4 py-3" style="letter-spacing:.02em"><span class="text-secondary me-2">$</span>curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash</span>
-        <button class="btn btn-outline-secondary px-3" type="button" title="Copy to clipboard" onclick="navigator.clipboard.writeText('curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash').then(()=>{this.innerHTML='<i class=&quot;bi bi-check-lg&quot;></i>';setTimeout(()=>this.innerHTML='<i class=&quot;bi bi-clipboard&quot;></i>',1500)})">
-          <i class="bi bi-clipboard"></i>
-        </button>
-      </div>
-
-      <div class="d-flex gap-2 justify-content-center flex-wrap">
-        <a href="https://github.com/BenDutton/gh-sks#readme" class="btn btn-success btn-lg" target="_blank" rel="noopener">
-          Full Documentation
-        </a>
-        <a href="https://github.com/BenDutton/gh-sks" class="btn btn-outline-light btn-lg" target="_blank" rel="noopener">
-          View on GitHub
-        </a>
+        <div class="install-box">
+          <code><span class="prompt">$</span>curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash</code>
+          <button class="copy-btn" type="button" data-copy="curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash">Copy</button>
+        </div>
       </div>
     </div>
 
-    <!-- ───────── Commands ───────── -->
-    <h2 class="text-center fw-semibold mb-4">Commands</h2>
-    <div class="d-flex flex-column gap-4 mb-5" style="max-width:900px;margin-left:auto;margin-right:auto">
-
-      <div class="row g-4">
-        <!-- Add -->
-        <div class="col-md-6">
-          <div class="card cmd-card h-100">
-            <div class="card-body">
-              <div class="d-flex align-items-center mb-2">
-                <i class="bi bi-person-plus text-success fs-4 me-2"></i>
-                <h5 class="card-title mb-0">Add Mapping</h5>
-              </div>
-              <p class="card-text text-body-secondary small">Grant a GitHub user SSH access to a Linux account.</p>
-              <pre class="cmd-block mb-0"><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-arg">--add</span> &lt;linux_user&gt; &lt;github_user&gt;</code></pre>
-            </div>
-          </div>
+    <!-- Quick Start -->
+    <section id="quick-start">
+      <div class="container">
+        <div class="section-head">
+          <h2>Quick Start</h2>
+          <p>After installing, allow a GitHub user and run a sync.</p>
         </div>
 
-        <!-- Remove -->
-        <div class="col-md-6">
-          <div class="card cmd-card h-100">
-            <div class="card-body">
-              <div class="d-flex align-items-center mb-2">
-                <i class="bi bi-person-dash text-danger fs-4 me-2"></i>
-                <h5 class="card-title mb-0">Remove Mapping</h5>
-              </div>
-              <p class="card-text text-body-secondary small">Revoke a GitHub user's SSH access. Run a sync afterwards to apply.</p>
-              <pre class="cmd-block mb-0"><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-arg">--remove</span> &lt;linux_user&gt; &lt;github_user&gt;</code></pre>
+        <div class="grid-2">
+          <div class="code-panel">
+            <div class="code-panel-head">
+              <span>terminal</span>
+              <span>Grant access &amp; sync</span>
+            </div>
+            <pre><code><span class="cmd-cmt"># 1. Allow GitHub user "octocat" to log in as "ubuntu"</span>
+sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">add</span> <span class="cmd-arg">ubuntu octocat</span>
+
+<span class="cmd-cmt"># 2. Sync immediately (or wait up to 15 minutes)</span>
+sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span>
+
+<span class="cmd-cmt"># 3. Inspect the keys sshd will accept</span>
+<span class="cmd-bin">gh-sks</span> <span class="cmd-sub">keys</span> <span class="cmd-arg">ubuntu</span></code></pre>
+          </div>
+
+          <div class="code-panel">
+            <div class="code-panel-head">
+              <span>/etc/gh-sks/github_authorized_users</span>
+              <span>Config format</span>
+            </div>
+            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt;</span>
+<span class="cmd-cmt"># Multiple GitHub users can share a Linux user.</span>
+
+ubuntu octocat
+ubuntu defunkt
+
+<span class="cmd-cmt"># Separate deploy account</span>
+deploy torvalds</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- How It Works -->
+    <section id="how-it-works">
+      <div class="container">
+        <div class="section-head">
+          <h2>How It Works</h2>
+          <p>Explicit allowlist, offline-safe local cache, and untouched <code>authorized_keys</code> files.</p>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3 class="card-title"><span class="step-num">1</span>Explicit Allowlist</h3>
+            <p>
+              Map specific Linux accounts to specific GitHub usernames in <code>/etc/gh-sks/github_authorized_users</code>.
+              No other GitHub users are granted access.
+            </p>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title"><span class="step-num">2</span>Cached Every 15 Minutes</h3>
+            <p>
+              A hardened <code>systemd</code> timer runs <code>gh-sks sync</code> as an unprivileged <code>gh-sks</code> user, caching keys in <code>/var/lib/gh-sks/keys/</code>.
+              If GitHub is unreachable, existing cached keys stay intact.
+            </p>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title"><span class="step-num">3</span>Served to OpenSSH</h3>
+            <p>
+              <code>/etc/ssh/sshd_config.d/10-gh-sks.conf</code> configures <code>AuthorizedKeysCommand</code> to run <code>gh-sks keys %u</code>.
+              Your <code>~/.ssh/authorized_keys</code> files are never modified.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Commands -->
+    <section id="commands">
+      <div class="container">
+        <div class="section-head">
+          <h2>Commands</h2>
+          <p>Everything is managed through subcommands. Running <code>gh-sks</code> with no arguments prints help.</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3 class="card-title">Add Mapping</h3>
+            <p>Allow a specific GitHub user to log in as a Linux account.</p>
+            <div class="cmd-block">
+              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">add</span> <span class="cmd-arg">&lt;linux_user&gt; &lt;github_user&gt;</span></code></pre>
+              <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks add <linux_user> <github_user>"></button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">Remove Mapping</h3>
+            <p>Revoke a GitHub user's SSH access. Takes effect on the next sync.</p>
+            <div class="cmd-block">
+              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">remove</span> <span class="cmd-arg">&lt;linux_user&gt; &lt;github_user&gt;</span></code></pre>
+              <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks remove <linux_user> <github_user>"></button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">List Mappings</h3>
+            <p>Show all configured Linux to GitHub user mappings.</p>
+            <div class="cmd-block">
+              <pre><code><span class="cmd-bin">gh-sks</span> <span class="cmd-sub">list</span></code></pre>
+              <button class="copy-icon" type="button" title="Copy command" data-copy="gh-sks list"></button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">Sync Keys</h3>
+            <p>Refresh cached keys from GitHub now. Pass <code>--dry-run</code> to preview without writing.</p>
+            <div class="cmd-block">
+              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span> <span class="cmd-arg">[--dry-run]</span></code></pre>
+              <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks sync"></button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">Update</h3>
+            <p>Download, SHA-256 verify, and install the latest release. Preserves your config.</p>
+            <div class="cmd-block">
+              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">update</span></code></pre>
+              <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks update"></button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">Uninstall</h3>
+            <p>Remove the binary, systemd timer, <code>sshd</code> drop-in, cache, config, and service user.</p>
+            <div class="cmd-block">
+              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">uninstall</span></code></pre>
+              <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks uninstall"></button>
             </div>
           </div>
         </div>
       </div>
+    </section>
 
-      <div class="row g-4">
-        <!-- List -->
-        <div class="col-md-6">
-          <div class="card cmd-card h-100">
-            <div class="card-body">
-              <div class="d-flex align-items-center mb-2">
-                <i class="bi bi-list-ul text-info fs-4 me-2"></i>
-                <h5 class="card-title mb-0">List Mappings</h5>
-              </div>
-              <p class="card-text text-body-secondary small">Show all configured Linux &harr; GitHub user mappings.</p>
-              <pre class="cmd-block mb-0"><code><span class="cmd-bin">gh-sks</span> <span class="cmd-arg">--list</span></code></pre>
-            </div>
-          </div>
-        </div>
-
-        <!-- Sync -->
-        <div class="col-md-6">
-          <div class="card cmd-card h-100">
-            <div class="card-body">
-              <div class="d-flex align-items-center mb-2">
-                <i class="bi bi-arrow-repeat text-success fs-4 me-2"></i>
-                <h5 class="card-title mb-0">Sync Keys</h5>
-              </div>
-              <p class="card-text text-body-secondary small">Run an immediate sync. Also runs automatically every hour via systemd timer.</p>
-              <pre class="cmd-block mb-0"><code>sudo <span class="cmd-bin">gh-sks</span></code></pre>
-            </div>
-          </div>
+    <!-- Upgrading -->
+    <section id="upgrading">
+      <div class="container">
+        <div class="callout">
+          <h3>Upgrading from v1 (Bash version)</h3>
+          <p>
+            v1's <code>gh-sks --update</code> cannot install v2 because releases now ship compiled binaries.
+            Re-run the install one-liner above as root - your existing <code>/etc/gh-sks/github_authorized_users</code> file is preserved.
+          </p>
+          <ul>
+            <li>Once the first v2 sync succeeds and <code>sshd</code> checks pass, the installer automatically removes old <code># --- BEGIN gh-sks managed keys ---</code> blocks from <code>authorized_keys</code> (manual keys are kept).</li>
+            <li>Commands are now subcommands (<code>gh-sks add</code> instead of <code>--add</code>), and bare <code>gh-sks</code> shows help instead of syncing.</li>
+            <li>Keys sync every 15 minutes instead of hourly, and Linux usernames in config are case-sensitive.</li>
+          </ul>
         </div>
       </div>
+    </section>
 
-      <div class="row g-4">
-        <!-- Update -->
-        <div class="col-md-6">
-          <div class="card cmd-card h-100">
-            <div class="card-body">
-              <div class="d-flex align-items-center mb-2">
-                <i class="bi bi-download text-warning fs-4 me-2"></i>
-                <h5 class="card-title mb-0">Update</h5>
-              </div>
-              <p class="card-text text-body-secondary small">Download and install the latest release. Config and timer are preserved.</p>
-              <pre class="cmd-block mb-0"><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-arg">--update</span></code></pre>
-            </div>
-          </div>
-        </div>
+  </main>
 
-        <!-- Uninstall -->
-        <div class="col-md-6">
-          <div class="card cmd-card h-100">
-            <div class="card-body">
-              <div class="d-flex align-items-center mb-2">
-                <i class="bi bi-trash text-danger fs-4 me-2"></i>
-                <h5 class="card-title mb-0">Uninstall</h5>
-              </div>
-              <p class="card-text text-body-secondary small">Remove gh-sks, its systemd timer, config, and all managed key blocks.</p>
-              <pre class="cmd-block mb-0"><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-arg">--uninstall</span></code></pre>
-            </div>
-          </div>
-        </div>
-      </div>
-
-    </div>
-
-  </div>
-
-  <!-- ───────── Footer ───────── -->
-  <footer class="border-top py-4 text-center text-body-secondary">
+  <footer class="site-footer">
     <div class="container">
-      <p class="mb-0">
-        gh-sks is open-source —
-        <a href="https://github.com/BenDutton/gh-sks" target="_blank" rel="noopener">GitHub</a>
+      <p style="margin:0 0 0.4rem">
+        gh-sks is open-source -
+        <a href="https://github.com/BenDutton/gh-sks" target="_blank" rel="noopener">GitHub</a> &middot;
+        <a href="https://github.com/BenDutton/gh-sks/releases" target="_blank" rel="noopener">Releases</a> &middot;
+        <a href="https://github.com/BenDutton/gh-sks/issues" target="_blank" rel="noopener">Issues</a>
+      </p>
+      <p style="margin:0;font-size:0.82rem">
+        Not affiliated with or endorsed by GitHub.
       </p>
     </div>
   </footer>
 
-  <script src="https://ajax.googleapis.com/ajax/libs/bootstrap/5.3.3/js/bootstrap.min.js"></script>
+  <script>
+    const copySvg = '<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>';
+    const checkSvg = '<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>';
+
+    document.querySelectorAll('.copy-icon').forEach((btn) => {
+      btn.innerHTML = copySvg;
+    });
+
+    document.querySelectorAll('[data-copy]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        navigator.clipboard.writeText(btn.dataset.copy).then(() => {
+          btn.classList.add('copied');
+          if (btn.classList.contains('copy-btn')) {
+            btn.textContent = 'Copied!';
+            setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('copied'); }, 1500);
+          } else {
+            btn.innerHTML = checkSvg;
+            setTimeout(() => { btn.innerHTML = copySvg; btn.classList.remove('copied'); }, 1500);
+          }
+        });
+      });
+    });
+  </script>
 </body>
 </html>

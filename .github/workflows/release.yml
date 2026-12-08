@@ -14,18 +14,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Inject version into gh-sks.sh
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          sed -i "s/^VERSION=\"dev\"$/VERSION=\"${VERSION}\"/" gh-sks.sh
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
-          grep '^VERSION=' gh-sks.sh
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION}" \
+              -o "dist/gh-sks_linux_${arch}" ./cmd/gh-sks
+          done
+          cp install.sh dist/
+          (cd dist && sha256sum gh-sks_linux_* > checksums.txt && cat checksums.txt)
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: v${{ env.VERSION }}
           generate_release_notes: true
-          files: |
-            gh-sks.sh
-            install.sh
+          files: dist/*

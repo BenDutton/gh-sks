@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+      - name: Build linux binaries
+        run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -o /dev/null ./cmd/gh-sks
+          done
+
+      - name: Integration test (sshd -t and keys lookup)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openssh-server
+          sudo mkdir -p /run/sshd /etc/ssh/sshd_config.d /var/lib/gh-sks/keys
+          CGO_ENABLED=0 go build -o /tmp/gh-sks ./cmd/gh-sks
+          sudo install -m 0755 -o root -g root /tmp/gh-sks /usr/local/bin/gh-sks
+          sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin gh-sks || true
+          sudo tee /etc/ssh/sshd_config.d/10-gh-sks.conf >/dev/null <<'EOF'
+          AuthorizedKeysCommand /usr/local/bin/gh-sks keys %u
+          AuthorizedKeysCommandUser gh-sks
+          EOF
+          sudo sshd -t
+          echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey github:octocat" | sudo tee /var/lib/gh-sks/keys/testuser >/dev/null
+          sudo chown -R gh-sks:gh-sks /var/lib/gh-sks
+          got="$(sudo -u gh-sks /usr/local/bin/gh-sks keys testuser)"
+          test "$got" = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey github:octocat"
+          test -z "$(sudo -u gh-sks /usr/local/bin/gh-sks keys nonexistent)"

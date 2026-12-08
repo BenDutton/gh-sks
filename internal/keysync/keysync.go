@@ -1,0 +1,280 @@
+// Package keysync refreshes the key cache from GitHub.
+package keysync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"maps"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/BenDutton/gh-sks/internal/config"
+	"github.com/BenDutton/gh-sks/internal/github"
+	"github.com/BenDutton/gh-sks/internal/keycache"
+)
+
+// ErrLocked means another sync is already running.
+var ErrLocked = errors.New("another gh-sks sync is already in progress")
+
+// Fetcher returns a GitHub user's public keys. It returns
+// github.ErrNotFound for a confirmed missing user; any other error is
+// treated as transient.
+type Fetcher interface {
+	Keys(ctx context.Context, githubUser string) ([]string, error)
+}
+
+// Options configures a sync run.
+type Options struct {
+	ConfigPath  string
+	Cache       keycache.Cache
+	LockPath    string // ignored in dry-run mode
+	DryRun      bool
+	Fetcher     Fetcher
+	Logger      *slog.Logger
+	Out         io.Writer // dry-run key listings
+	Concurrency int
+}
+
+type fetchResult struct {
+	keys []string
+	err  error
+}
+
+// Run performs one sync. The config is the source of truth: mappings missing
+// from it lose their cached keys. A transient fetch failure preserves cached
+// keys only for the failing configured GitHub user so an outage cannot lock
+// anyone out or retain keys from removed mappings.
+func Run(ctx context.Context, opts Options) error {
+	log := opts.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	if opts.Concurrency <= 0 {
+		opts.Concurrency = 4
+	}
+
+	if opts.DryRun {
+		log.Info("Dry-run mode: no files will be modified")
+	} else if opts.LockPath != "" {
+		unlock, err := acquireLock(opts.LockPath, opts.Cache.UID, opts.Cache.GID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+
+	cfg, err := config.Load(opts.ConfigPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("config file not found: %s", opts.ConfigPath)
+	}
+	if err != nil {
+		return fmt.Errorf("reading config: %w", err)
+	}
+	for _, line := range cfg.Malformed {
+		log.Warn("Skipping malformed config line", "line", line)
+	}
+	if len(cfg.Mappings) == 0 {
+		log.Info("No mappings configured", "config", opts.ConfigPath)
+	}
+
+	results := fetchAll(ctx, opts.Fetcher, cfg.Mappings, opts.Concurrency)
+
+	var errs []error
+	for _, gh := range slices.Sorted(maps.Keys(results)) {
+		if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("github %s: %w", gh, err))
+		}
+	}
+
+	userMappings := map[string][]string{}
+	seen := map[config.Mapping]bool{}
+	for _, m := range cfg.Mappings {
+		if seen[m] {
+			continue
+		}
+		seen[m] = true
+		userMappings[m.LinuxUser] = append(userMappings[m.LinuxUser], m.GitHubUser)
+	}
+
+	var updated, unchanged, removed, failed int
+	for _, name := range slices.Sorted(maps.Keys(userMappings)) {
+		ghUsers := userMappings[name]
+		l := log.With("linux_user", name)
+
+		var hadFailure bool
+		for _, gh := range ghUsers {
+			if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
+				hadFailure = true
+				break
+			}
+		}
+
+		var cachedByUser map[string][]string
+		var have []byte
+		if hadFailure {
+			var err error
+			have, err = opts.Cache.Read(name)
+			if err != nil {
+				failed++
+				l.Error("Failed to read cached keys", "err", err)
+				errs = append(errs, fmt.Errorf("%s: %w", name, err))
+				continue
+			}
+			cachedByUser = parseCachedKeys(have)
+		}
+
+		var keys []string
+		for _, gh := range ghUsers {
+			r := results[gh]
+			ml := l.With("github_user", gh)
+			switch {
+			case errors.Is(r.err, github.ErrNotFound):
+				ml.Warn("GitHub user not found (HTTP 404)")
+			case r.err != nil:
+				ml.Error("Failed to fetch keys; keeping cached keys", "err", r.err)
+				keys = append(keys, cachedByUser[gh]...)
+			case len(r.keys) == 0:
+				ml.Warn("GitHub user has no public SSH keys")
+			default:
+				ml.Debug("Fetched keys", "keys", len(r.keys))
+				for _, k := range r.keys {
+					keys = append(keys, k+" github:"+gh)
+				}
+			}
+		}
+
+		if opts.DryRun {
+			if !hadFailure {
+				have, _ = opts.Cache.Read(name)
+			}
+			want := keycache.Render(keys)
+			if string(have) == string(want) {
+				if !hadFailure {
+					unchanged++
+				}
+				l.Info("[dry-run] Cached keys unchanged", "keys", len(keys))
+			} else {
+				updated++
+				l.Info("[dry-run] Would update cached keys", "keys", len(keys))
+			}
+			if hadFailure {
+				failed++
+			}
+			for _, k := range keys {
+				fmt.Fprintf(opts.Out, "  %s\n", k)
+			}
+			continue
+		}
+		changed, err := opts.Cache.Write(name, keys)
+		if err != nil {
+			failed++
+			l.Error("Failed to update cached keys", "err", err)
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			continue
+		}
+		if changed {
+			updated++
+			l.Info("Updated cached keys", "keys", len(keys))
+		} else if !hadFailure {
+			unchanged++
+		}
+		if hadFailure {
+			failed++
+		}
+	}
+
+	cached, err := opts.Cache.Users()
+	if err != nil {
+		errs = append(errs, fmt.Errorf("listing cache: %w", err))
+	}
+	for _, name := range cached {
+		if _, ok := userMappings[name]; ok {
+			continue
+		}
+		l := log.With("linux_user", name)
+		if opts.DryRun {
+			removed++
+			l.Info("[dry-run] Would remove cached keys for unmapped user")
+			continue
+		}
+		if err := opts.Cache.Remove(name); err != nil {
+			failed++
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			continue
+		}
+		removed++
+		l.Info("Removed cached keys for unmapped user")
+	}
+
+	if opts.DryRun {
+		log.Info("Dry-run complete", "would_update", updated, "unchanged", unchanged, "would_remove", removed, "failed", failed)
+	} else {
+		log.Info("Sync complete", "updated", updated, "unchanged", unchanged, "removed", removed, "failed", failed)
+	}
+	return errors.Join(errs...)
+}
+
+func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {
+	var users []string
+	seen := make(map[string]bool, len(mappings))
+	for _, m := range mappings {
+		if !seen[m.GitHubUser] {
+			seen[m.GitHubUser] = true
+			users = append(users, m.GitHubUser)
+		}
+	}
+
+	results := make(map[string]fetchResult, len(users))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, concurrency)
+	for _, gh := range users {
+		wg.Add(1)
+		go func(gh string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			keys, err := f.Keys(ctx, gh)
+			mu.Lock()
+			results[gh] = fetchResult{keys: keys, err: err}
+			mu.Unlock()
+		}(gh)
+	}
+	wg.Wait()
+	return results
+}
+
+func parseCachedKeys(data []byte) map[string][]string {
+	byUser := map[string][]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if user, ok := cachedKeyOwner(line); ok {
+			byUser[user] = append(byUser[user], line)
+		}
+	}
+	return byUser
+}
+
+func cachedKeyOwner(line string) (string, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 3 {
+		return "", false
+	}
+	user, ok := strings.CutPrefix(fields[len(fields)-1], "github:")
+	if !ok || user == "" {
+		return "", false
+	}
+	return strings.ToLower(user), true
+}

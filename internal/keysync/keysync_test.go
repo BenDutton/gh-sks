@@ -1,0 +1,184 @@
+package keysync
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/BenDutton/gh-sks/internal/github"
+	"github.com/BenDutton/gh-sks/internal/keycache"
+)
+
+type fakeFetcher map[string]any // []string or error
+
+func (f fakeFetcher) Keys(_ context.Context, user string) ([]string, error) {
+	switch v := f[user].(type) {
+	case []string:
+		return v, nil
+	case error:
+		return nil, v
+	}
+	return nil, github.ErrNotFound
+}
+
+func setup(t *testing.T, config string) (Options, keycache.Cache) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	if err := os.WriteFile(cfg, []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cache := keycache.Cache{Dir: filepath.Join(dir, "keys"), UID: -1, GID: -1}
+	return Options{
+		ConfigPath: cfg,
+		Cache:      cache,
+		LockPath:   filepath.Join(dir, "sync.lock"),
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Out:        io.Discard,
+	}, cache
+}
+
+func read(t *testing.T, c keycache.Cache, user string) string {
+	t.Helper()
+	b, err := c.Read(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestRun(t *testing.T) {
+	opts, cache := setup(t, "alice octocat\nalice OctoCat\nalice defunkt\nbob flaky\ncarol ghost\n")
+	for user, keys := range map[string][]string{
+		"bob":   {"ssh-rsa OLD github:flaky"},
+		"carol": {"ssh-rsa REVOKED github:ghost"},
+		"dave":  {"ssh-rsa UNMAPPED github:x"},
+	} {
+		if _, err := cache.Write(user, keys); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts.Fetcher = fakeFetcher{
+		"octocat": []string{"ssh-ed25519 A"},
+		"defunkt": []string{"ssh-rsa B"},
+		"flaky":   errors.New("timeout"),
+	}
+
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+
+	if got, want := read(t, cache, "alice"), "ssh-ed25519 A github:octocat\nssh-rsa B github:defunkt\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+	if got, want := read(t, cache, "bob"), "ssh-rsa OLD github:flaky\n"; got != want {
+		t.Errorf("bob (transient failure) = %q, want preserved %q", got, want)
+	}
+	if got := read(t, cache, "carol"); got != "" {
+		t.Errorf("carol (404) = %q, want removed", got)
+	}
+	if got := read(t, cache, "dave"); got != "" {
+		t.Errorf("dave (unmapped) = %q, want removed", got)
+	}
+}
+
+func TestRunRevokesRemovedMappingOnFetchFailure(t *testing.T) {
+	opts, cache := setup(t, "alice good\nalice flaky\nbob flaky\n")
+	for user, keys := range map[string][]string{
+		"alice": {
+			"ssh-ed25519 OLD github:olduser",
+			"ssh-ed25519 GOOD_OLD github:good",
+			"ssh-rsa FLAKY_CACHED github:flaky",
+		},
+		"bob": {
+			"ssh-ed25519 OLD github:olduser",
+		},
+	} {
+		if _, err := cache.Write(user, keys); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts.Fetcher = fakeFetcher{
+		"good":  []string{"ssh-ed25519 GOOD_NEW"},
+		"flaky": errors.New("timeout"),
+	}
+
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+
+	wantAlice := "ssh-ed25519 GOOD_NEW github:good\nssh-rsa FLAKY_CACHED github:flaky\n"
+	if got := read(t, cache, "alice"); got != wantAlice {
+		t.Errorf("alice = %q, want %q", got, wantAlice)
+	}
+	if got := read(t, cache, "bob"); got != "" {
+		t.Errorf("bob = %q, want removed when only cached key was from removed mapping", got)
+	}
+}
+
+func TestRunDryRunWritesNothing(t *testing.T) {
+	opts, cache := setup(t, "alice octocat\n")
+	if _, err := cache.Write("dave", []string{"k"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.DryRun = true
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}
+
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want nothing written", got)
+	}
+	if got := read(t, cache, "dave"); got != "k\n" {
+		t.Errorf("dave = %q, want untouched", got)
+	}
+}
+
+func TestRunMissingConfigLeavesCache(t *testing.T) {
+	opts, cache := setup(t, "")
+	os.Remove(opts.ConfigPath)
+	if _, err := cache.Write("alice", []string{"k"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("expected error for missing config")
+	}
+	if got := read(t, cache, "alice"); got != "k\n" {
+		t.Errorf("alice = %q, want untouched", got)
+	}
+}
+
+func TestRunLocked(t *testing.T) {
+	opts, _ := setup(t, "")
+	unlock, err := acquireLock(opts.LockPath, -1, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	opts.Fetcher = fakeFetcher{}
+	if err := Run(context.Background(), opts); !errors.Is(err, ErrLocked) {
+		t.Errorf("err = %v, want ErrLocked", err)
+	}
+}
+
+func TestAcquireLockRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "sync.lock")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if unlock, err := acquireLock(link, -1, -1); err == nil {
+		unlock()
+		t.Fatal("acquireLock succeeded on symlink, want error")
+	}
+}

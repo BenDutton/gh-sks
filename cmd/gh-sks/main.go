@@ -1,0 +1,345 @@
+// Command gh-sks lets GitHub users log in over SSH with their GitHub public
+// keys. A systemd timer caches keys from github.com/<user>.keys and sshd reads
+// the cache at login through AuthorizedKeysCommand.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"os/exec"
+	"os/signal"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"text/tabwriter"
+
+	"github.com/BenDutton/gh-sks/internal/config"
+	"github.com/BenDutton/gh-sks/internal/github"
+	"github.com/BenDutton/gh-sks/internal/keycache"
+	"github.com/BenDutton/gh-sks/internal/keysync"
+	"github.com/BenDutton/gh-sks/internal/selfupdate"
+	"github.com/BenDutton/gh-sks/internal/setup"
+)
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+const usage = `Usage: gh-sks <command> [arguments]
+
+Let GitHub users log in over SSH using the public keys on their GitHub account.
+
+Commands:
+  add <linux_user> <github_user>      Allow a GitHub user to log in as a Linux user
+  remove <linux_user> <github_user>   Remove a mapping
+  list                                List configured mappings
+  sync [--dry-run]                    Refresh cached keys from GitHub now
+  keys <linux_user>                   Print cached keys (used by sshd)
+  install                             Install or repair the system integration
+  update                              Update to the latest release
+  uninstall                           Remove gh-sks from this system
+  version                             Print the version
+  help                                Show this help
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+type app struct {
+	paths  setup.Paths
+	stdout io.Writer
+	stderr io.Writer
+	log    *slog.Logger
+}
+
+type usageError string
+
+func (e usageError) Error() string { return string(e) }
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	a := &app{
+		paths:  setup.Default,
+		stdout: stdout,
+		stderr: stderr,
+		log:    newLogger(stderr),
+	}
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+
+	cmd, rest := args[0], args[1:]
+	var err error
+	switch cmd {
+	case "add":
+		err = a.add(rest)
+	case "remove":
+		err = a.remove(rest)
+	case "list":
+		err = a.list(rest)
+	case "sync":
+		err = a.sync(ctx, rest)
+	case "keys":
+		err = a.keys(rest)
+	case "install":
+		err = a.install(ctx, rest)
+	case "update":
+		err = a.update(ctx, rest)
+	case "uninstall":
+		err = a.uninstall(ctx, rest)
+	case "version":
+		fmt.Fprintf(stdout, "gh-sks %s\n", version)
+	case "help", "-h", "--help":
+		fmt.Fprint(stdout, usage)
+	default:
+		err = usageError(fmt.Sprintf("unknown command %q\n\n%s", cmd, usage))
+	}
+
+	var ue usageError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &ue):
+		fmt.Fprintf(stderr, "gh-sks: %v\n", err)
+		return 2
+	case errors.Is(err, keysync.ErrLocked):
+		a.log.Warn(err.Error())
+		return 1
+	default:
+		a.log.Error(err.Error())
+		return 1
+	}
+}
+
+func requireRoot(cmd string) error {
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("'gh-sks %s' must be run as root (use sudo)", cmd)
+	}
+	return nil
+}
+
+func noArgs(cmd string, args []string) error {
+	if len(args) != 0 {
+		return usageError("usage: gh-sks " + cmd)
+	}
+	return nil
+}
+
+func mappingArgs(cmd string, args []string) (config.Mapping, error) {
+	if len(args) != 2 {
+		return config.Mapping{}, usageError(fmt.Sprintf("usage: gh-sks %s <linux_user> <github_user>", cmd))
+	}
+	m, err := config.NewMapping(args[0], args[1])
+	if err != nil {
+		return config.Mapping{}, usageError(err.Error())
+	}
+	return m, nil
+}
+
+func (a *app) add(args []string) error {
+	m, err := mappingArgs("add", args)
+	if err != nil {
+		return err
+	}
+	if err := requireRoot("add"); err != nil {
+		return err
+	}
+	if _, err := user.Lookup(m.LinuxUser); err != nil {
+		a.log.Warn("Linux user does not exist on this system", "linux_user", m.LinuxUser)
+	}
+	added, err := config.Add(a.paths.ConfigFile, m)
+	if err != nil {
+		return err
+	}
+	if !added {
+		a.log.Warn("Mapping already exists", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
+		return nil
+	}
+	a.log.Info("Added mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
+	a.log.Info("Run 'sudo gh-sks sync' to apply now, or wait for the next scheduled sync")
+	return nil
+}
+
+func (a *app) remove(args []string) error {
+	m, err := mappingArgs("remove", args)
+	if err != nil {
+		return err
+	}
+	if err := requireRoot("remove"); err != nil {
+		return err
+	}
+	removed, err := config.Remove(a.paths.ConfigFile, m)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("config file not found: %s", a.paths.ConfigFile)
+	}
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return fmt.Errorf("mapping not found: %s", m)
+	}
+	a.log.Info("Removed mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
+	a.log.Info("Run 'sudo gh-sks sync' to revoke access now, or wait for the next scheduled sync")
+	return nil
+}
+
+func (a *app) list(args []string) error {
+	if err := noArgs("list", args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(a.paths.ConfigFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("config file not found: %s", a.paths.ConfigFile)
+	}
+	if err != nil {
+		return err
+	}
+	if len(cfg.Mappings) == 0 {
+		fmt.Fprintln(a.stdout, "No mappings configured.")
+		return nil
+	}
+	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER")
+	for _, m := range cfg.Mappings {
+		fmt.Fprintf(tw, "%s\t%s\n", m.LinuxUser, m.GitHubUser)
+	}
+	return tw.Flush()
+}
+
+func (a *app) cache() keycache.Cache {
+	c := keycache.Cache{Dir: a.paths.CacheDir, UID: -1, GID: -1}
+	// When root runs a manual sync, keep files owned by the service account
+	// so the timer can keep updating them.
+	if os.Geteuid() == 0 {
+		if u, err := user.Lookup(setup.ServiceUser); err == nil {
+			c.UID, _ = strconv.Atoi(u.Uid)
+			c.GID, _ = strconv.Atoi(u.Gid)
+		}
+	}
+	return c
+}
+
+func (a *app) sync(ctx context.Context, args []string) error {
+	const syncUsage = usageError("usage: gh-sks sync [--dry-run]")
+	fset := flag.NewFlagSet("sync", flag.ContinueOnError)
+	fset.SetOutput(io.Discard)
+	dryRun := fset.Bool("dry-run", false, "")
+	if err := fset.Parse(args); err != nil || fset.NArg() != 0 {
+		return syncUsage
+	}
+	// Drop privileges to the gh-sks service account when invoked as root so
+	// manual syncs never traverse or modify the service-owned state directory
+	// with root privileges.
+	if os.Geteuid() == 0 {
+		if u, err := user.Lookup(setup.ServiceUser); err == nil {
+			uid, uErr := strconv.ParseUint(u.Uid, 10, 32)
+			gid, gErr := strconv.ParseUint(u.Gid, 10, 32)
+			if uErr == nil && gErr == nil {
+				self, err := selfPath()
+				if err != nil {
+					return err
+				}
+				cmd := exec.CommandContext(ctx, self, append([]string{"sync"}, args...)...)
+				cmd.Stdout, cmd.Stderr = a.stdout, a.stderr
+				cmd.SysProcAttr = &syscall.SysProcAttr{
+					Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)},
+				}
+				return cmd.Run()
+			}
+		}
+	}
+	return keysync.Run(ctx, keysync.Options{
+		ConfigPath: a.paths.ConfigFile,
+		Cache:      a.cache(),
+		LockPath:   a.paths.LockFile,
+		DryRun:     *dryRun,
+		Fetcher:    github.New("gh-sks/" + version),
+		Logger:     a.log,
+		Out:        a.stdout,
+	})
+}
+
+// keys is invoked by sshd for every public-key login attempt. It only reads
+// the local cache so logins never depend on GitHub being reachable.
+func (a *app) keys(args []string) error {
+	if len(args) != 1 {
+		return usageError("usage: gh-sks keys <linux_user>")
+	}
+	data, err := a.cache().Read(args[0])
+	if err != nil {
+		return err
+	}
+	_, err = a.stdout.Write(data)
+	return err
+}
+
+func selfPath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(exe)
+}
+
+func (a *app) install(ctx context.Context, args []string) error {
+	if err := noArgs("install", args); err != nil {
+		return err
+	}
+	if err := requireRoot("install"); err != nil {
+		return err
+	}
+	self, err := selfPath()
+	if err != nil {
+		return err
+	}
+	in := setup.New(a.log)
+	in.Paths = a.paths
+	return in.Install(ctx, self)
+}
+
+func (a *app) update(ctx context.Context, args []string) error {
+	if err := noArgs("update", args); err != nil {
+		return err
+	}
+	if err := requireRoot("update"); err != nil {
+		return err
+	}
+	target := a.paths.Binary
+	u := selfupdate.New()
+	a.log.Info("Downloading latest release", "url", u.BaseURL)
+	newVersion, err := u.Update(ctx, target)
+	if err != nil {
+		return fmt.Errorf("update failed: %w", err)
+	}
+	a.log.Info("Updated binary", "from", version, "to", newVersion)
+
+	// Let the new binary refresh units and sshd config it may have changed.
+	cmd := exec.CommandContext(ctx, target, "install")
+	cmd.Stdout, cmd.Stderr = a.stdout, a.stderr
+	return cmd.Run()
+}
+
+func (a *app) uninstall(ctx context.Context, args []string) error {
+	if err := noArgs("uninstall", args); err != nil {
+		return err
+	}
+	if err := requireRoot("uninstall"); err != nil {
+		return err
+	}
+	in := setup.New(a.log)
+	in.Paths = a.paths
+	if err := in.Uninstall(ctx); err != nil {
+		return err
+	}
+	a.log.Info("Uninstall complete")
+	return nil
+}
