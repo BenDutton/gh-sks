@@ -1,0 +1,305 @@
+//go:build unix
+
+package status
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/BenDutton/gh-sks/internal/setup"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
+)
+
+var now = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+type fixture struct {
+	opts    Options
+	timer   string
+	service string
+	sshdT   map[string]string // linux user -> sshd -T output
+	sysErr  error
+}
+
+func newFixture(t *testing.T, config string) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	p := setup.Paths{
+		Binary:     "/usr/local/bin/gh-sks",
+		ConfigFile: filepath.Join(dir, "users"),
+		CacheDir:   filepath.Join(dir, "keys"),
+		StateFile:  filepath.Join(dir, "status.json"),
+		SSHDConfig: filepath.Join(dir, "sshd_config"),
+		SSHDDropIn: filepath.Join(dir, "10-gh-sks.conf"),
+	}
+	write(t, p.ConfigFile, config)
+	write(t, p.SSHDConfig, "Include /etc/ssh/sshd_config.d/*.conf\n")
+	write(t, p.SSHDDropIn, setup.SSHDDropIn(p.Binary))
+	if err := os.MkdirAll(p.CacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	good := "authorizedkeyscommand /usr/local/bin/gh-sks keys %u\nauthorizedkeyscommanduser gh-sks\n"
+	f := &fixture{
+		timer:   "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nLastTriggerUSec=Mon 2026-06-01 11:50:00 UTC\nNextElapseUSecRealtime=Mon 2026-06-01 12:05:00 UTC\n",
+		service: "Result=success\n",
+		sshdT:   map[string]string{"alice": good, "bob": good, "root": good},
+	}
+	f.opts = Options{
+		Paths:       p,
+		IsRoot:      true,
+		SSHD:        "sshd",
+		Now:         func() time.Time { return now },
+		UserExists:  func(string) bool { return true },
+		CheckBinary: func(string) []string { return nil },
+		RunOutput: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if f.sysErr != nil {
+				return nil, f.sysErr
+			}
+			switch {
+			case name == "systemctl" && args[1] == "gh-sks.timer":
+				return []byte(f.timer), nil
+			case name == "systemctl" && args[1] == "gh-sks.service":
+				return []byte(f.service), nil
+			case name == "sshd":
+				u := strings.TrimPrefix(strings.Split(args[2], ",")[0], "user=")
+				return []byte(f.sshdT[u]), nil
+			}
+			return nil, errors.New("unexpected command " + name)
+		},
+	}
+	return f
+}
+
+func write(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fixture) cache(t *testing.T, linuxUser, data string) {
+	write(t, filepath.Join(f.opts.Paths.CacheDir, linuxUser), data)
+}
+
+func (f *fixture) state(t *testing.T, st *syncstate.State) {
+	t.Helper()
+	if err := syncstate.Save(f.opts.Paths.StateFile, st, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func at(d time.Duration) *time.Time {
+	t := now.Add(-d)
+	return &t
+}
+
+func synced(d time.Duration, users map[string]*syncstate.User, errs ...string) *syncstate.State {
+	return &syncstate.State{
+		LastRun:           &syncstate.Run{Started: *at(d), Finished: *at(d), Errors: errs},
+		LastSuccessfulRun: at(d),
+		Users:             users,
+	}
+}
+
+func ok(d time.Duration, keys int) *syncstate.User {
+	return &syncstate.User{Result: syncstate.ResultOK, LastAttempt: *at(d), LastSuccess: at(d), Keys: keys}
+}
+
+func render(t *testing.T, r *Report) string {
+	t.Helper()
+	var b bytes.Buffer
+	if err := r.Write(&b); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+func assertProblem(t *testing.T, r *Report, substr string) {
+	t.Helper()
+	for _, p := range r.Problems {
+		if strings.Contains(p, substr) {
+			return
+		}
+	}
+	t.Errorf("no problem containing %q in %q", substr, r.Problems)
+}
+
+func findMapping(t *testing.T, r *Report, gh string) Mapping {
+	t.Helper()
+	for _, m := range r.Mappings {
+		if m.GitHubUser == gh {
+			return m
+		}
+	}
+	t.Fatalf("mapping for %s not reported", gh)
+	return Mapping{}
+}
+
+func TestHealthy(t *testing.T) {
+	f := newFixture(t, "alice octocat\nalice defunkt\nbob octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\nssh-rsa B github:defunkt\n")
+	f.cache(t, "bob", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(5*time.Minute, map[string]*syncstate.User{
+		"octocat": ok(5*time.Minute, 1),
+		"defunkt": ok(5*time.Minute, 1),
+	}))
+
+	r := Check(context.Background(), f.opts)
+	if !r.Healthy() || len(r.Unchecked) != 0 {
+		t.Fatalf("problems = %q, unchecked = %q", r.Problems, r.Unchecked)
+	}
+	out := render(t, r)
+	for _, want := range []string{"5m ago", "Next run: Mon 2026-06-01 12:05:00 UTC", "Effective config uses gh-sks for: alice, bob", "No problems found."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// GitHub outages leave the cache untouched, so status must report how old
+// the cached keys really are from recorded fetch times.
+func TestGitHubUnreachableKeepsCachedKeysButFlagsStaleness(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	st := synced(5*time.Minute, map[string]*syncstate.User{
+		"octocat": {Result: syncstate.ResultError, LastAttempt: *at(5 * time.Minute), LastSuccess: at(3 * time.Hour), Error: "dial tcp: i/o timeout"},
+	}, "github octocat: dial tcp: i/o timeout")
+	st.LastSuccessfulRun = at(3 * time.Hour)
+	f.state(t, st)
+	// Touch the cache file now so a check based on mtime would look fresh.
+	if err := os.Chtimes(filepath.Join(f.opts.Paths.CacheDir, "alice"), now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	r := Check(context.Background(), f.opts)
+	m := findMapping(t, r, "octocat")
+	if m.Status != "failed (stale)" || m.CachedKeys != 1 || !m.LastSuccess.Equal(*at(3 * time.Hour)) {
+		t.Errorf("mapping = %+v", m)
+	}
+	assertProblem(t, r, "alice <- octocat: last fetch failed (dial tcp: i/o timeout); 1 cached key(s) still in use, last successful fetch 3h0m ago")
+	assertProblem(t, r, "Last sync finished with 1 error(s)")
+	out := render(t, r)
+	if !strings.Contains(out, "Last error-free sync:  ") || !strings.Contains(out, "3h0m ago") {
+		t.Errorf("output does not show last error-free sync:\n%s", out)
+	}
+}
+
+func TestBeforeFirstSync(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	r := Check(context.Background(), f.opts)
+	if r.Healthy() || !r.StateMissing {
+		t.Fatalf("Healthy = %v, StateMissing = %v", r.Healthy(), r.StateMissing)
+	}
+	assertProblem(t, r, "No sync has been recorded yet")
+	if m := findMapping(t, r, "octocat"); m.Status != "not synced" || m.CachedKeys != 0 {
+		t.Errorf("mapping = %+v", m)
+	}
+	out := render(t, r)
+	if !strings.Contains(out, "Last sync:             never") || !strings.Contains(out, "unknown") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestMappingProblems(t *testing.T) {
+	f := newFixture(t, "alice octocat\nalice ghost\nalice empty\nalice newbie\nbob octocat\nnobody octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.opts.UserExists = func(name string) bool { return name != "nobody" }
+	f.sshdT["nobody"] = f.sshdT["alice"]
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{
+		"octocat": ok(time.Minute, 1),
+		"ghost":   {Result: syncstate.ResultNotFound, LastAttempt: *at(time.Minute)},
+		"empty":   {Result: syncstate.ResultNoKeys, LastAttempt: *at(time.Minute), LastSuccess: at(time.Minute)},
+	}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- ghost: GitHub user not found")
+	assertProblem(t, r, "alice <- empty: GitHub user has no public SSH keys")
+	assertProblem(t, r, "alice <- newbie: not fetched yet")
+	assertProblem(t, r, "bob <- octocat: 1 key(s) on GitHub but none cached")
+	assertProblem(t, r, "Linux user nobody does not exist")
+	if m := findMapping(t, r, "ghost"); m.Status != "not found" {
+		t.Errorf("ghost status = %q", m.Status)
+	}
+	if got := len(r.Problems); got != 6 {
+		t.Errorf("got %d problems, want 6: %q", got, r.Problems)
+	}
+}
+
+func TestStaleSync(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(2*time.Hour, map[string]*syncstate.User{"octocat": ok(2*time.Hour, 1)}))
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "Last sync ran 2h0m ago")
+	assertProblem(t, r, "alice <- octocat: keys last fetched 2h0m ago")
+	if m := findMapping(t, r, "octocat"); m.Status != "ok (stale)" {
+		t.Errorf("status = %q", m.Status)
+	}
+}
+
+func TestTimerAndSSHDProblems(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+	f.timer = "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n"
+	f.service = "Result=exit-code\n"
+	f.sshdT["alice"] = "authorizedkeyscommand /other keys %u\nauthorizedkeyscommanduser nobody\n"
+	write(t, f.opts.Paths.SSHDDropIn, "# edited\n")
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "gh-sks.timer is disabled, not enabled")
+	assertProblem(t, r, "gh-sks.timer is inactive, not active")
+	assertProblem(t, r, "Last gh-sks.service run did not succeed (exit-code)")
+	assertProblem(t, r, "has been modified")
+	assertProblem(t, r, `sshd for alice: effective AuthorizedKeysCommand is "/other keys %u"`)
+
+	if err := os.Remove(f.opts.Paths.SSHDDropIn); err != nil {
+		t.Fatal(err)
+	}
+	f.timer = "LoadState=not-found\n"
+	r = Check(context.Background(), f.opts)
+	assertProblem(t, r, "gh-sks.timer is not installed (not-found)")
+	assertProblem(t, r, "drop-in")
+}
+
+func TestUncheckedWithoutRootOrSystemd(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+	f.opts.IsRoot = false
+	f.sysErr = errors.New("systemctl: not found")
+
+	r := Check(context.Background(), f.opts)
+	if !r.Healthy() {
+		t.Errorf("checks that could not run were counted as problems: %q", r.Problems)
+	}
+	if len(r.Unchecked) != 2 {
+		t.Fatalf("Unchecked = %q, want timer and sshd", r.Unchecked)
+	}
+	out := render(t, r)
+	for _, want := range []string{"Not checked", "cannot query systemd: systemctl: not found", "requires root; run 'sudo gh-sks status'"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestAgo(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		10 * time.Second:             "just now",
+		14 * time.Minute:             "14m ago",
+		25*time.Hour + 3*time.Minute: "25h3m ago",
+		72 * time.Hour:               "3d ago",
+		-time.Minute:                 "in the future; check the system clock",
+	} {
+		if got := ago(now, now.Add(-d)); got != want {
+			t.Errorf("ago(%v) = %q, want %q", d, got, want)
+		}
+	}
+}

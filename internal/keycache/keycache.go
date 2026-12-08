@@ -135,3 +135,32 @@ func (c Cache) ensureDir() error {
 	}
 	return nil
 }
+
+// KeysByGitHubUser groups cached authorized_keys lines by the GitHub user
+// recorded in their trailing "github:<user>" comment. Lines without that
+// comment are ignored. GitHub usernames are lowercased.
+func KeysByGitHubUser(data []byte) map[string][]string {
+	byUser := map[string][]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if user, ok := keyOwner(line); ok {
+			byUser[user] = append(byUser[user], line)
+		}
+	}
+	return byUser
+}
+
+func keyOwner(line string) (string, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 3 {
+		return "", false
+	}
+	user, ok := strings.CutPrefix(fields[len(fields)-1], "github:")
+	if !ok || user == "" {
+		return "", false
+	}
+	return strings.ToLower(user), true
+}

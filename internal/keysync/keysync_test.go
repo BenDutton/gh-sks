@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/keycache"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
 
 type fakeFetcher map[string]any // []string or error
@@ -180,5 +182,78 @@ func TestAcquireLockRejectsSymlink(t *testing.T) {
 	if unlock, err := acquireLock(link, -1, -1); err == nil {
 		unlock()
 		t.Fatal("acquireLock succeeded on symlink, want error")
+	}
+}
+
+func TestRunRecordsFetchHistory(t *testing.T) {
+	opts, cache := setup(t, "alice octocat\nbob flaky\ncarol ghost\n")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := t0
+	opts.Now = func() time.Time { return now }
+
+	opts.Fetcher = fakeFetcher{
+		"octocat": []string{"ssh-ed25519 A"},
+		"flaky":   []string{"ssh-rsa B"},
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second run an hour later: flaky fails transiently and keeps its keys.
+	now = t0.Add(time.Hour)
+	opts.Fetcher = fakeFetcher{
+		"octocat": []string{"ssh-ed25519 A"},
+		"flaky":   errors.New("timeout"),
+	}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want fetch error")
+	}
+	if got := read(t, cache, "bob"); got != "ssh-rsa B github:flaky\n" {
+		t.Errorf("bob = %q, want preserved key", got)
+	}
+
+	st, err := syncstate.Load(opts.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastRun == nil || !st.LastRun.Finished.Equal(now) || len(st.LastRun.Errors) != 1 {
+		t.Errorf("LastRun = %+v, want finished at %v with 1 error", st.LastRun, now)
+	}
+	if st.LastSuccessfulRun == nil || !st.LastSuccessfulRun.Equal(t0) {
+		t.Errorf("LastSuccessfulRun = %v, want %v", st.LastSuccessfulRun, t0)
+	}
+	if u := st.Users["octocat"]; u == nil || u.Result != syncstate.ResultOK || !u.LastSuccess.Equal(now) || u.Keys != 1 {
+		t.Errorf("octocat = %+v, want ok at %v", u, now)
+	}
+	if u := st.Users["flaky"]; u == nil || u.Result != syncstate.ResultError || !u.LastSuccess.Equal(t0) || !u.LastAttempt.Equal(now) || u.Error != "timeout" {
+		t.Errorf("flaky = %+v, want error with last success %v", u, t0)
+	}
+	if u := st.Users["ghost"]; u == nil || u.Result != syncstate.ResultNotFound || u.LastSuccess != nil {
+		t.Errorf("ghost = %+v, want not_found with no success", u)
+	}
+
+	// Removing a mapping drops its history; dry runs record nothing.
+	if err := os.WriteFile(opts.ConfigPath, []byte("alice octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(2 * time.Hour)
+	dry := opts
+	dry.DryRun = true
+	if err := Run(context.Background(), dry); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := syncstate.Load(opts.StatePath); !st.LastRun.Finished.Equal(t0.Add(time.Hour)) {
+		t.Errorf("dry run updated state: %+v", st.LastRun)
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = syncstate.Load(opts.StatePath)
+	if _, ok := st.Users["flaky"]; ok || len(st.Users) != 1 {
+		t.Errorf("Users = %v, want only octocat", st.Users)
+	}
+	if st.LastSuccessfulRun == nil || !st.LastSuccessfulRun.Equal(now) {
+		t.Errorf("LastSuccessfulRun = %v, want %v", st.LastSuccessfulRun, now)
 	}
 }

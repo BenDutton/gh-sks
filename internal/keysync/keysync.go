@@ -13,10 +13,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/keycache"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
 
 // ErrLocked means another sync is already running.
@@ -39,6 +41,10 @@ type Options struct {
 	Logger      *slog.Logger
 	Out         io.Writer // dry-run key listings
 	Concurrency int
+	// StatePath, when set, records fetch outcomes for 'gh-sks status'.
+	// It is ignored in dry-run mode.
+	StatePath string
+	Now       func() time.Time // defaults to time.Now
 }
 
 type fetchResult struct {
@@ -61,6 +67,9 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 4
 	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
 
 	if opts.DryRun {
 		log.Info("Dry-run mode: no files will be modified")
@@ -72,6 +81,30 @@ func Run(ctx context.Context, opts Options) error {
 		defer unlock()
 	}
 
+	if opts.DryRun || opts.StatePath == "" {
+		return run(ctx, opts, log, nil)
+	}
+	st, err := syncstate.LoadForUpdate(opts.StatePath)
+	if err != nil {
+		log.Warn("Ignoring unreadable sync state; fetch history starts over", "path", opts.StatePath, "err", err)
+	}
+	started := opts.Now().UTC()
+	runErr := run(ctx, opts, log, st)
+	finished := opts.Now().UTC()
+	st.LastRun = &syncstate.Run{Started: started, Finished: finished}
+	if runErr != nil {
+		st.LastRun.Errors = strings.Split(runErr.Error(), "\n")
+	} else {
+		st.LastSuccessfulRun = &finished
+	}
+	if err := syncstate.Save(opts.StatePath, st, opts.Cache.UID, opts.Cache.GID); err != nil {
+		log.Warn("Failed to record sync state; 'gh-sks status' may be out of date", "path", opts.StatePath, "err", err)
+	}
+	return runErr
+}
+
+// run performs the sync. When st is non-nil, fetch outcomes are recorded in it.
+func run(ctx context.Context, opts Options, log *slog.Logger, st *syncstate.State) error {
 	cfg, err := config.Load(opts.ConfigPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("config file not found: %s", opts.ConfigPath)
@@ -87,6 +120,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	results := fetchAll(ctx, opts.Fetcher, cfg.Mappings, opts.Concurrency)
+	if st != nil {
+		record(st, results, opts.Now().UTC())
+	}
 
 	var errs []error
 	for _, gh := range slices.Sorted(maps.Keys(results)) {
@@ -129,7 +165,7 @@ func Run(ctx context.Context, opts Options) error {
 				errs = append(errs, fmt.Errorf("%s: %w", name, err))
 				continue
 			}
-			cachedByUser = parseCachedKeys(have)
+			cachedByUser = keycache.KeysByGitHubUser(have)
 		}
 
 		var keys []string
@@ -253,28 +289,21 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 	return results
 }
 
-func parseCachedKeys(data []byte) map[string][]string {
-	byUser := map[string][]string{}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
+// record stores fetch outcomes and forgets GitHub users no longer configured.
+func record(st *syncstate.State, results map[string]fetchResult, now time.Time) {
+	keep := make(map[string]bool, len(results))
+	for gh, r := range results {
+		keep[gh] = true
+		switch {
+		case errors.Is(r.err, github.ErrNotFound):
+			st.Record(gh, now, syncstate.ResultNotFound, 0, nil)
+		case r.err != nil:
+			st.Record(gh, now, syncstate.ResultError, 0, r.err)
+		case len(r.keys) == 0:
+			st.Record(gh, now, syncstate.ResultNoKeys, 0, nil)
+		default:
+			st.Record(gh, now, syncstate.ResultOK, len(r.keys), nil)
 		}
-		if user, ok := cachedKeyOwner(line); ok {
-			byUser[user] = append(byUser[user], line)
-		}
 	}
-	return byUser
-}
-
-func cachedKeyOwner(line string) (string, bool) {
-	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return "", false
-	}
-	user, ok := strings.CutPrefix(fields[len(fields)-1], "github:")
-	if !ok || user == "" {
-		return "", false
-	}
-	return strings.ToLower(user), true
+	st.Retain(keep)
 }

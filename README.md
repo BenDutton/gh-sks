@@ -35,15 +35,17 @@ gh-sks list                                     # list current mappings
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
 gh-sks keys <linux_user>                        # show cached keys for a user
+sudo gh-sks status                              # show sync, cached key, timer and sshd health
 sudo gh-sks update                              # update to the latest release
 sudo gh-sks uninstall                           # remove gh-sks, timer, sshd config, and cache
 ```
 
-To check sync logs or timer status:
+To check health at a glance, run `sudo gh-sks status`. It reports when each mapping's keys were last fetched successfully, mappings with missing keys or failed or stale syncs, whether `gh-sks.timer` is enabled and running, and whether `sshd` is effectively using gh-sks. It only reads local state, so it works while GitHub is unreachable. It exits with status 1 when it finds a problem, so you can use it in monitoring. Without `sudo`, the effective `sshd` check is skipped and listed as not checked.
+
+For full sync logs:
 
 ```bash
 journalctl -u gh-sks
-systemctl status gh-sks.timer
 ```
 
 You can also edit `/etc/gh-sks/github_authorized_users` directly, using one `<linux_user> <github_user>` pair per line (`#` comments and blank lines are ignored):

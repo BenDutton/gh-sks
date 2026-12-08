@@ -26,6 +26,7 @@ import (
 	"github.com/BenDutton/gh-sks/internal/keysync"
 	"github.com/BenDutton/gh-sks/internal/selfupdate"
 	"github.com/BenDutton/gh-sks/internal/setup"
+	"github.com/BenDutton/gh-sks/internal/status"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -41,6 +42,7 @@ Commands:
   list                                List configured mappings
   sync [--dry-run]                    Refresh cached keys from GitHub now
   keys <linux_user>                   Print cached keys (used by sshd)
+  status                              Show sync, cached key, timer and sshd health
   install                             Install or repair the system integration
   update                              Update to the latest release
   uninstall                           Remove gh-sks from this system
@@ -90,6 +92,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = a.sync(ctx, rest)
 	case "keys":
 		err = a.keys(rest)
+	case "status":
+		err = a.status(ctx, rest)
 	case "install":
 		err = a.install(ctx, rest)
 	case "update":
@@ -111,6 +115,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case errors.As(err, &ue):
 		fmt.Fprintf(stderr, "gh-sks: %v\n", err)
 		return 2
+	case errors.Is(err, errUnhealthy):
+		return 1
 	case errors.Is(err, keysync.ErrLocked):
 		a.log.Warn(err.Error())
 		return 1
@@ -262,6 +268,7 @@ func (a *app) sync(ctx context.Context, args []string) error {
 		Cache:      a.cache(),
 		LockPath:   a.paths.LockFile,
 		DryRun:     *dryRun,
+		StatePath:  a.paths.StateFile,
 		Fetcher:    github.New("gh-sks/" + version),
 		Logger:     a.log,
 		Out:        a.stdout,
@@ -280,6 +287,26 @@ func (a *app) keys(args []string) error {
 	}
 	_, err = a.stdout.Write(data)
 	return err
+}
+
+// errUnhealthy makes 'gh-sks status' exit non-zero after printing problems,
+// so it can be used from monitoring scripts.
+var errUnhealthy = errors.New("problems found")
+
+// status reports local health. It reads only local state so it works when
+// GitHub is unreachable; checks that need root are reported as not checked.
+func (a *app) status(ctx context.Context, args []string) error {
+	if err := noArgs("status", args); err != nil {
+		return err
+	}
+	r := status.Check(ctx, status.Options{Paths: a.paths, IsRoot: os.Geteuid() == 0})
+	if err := r.Write(a.stdout); err != nil {
+		return err
+	}
+	if !r.Healthy() {
+		return errUnhealthy
+	}
+	return nil
 }
 
 func selfPath() (string, error) {
