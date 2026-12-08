@@ -5,6 +5,7 @@
 package check
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -96,11 +97,11 @@ func (r Result) Errors() bool {
 	return slices.ContainsFunc(r.Problems, func(p Problem) bool { return p.Severity == Error })
 }
 
-// Run parses and checks the mapping file read from r. The error is only for
-// failing to read r.
+// Run parses and checks the mapping file read from r. The error is for
+// failing to read r, or for ctx ending before the check is done.
 //
 // Local checks may run getent and id, once per distinct Linux user.
-func Run(r io.Reader, opts Options) (Result, error) {
+func Run(ctx context.Context, r io.Reader, opts Options) (Result, error) {
 	f, err := config.Parse(r)
 	if err != nil {
 		return Result{}, err
@@ -109,13 +110,13 @@ func Run(r io.Reader, opts Options) (Result, error) {
 		opts.Now = time.Now
 	}
 	if opts.LookupUser == nil {
-		opts.LookupUser = nssLookupUser
+		opts.LookupUser = func(name string) (*user.User, error) { return nssLookupUser(ctx, name) }
 	}
 	if opts.LookupGroup == nil {
-		opts.LookupGroup = nssLookupGroup
+		opts.LookupGroup = func(name string) (*user.Group, error) { return nssLookupGroup(ctx, name) }
 	}
 	if opts.GroupIDs == nil {
-		opts.GroupIDs = nssGroupIDs
+		opts.GroupIDs = func(u *user.User) ([]string, error) { return nssGroupIDs(ctx, u) }
 	}
 
 	var ps []Problem
@@ -148,6 +149,11 @@ func Run(r io.Reader, opts Options) (Result, error) {
 		if !opts.Local {
 			continue
 		}
+		// Lookups run getent and id, which can block on an account
+		// service; stop as soon as the caller gives up.
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		acct := accounts.get(m.LinuxUser)
 		switch {
 		case acct.missing:
@@ -163,6 +169,11 @@ func Run(r io.Reader, opts Options) (Result, error) {
 		}
 	}
 
+	// A lookup killed by cancellation reads as a failed lookup; report the
+	// cancellation instead of a result built from it.
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	slices.SortStableFunc(ps, func(a, b Problem) int {
 		if a.Line != b.Line {
 			return a.Line - b.Line

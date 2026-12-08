@@ -400,7 +400,7 @@ func (a *app) check(ctx context.Context, args []string) error {
 	data, err := readAll(ctx, in)
 	var res check.Result
 	if err == nil {
-		res, err = check.Run(bytes.NewReader(data), check.Options{
+		res, err = check.Run(ctx, bytes.NewReader(data), check.Options{
 			Now:         a.now,
 			Local:       !noLocal,
 			LookupUser:  a.lookupUser,

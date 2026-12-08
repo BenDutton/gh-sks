@@ -37,7 +37,7 @@ func TestRunReportsProblems(t *testing.T) {
 		"root octocat",             // 10
 		"",                         // 11
 	}, "\n")
-	res, err := Run(strings.NewReader(in), Options{Now: fixedNow})
+	res, err := Run(context.Background(), strings.NewReader(in), Options{Now: fixedNow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestRunReportsProblems(t *testing.T) {
 }
 
 func TestRunCleanFile(t *testing.T) {
-	res, err := Run(strings.NewReader("alice octocat\nbob defunkt expires=2030-01-01T00:00:00Z\n"), Options{Now: fixedNow})
+	res, err := Run(context.Background(), strings.NewReader("alice octocat\nbob defunkt expires=2030-01-01T00:00:00Z\n"), Options{Now: fixedNow})
 	if err != nil || len(res.Problems) != 0 || res.Errors() {
 		t.Errorf("Run = %+v, %v; want no problems", res.Problems, err)
 	}
@@ -104,7 +104,7 @@ func TestRunLocalAccounts(t *testing.T) {
 	}
 
 	in := "alice octocat\nalice defunkt\nadmin octocat\ntoor octocat\nroot octocat\nmissing octocat\n"
-	res, err := Run(strings.NewReader(in), opts)
+	res, err := Run(context.Background(), strings.NewReader(in), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestRunLocalAccounts(t *testing.T) {
 	}
 
 	opts.Local = false
-	res, _ = Run(strings.NewReader(in), opts)
+	res, _ = Run(context.Background(), strings.NewReader(in), opts)
 	if len(res.Problems) != 1 || res.Problems[0].Line != 5 {
 		t.Errorf("without Local: %+v, want only the root warning", res.Problems)
 	}
@@ -157,7 +157,7 @@ func TestRunReportsIncompleteLocalChecks(t *testing.T) {
 		},
 		GroupIDs: func(*user.User) ([]string, error) { return nil, ioErr },
 	}
-	res, err := Run(strings.NewReader("flaky octocat\nalice octocat\nwheelprimary octocat\n"), opts)
+	res, err := Run(context.Background(), strings.NewReader("flaky octocat\nalice octocat\nwheelprimary octocat\n"), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestRunReportsIncompleteLocalChecks(t *testing.T) {
 }
 
 func TestFormatEscapesControlCharacters(t *testing.T) {
-	res, err := Run(strings.NewReader("alice\x1b[2J octocat\nalice\x1b[2J octocat\n"), Options{Now: fixedNow})
+	res, err := Run(context.Background(), strings.NewReader("alice\x1b[2J octocat\nalice\x1b[2J octocat\n"), Options{Now: fixedNow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,23 +194,44 @@ func TestNSSLookups(t *testing.T) {
 	if _, err := exec.LookPath("getent"); err != nil {
 		t.Skip("getent not installed")
 	}
-	u, err := nssLookupUser("root")
+	u, err := nssLookupUser(context.Background(), "root")
 	if err != nil || u.Uid != "0" {
 		t.Fatalf("nssLookupUser(root) = %+v, %v", u, err)
 	}
-	if gids, err := nssGroupIDs(u); err != nil || !slices.Contains(gids, "0") {
+	if gids, err := nssGroupIDs(context.Background(), u); err != nil || !slices.Contains(gids, "0") {
 		t.Errorf("nssGroupIDs(root) = %v, %v", gids, err)
 	}
 	var unknown user.UnknownUserError
-	if _, err := nssLookupUser("gh-sks-no-such-user"); !errors.As(err, &unknown) {
+	if _, err := nssLookupUser(context.Background(), "gh-sks-no-such-user"); !errors.As(err, &unknown) {
 		t.Errorf("missing user err = %v, want UnknownUserError", err)
 	}
 	var unknownGroup user.UnknownGroupError
-	if _, err := nssLookupGroup("gh-sks-no-such-group"); !errors.As(err, &unknownGroup) {
+	if _, err := nssLookupGroup(context.Background(), "gh-sks-no-such-group"); !errors.As(err, &unknownGroup) {
 		t.Errorf("missing group err = %v, want UnknownGroupError", err)
 	}
-	if g, err := nssLookupGroup("root"); err != nil || g.Gid != "0" {
+	if g, err := nssLookupGroup(context.Background(), "root"); err != nil || g.Gid != "0" {
 		t.Errorf("nssLookupGroup(root) = %+v, %v", g, err)
+	}
+}
+
+func TestRunStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	lookups := 0
+	opts := Options{
+		Now:   fixedNow,
+		Local: true,
+		LookupUser: func(name string) (*user.User, error) {
+			lookups++
+			cancel() // as if SIGTERM arrived during the first lookup
+			return nil, errors.New("signal: killed")
+		},
+	}
+	_, err := Run(ctx, strings.NewReader("alice octocat\nbob octocat\n"), opts)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Run err = %v, want context.Canceled", err)
+	}
+	if lookups != 1 {
+		t.Errorf("lookups = %d, want 1 (stop after cancellation)", lookups)
 	}
 }
 
@@ -234,7 +255,7 @@ func TestMatchesSync(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := Run(strings.NewReader(string(data)), Options{Now: fixedNow})
+			res, err := Run(context.Background(), strings.NewReader(string(data)), Options{Now: fixedNow})
 			if err != nil {
 				t.Fatal(err)
 			}

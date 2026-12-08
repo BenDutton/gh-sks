@@ -1,6 +1,7 @@
 package check
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -14,8 +15,8 @@ import (
 // getent and id, as sshd does, and fall back to os/user where those tools
 // are missing.
 
-func nssLookupUser(name string) (*user.User, error) {
-	out, err := exec.Command("getent", "passwd", "--", name).Output()
+func nssLookupUser(ctx context.Context, name string) (*user.User, error) {
+	out, err := exec.CommandContext(ctx, "getent", "passwd", "--", name).Output()
 	if errors.Is(err, exec.ErrNotFound) {
 		return user.Lookup(name)
 	}
@@ -32,8 +33,8 @@ func nssLookupUser(name string) (*user.User, error) {
 	return &user.User{Username: f[0], Uid: f[2], Gid: f[3]}, nil
 }
 
-func nssLookupGroup(name string) (*user.Group, error) {
-	out, err := exec.Command("getent", "group", "--", name).Output()
+func nssLookupGroup(ctx context.Context, name string) (*user.Group, error) {
+	out, err := exec.CommandContext(ctx, "getent", "group", "--", name).Output()
 	if errors.Is(err, exec.ErrNotFound) {
 		return user.LookupGroup(name)
 	}
@@ -51,8 +52,8 @@ func nssLookupGroup(name string) (*user.Group, error) {
 }
 
 // nssGroupIDs returns every group ID u belongs to, primary included.
-func nssGroupIDs(u *user.User) ([]string, error) {
-	out, err := exec.Command("id", "-G", "--", u.Username).Output()
+func nssGroupIDs(ctx context.Context, u *user.User) ([]string, error) {
+	out, err := exec.CommandContext(ctx, "id", "-G", "--", u.Username).Output()
 	if errors.Is(err, exec.ErrNotFound) {
 		return u.GroupIds()
 	}
