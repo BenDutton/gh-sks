@@ -123,7 +123,7 @@ pre code {
   display: flex;
   align-items: stretch;
   max-width: 740px;
-  margin: 0 auto 0.85rem;
+  margin: 0 auto 1.75rem;
   background: var(--bg-code);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -172,23 +172,6 @@ pre code {
 
 .copy-btn.copied {
   color: var(--accent);
-}
-
-.pills {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.5rem;
-  margin: 0 0 2rem;
-}
-
-.pill {
-  font-size: 0.8rem;
-  color: var(--text-muted);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 0.2rem 0.7rem;
 }
 
 .hero-actions {
@@ -315,6 +298,14 @@ section {
   color: var(--text-muted);
 }
 
+.card p + .cmd-block {
+  margin-top: auto;
+}
+
+.card:has(.cmd-block) p {
+  margin-bottom: 1rem;
+}
+
 /* Command blocks */
 .cmd-block {
   position: relative;
@@ -328,10 +319,6 @@ section {
   border-radius: 8px;
   padding: 0.65rem 0.75rem;
   min-width: 0;
-}
-
-.card .cmd-block {
-  margin-top: 1rem;
 }
 
 .cmd-block pre {

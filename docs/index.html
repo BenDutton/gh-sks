@@ -29,19 +29,13 @@
           </a>
         </div>
         <p class="hero-sub">
-          Grant <strong>specific GitHub users</strong> SSH access to your Linux server using their GitHub public keys.
-          Only the GitHub accounts you explicitly map to a Linux user are allowed - keys refresh every 15 minutes and are served straight to <code>sshd</code>.
+          Grant <strong>specific GitHub users</strong> SSH access to your Linux server using the public keys on their GitHub profile.
+          Only the usernames you explicitly allow can log in, and keys stay up to date automatically every 15 minutes.
         </p>
 
         <div class="install-box">
           <code><span class="prompt">$</span>curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash</code>
           <button class="copy-btn" type="button" data-copy="curl -fsSL https://github.com/BenDutton/gh-sks/releases/latest/download/install.sh | sudo bash">Copy</button>
-        </div>
-
-        <div class="pills">
-          <span class="pill">Linux amd64 &amp; arm64</span>
-          <span class="pill">systemd</span>
-          <span class="pill">OpenSSH</span>
         </div>
 
         <div class="hero-actions">
@@ -50,6 +44,48 @@
         </div>
       </div>
     </div>
+
+    <!-- Quick Start -->
+    <section id="quick-start">
+      <div class="container">
+        <div class="section-head">
+          <h2>Quick Start</h2>
+          <p>After installing, allow a GitHub user and run a sync.</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="code-panel">
+            <div class="code-panel-head">
+              <span>terminal</span>
+              <span>Grant access &amp; sync</span>
+            </div>
+            <pre><code><span class="cmd-cmt"># 1. Allow GitHub user "octocat" to log in as "ubuntu"</span>
+sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">add</span> <span class="cmd-arg">ubuntu octocat</span>
+
+<span class="cmd-cmt"># 2. Sync immediately (or wait up to 15 minutes)</span>
+sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span>
+
+<span class="cmd-cmt"># 3. Inspect the keys sshd will accept</span>
+<span class="cmd-bin">gh-sks</span> <span class="cmd-sub">keys</span> <span class="cmd-arg">ubuntu</span></code></pre>
+          </div>
+
+          <div class="code-panel">
+            <div class="code-panel-head">
+              <span>/etc/gh-sks/github_authorized_users</span>
+              <span>Config format</span>
+            </div>
+            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt;</span>
+<span class="cmd-cmt"># Multiple GitHub users can share a Linux user.</span>
+
+ubuntu octocat
+ubuntu defunkt
+
+<span class="cmd-cmt"># Separate deploy account</span>
+deploy torvalds</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <!-- How It Works -->
     <section id="how-it-works">
@@ -82,48 +118,6 @@
               <code>/etc/ssh/sshd_config.d/10-gh-sks.conf</code> configures <code>AuthorizedKeysCommand</code> to run <code>gh-sks keys %u</code>.
               Your <code>~/.ssh/authorized_keys</code> files are never modified.
             </p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Quick Start -->
-    <section id="quick-start">
-      <div class="container">
-        <div class="section-head">
-          <h2>Quick Start</h2>
-          <p>Install, allow a GitHub user, and verify the cached keys in under a minute.</p>
-        </div>
-
-        <div class="grid-2">
-          <div class="code-panel">
-            <div class="code-panel-head">
-              <span>terminal</span>
-              <span>Grant access &amp; sync</span>
-            </div>
-            <pre><code><span class="cmd-cmt"># 1. Allow GitHub user "octocat" to log in as "ubuntu"</span>
-sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">add</span> <span class="cmd-arg">ubuntu octocat</span>
-
-<span class="cmd-cmt"># 2. Sync immediately (or wait up to 15 minutes)</span>
-sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span>
-
-<span class="cmd-cmt"># 3. Inspect the keys sshd will accept</span>
-<span class="cmd-bin">gh-sks</span> <span class="cmd-sub">keys</span> <span class="cmd-arg">ubuntu</span></code></pre>
-          </div>
-
-          <div class="code-panel">
-            <div class="code-panel-head">
-              <span>/etc/gh-sks/github_authorized_users</span>
-              <span>Config format</span>
-            </div>
-            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt;</span>
-<span class="cmd-cmt"># Multiple GitHub users can share a Linux user.</span>
-
-ubuntu octocat
-ubuntu defunkt
-
-<span class="cmd-cmt"># Separate deploy account</span>
-deploy torvalds</code></pre>
           </div>
         </div>
       </div>
