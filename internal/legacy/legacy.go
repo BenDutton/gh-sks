@@ -21,7 +21,22 @@ import (
 const (
 	MarkerBegin = "# --- BEGIN gh-sks managed keys ---"
 	MarkerEnd   = "# --- END gh-sks managed keys ---"
+
+	// maxAuthorizedKeysBytes caps how much of any authorized_keys file legacy
+	// cleanup will read into memory, preventing OOM on huge or sparse files.
+	maxAuthorizedKeysBytes = 1 << 20
 )
+
+func readBounded(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxAuthorizedKeysBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxAuthorizedKeysBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes; refusing to process", maxAuthorizedKeysBytes)
+	}
+	return data, nil
+}
 
 // DefaultGlobs lists the authorized_keys files the Bash version managed.
 var DefaultGlobs = []string{"/home/*/.ssh/authorized_keys", "/root/.ssh/authorized_keys"}

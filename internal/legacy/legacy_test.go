@@ -3,6 +3,11 @@
 package legacy
 
 import (
+	"bytes"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -45,5 +50,25 @@ func TestParsePasswdAuthorizedKeys(t *testing.T) {
 	want := []string{"/root/.ssh/authorized_keys", "/srv/deploy/.ssh/authorized_keys"}
 	if !slices.Equal(got, want) {
 		t.Errorf("ParsePasswdAuthorizedKeys = %q, want %q", got, want)
+	}
+}
+
+func TestStripPathsRejectsOversizedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authorized_keys")
+	block := MarkerBegin + "\nssh-ed25519 AAAA github:alice\n" + MarkerEnd + "\n"
+	content := append([]byte(block), bytes.Repeat([]byte("a"), maxAuthorizedKeysBytes)...)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := StripPaths([]string{path}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("StripPaths err = %v, want oversized error", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, content) {
+		t.Errorf("oversized file was modified")
 	}
 }

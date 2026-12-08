@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -47,7 +46,7 @@ func stripFile(path string) (bool, error) {
 		f.Close()
 		return false, nil
 	}
-	data, err := io.ReadAll(f)
+	data, err := readBounded(f)
 	f.Close()
 	if err != nil {
 		return false, err

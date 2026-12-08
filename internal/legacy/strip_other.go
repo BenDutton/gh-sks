@@ -14,8 +14,16 @@ func stripFile(path string) (bool, error) {
 	if err != nil || !fi.Mode().IsRegular() {
 		return false, nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || !HasBlock(string(data)) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, nil
+	}
+	data, err := readBounded(f)
+	f.Close()
+	if err != nil {
+		return false, err
+	}
+	if !HasBlock(string(data)) {
 		return false, nil
 	}
 	uid, gid := -1, -1
