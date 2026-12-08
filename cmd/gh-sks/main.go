@@ -38,10 +38,12 @@ const usage = `Usage: gh-sks <command> [arguments]
 Let GitHub users log in over SSH using the public keys on their GitHub account.
 
 Commands:
-  add <linux_user> <github_user> [--expires <time>]
+  add <linux_user> <github_user> [--expires <time>] [--max-stale <duration>]
                                       Allow a GitHub user to log in as a Linux user,
                                       optionally until an RFC 3339 time such as
-                                      2025-06-30T17:00:00Z
+                                      2025-06-30T17:00:00Z, and with its own limit on
+                                      how long keys are served without a successful
+                                      sync (e.g. 24h, 7d or off)
   remove <linux_user> <github_user>   Remove a mapping
   list                                List configured mappings
   sync [--dry-run]                    Refresh cached keys from GitHub now
@@ -158,28 +160,27 @@ func mappingArgs(cmd string, args []string) (config.Mapping, error) {
 	return m, nil
 }
 
-const addUsage = usageError("usage: gh-sks add <linux_user> <github_user> [--expires <RFC 3339 time>]")
+const addUsage = usageError("usage: gh-sks add <linux_user> <github_user> [--expires <RFC 3339 time>] [--max-stale <duration|off>]")
 
-// addArgs parses add's arguments. --expires may appear before or after the
-// positional arguments, as "--expires X" or "--expires=X".
+// addArgs parses add's arguments. Flags may appear before or after the
+// positional arguments, as "--flag X" or "--flag=X".
 func (a *app) addArgs(args []string) (config.Mapping, error) {
 	var pos []string
-	var expires string
-	haveExpires := false
+	vals := map[string]string{}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		name, val, hasVal := strings.Cut(arg, "=")
-		if name != "--expires" && name != "-expires" {
-			if strings.HasPrefix(arg, "-") {
-				return config.Mapping{}, addUsage
-			}
+		name = "--" + strings.TrimLeft(name, "-")
+		if !strings.HasPrefix(arg, "-") {
 			pos = append(pos, arg)
 			continue
 		}
-		if haveExpires {
+		if name != "--expires" && name != "--max-stale" {
 			return config.Mapping{}, addUsage
 		}
-		haveExpires = true
+		if _, dup := vals[name]; dup {
+			return config.Mapping{}, addUsage
+		}
 		if !hasVal {
 			if i+1 >= len(args) {
 				return config.Mapping{}, addUsage
@@ -187,7 +188,7 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 			i++
 			val = args[i]
 		}
-		expires = val
+		vals[name] = val
 	}
 	if len(pos) != 2 {
 		return config.Mapping{}, addUsage
@@ -196,12 +197,17 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 	if err != nil {
 		return config.Mapping{}, usageError(err.Error())
 	}
-	if haveExpires {
-		if m.Expires, err = config.ParseExpiry(expires); err != nil {
+	if v, ok := vals["--expires"]; ok {
+		if m.Expires, err = config.ParseExpiry(v); err != nil {
 			return config.Mapping{}, usageError(err.Error())
 		}
 		if m.Expired(a.now()) {
 			return config.Mapping{}, usageError(fmt.Sprintf("expiration %s is not in the future", config.FormatExpiry(m.Expires)))
+		}
+	}
+	if v, ok := vals["--max-stale"]; ok {
+		if m.MaxStale, err = config.ParseMaxStale(v); err != nil {
+			return config.Mapping{}, usageError(err.Error())
 		}
 	}
 	return m, nil
@@ -223,12 +229,18 @@ func (a *app) add(args []string) error {
 		return err
 	}
 	attrs := []any{"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expires", expiresText(m.Expires)}
+	if m.MaxStale.Set() {
+		attrs = append(attrs, "max_stale", m.MaxStale.String())
+	}
+	if m.MaxStale.Enabled() && m.MaxStale.Duration() < time.Hour {
+		a.log.Warn("max_stale is under an hour; a few missed syncs will lock this user out", "max_stale", m.MaxStale.String())
+	}
 	switch res {
 	case config.Unchanged:
 		a.log.Warn("Mapping already exists", attrs...)
 		return nil
 	case config.Updated:
-		a.log.Info("Updated mapping expiration", attrs...)
+		a.log.Info("Updated mapping", attrs...)
 	default:
 		a.log.Info("Added mapping", attrs...)
 	}
@@ -274,17 +286,63 @@ func (a *app) list(args []string) error {
 		fmt.Fprintln(a.stdout, "No mappings configured.")
 		return nil
 	}
+	settings, _, _ := config.LoadSettings(a.paths.SettingsFile)
+	cache := keycache.Cache{Dir: a.paths.CacheDir, UID: -1, GID: -1}
+	synced := map[string]map[string]time.Time{} // linux user -> github user -> oldest sync
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	now := a.now()
-	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES")
+	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES\tMAX STALE\tLAST SYNC")
 	for _, m := range cfg.Mappings {
 		exp := expiresText(m.Expires)
 		if m.Expired(now) {
 			exp += " (expired)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp)
+		limit := cfg.MaxStaleFor(m.LinuxUser, m.GitHubUser, settings)
+		limitText := limit.String()
+		if !m.MaxStale.Set() {
+			limitText += " (default)"
+		}
+		if _, ok := synced[m.LinuxUser]; !ok && a.paths.CacheDir != "" {
+			synced[m.LinuxUser] = cachedSyncTimes(cache, m.LinuxUser)
+		}
+		last, known := synced[m.LinuxUser][m.GitHubUser]
+		lastText := "-"
+		switch {
+		case known && last.IsZero():
+			lastText = "unknown (cached by an older version)"
+		case known && limit.Stale(last, now):
+			lastText = config.FormatExpiry(last) + " (stale, not served)"
+		case known && limit.Enabled():
+			lastText = config.FormatExpiry(last) + " (served until " + config.FormatExpiry(last.Add(limit.Duration())) + ")"
+		case known:
+			lastText = config.FormatExpiry(last)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp, limitText, lastText)
 	}
 	return tw.Flush()
+}
+
+// cachedSyncTimes returns, for each GitHub user with keys cached for
+// linuxUser, the oldest time those keys were synced. A zero time means the
+// keys predate sync tracking. Unreadable caches yield no entries.
+func cachedSyncTimes(c keycache.Cache, linuxUser string) map[string]time.Time {
+	out := map[string]time.Time{}
+	data, err := c.Read(linuxUser)
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		e, ok, err := keycache.ParseLine(line)
+		if !ok || err != nil {
+			continue
+		}
+		cur, seen := out[e.GitHubUser]
+		switch {
+		case !seen, e.Synced.IsZero(), !cur.IsZero() && e.Synced.Before(cur):
+			out[e.GitHubUser] = e.Synced
+		}
+	}
+	return out
 }
 
 func expiresText(t time.Time) string {
@@ -337,19 +395,21 @@ func (a *app) sync(ctx context.Context, args []string) error {
 		}
 	}
 	return keysync.Run(ctx, keysync.Options{
-		ConfigPath: a.paths.ConfigFile,
-		Cache:      a.cache(),
-		LockPath:   a.paths.LockFile,
-		DryRun:     *dryRun,
-		Fetcher:    github.New("gh-sks/" + version),
-		Logger:     a.log,
-		Out:        a.stdout,
+		ConfigPath:   a.paths.ConfigFile,
+		SettingsPath: a.paths.SettingsFile,
+		Cache:        a.cache(),
+		LockPath:     a.paths.LockFile,
+		DryRun:       *dryRun,
+		Fetcher:      github.New("gh-sks/" + version),
+		Logger:       a.log,
+		Out:          a.stdout,
 	})
 }
 
 // keys is invoked by sshd for every public-key login attempt. It only reads
 // the local cache so logins never depend on GitHub being reachable, and it
-// drops keys whose grant has expired so expiry does not wait for a sync.
+// drops keys whose grant has expired, or which have not synced within their
+// max_stale, so neither limit waits for a sync.
 func (a *app) keys(args []string) error {
 	if len(args) != 1 {
 		return usageError("usage: gh-sks keys <linux_user>")
@@ -358,8 +418,23 @@ func (a *app) keys(args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = a.stdout.Write(keycache.Active(data, a.now()))
+	if len(data) == 0 {
+		return nil
+	}
+	_, err = a.stdout.Write(keycache.Active(data, a.now(), a.maxStaleFunc(args[0])))
 	return err
+}
+
+// maxStaleFunc resolves max_stale for keys served to linuxUser from the
+// mapping file and global settings. Neither file is required: if one cannot
+// be read, the next level applies, down to the built-in default, so a broken
+// config never disables the check.
+func (a *app) maxStaleFunc(linuxUser string) keycache.MaxStaleFunc {
+	cfg, _ := config.Load(a.paths.ConfigFile)
+	settings, _, _ := config.LoadSettings(a.paths.SettingsFile)
+	return func(githubUser string) config.MaxStale {
+		return cfg.MaxStaleFor(linuxUser, githubUser, settings)
+	}
 }
 
 func selfPath() (string, error) {

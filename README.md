@@ -23,7 +23,7 @@ sudo gh-sks sync
 
 - You map Linux accounts to GitHub usernames in `/etc/gh-sks/github_authorized_users`.
 - A `systemd` timer syncs `https://github.com/<user>.keys` every 15 minutes into a local cache (`/var/lib/gh-sks/keys/`), running as an unprivileged `gh-sks` user.
-- OpenSSH queries `gh-sks keys <linux_user>` at login via `AuthorizedKeysCommand`. Because it only reads the local cache, logins keep working even if GitHub is unreachable.
+- OpenSSH queries `gh-sks keys <linux_user>` at login via `AuthorizedKeysCommand`. Because it only reads the local cache, logins keep working even if GitHub is unreachable, until the cached keys pass their [maximum age](#maximum-cache-age) (7 days by default).
 - Your users' `~/.ssh/authorized_keys` files are never touched, so manually added keys keep working as normal.
 
 ## Usage
@@ -32,8 +32,10 @@ sudo gh-sks sync
 sudo gh-sks add <linux_user> <github_user>      # grant access
 sudo gh-sks add <linux_user> <github_user> --expires 2025-06-30T17:00:00Z
                                                 # grant temporary access
+sudo gh-sks add <linux_user> <github_user> --max-stale 24h
+                                                # stop serving keys not synced for 24h
 sudo gh-sks remove <linux_user> <github_user>   # revoke access
-gh-sks list                                     # list current mappings
+gh-sks list                                     # list mappings, last sync and cutoff
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
 gh-sks keys <linux_user>                        # show cached keys for a user
@@ -55,6 +57,7 @@ ubuntu octocat
 ubuntu defunkt
 deploy torvalds
 deploy contractor expires=2025-06-30T17:00:00Z
+root alice max_stale=24h
 ```
 
 ### Temporary access
@@ -72,6 +75,31 @@ Add `--expires <time>` to `gh-sks add` (or `expires=<time>` to a line in the fil
 Mappings without an expiration work exactly as before.
 
 **Downgrading:** older gh-sks versions do not check expirations at login and serve the cache as-is. They skip `expires=` lines in the config as malformed, so their first successful sync removes temporary grants. Until then, cached temporary keys keep working past their expiration. Before installing an older version, remove the `expires=` lines (or the temporary mappings) and run `sudo gh-sks sync`, or clear the cache with `sudo rm -f /var/lib/gh-sks/keys/*`.
+
+Versions without `max_stale` support likewise skip `max_stale=` lines as malformed, so those mappings lose access at their first successful sync; remove the `max_stale=` fields before downgrading. They ignore `/etc/gh-sks/gh-sks.conf` and serve cached keys regardless of age. They still read cached lines that carry `synced=` (they treat it as part of the key's comment), so logins and expirations keep working.
+
+### Maximum cache age
+
+If sync keeps failing (GitHub unreachable, DNS or proxy broken, timer disabled), gh-sks would otherwise serve the last keys it cached indefinitely, including a key a user has since removed from GitHub. To prevent that, each GitHub user's cached keys stop being served once they haven't been refreshed by a successful sync within `max_stale`.
+
+- **Default:** `7d`. It applies to every mapping unless you set something else.
+- **Global setting:** put `max_stale = <duration>` in `/etc/gh-sks/gh-sks.conf` (create it if needed; `#` comments allowed):
+  ```
+  max_stale = 72h
+  ```
+- **Per mapping:** add `max_stale=<duration>` to a line in `/etc/gh-sks/github_authorized_users`, or pass `--max-stale <duration>` to `gh-sks add`. It overrides the global setting:
+  ```
+  root alice max_stale=24h
+  deploy ci-bot max_stale=off
+  ```
+- **Changing it:** `gh-sks add` sets a pair's options together, so re-running it without `--max-stale` returns the pair to the global value (and without `--expires` makes it permanent).
+- **Values:** a whole number of days followed by hours, minutes or seconds, e.g. `7d`, `1d12h`, `36h` or `90m`; or `off` to disable the check at that level. `gh-sks add` rejects invalid values. During sync, a mapping line with an invalid value is skipped with a warning (like any malformed line), and an invalid global value is ignored with a warning in favor of the 7d default. Keep the limit well above the sync interval (15 minutes); `add` warns about values under an hour.
+- **When it applies:** `gh-sks keys` checks each key's last sync time against the server clock on every login, and reads the settings directly, so the cutoff doesn't depend on sync running and a changed limit takes effect at the next login. If the config files can't be read at login, the 7d default applies.
+- **Per GitHub user:** sync records when it last fetched each GitHub user's keys (a `synced=` field on each cached line). A sync that fetches some users and fails on others only refreshes the ones it fetched.
+- **Visibility:** sync logs an error for every failed fetch, a warning once a mapping's cached keys pass half their `max_stale` (with the cutoff time), and an error when the cutoff is enforced; it then removes those keys from the cache. `gh-sks list` shows each mapping's effective `max_stale`, last successful sync, and when its keys stop being served.
+- **Fallback:** keys in `~/.ssh/authorized_keys` are not managed by gh-sks and keep working, so keep an emergency key there on servers where losing gh-sks access would lock you out.
+
+**Upgrading:** this check is on by default, so a server whose sync has been broken for 7 days will stop accepting gh-sks keys after upgrading. Check `journalctl -u gh-sks` before upgrading, or set `max_stale = off` in `/etc/gh-sks/gh-sks.conf` to keep the old behavior. Keys cached by an older version have no sync time: they keep working until the first sync after the upgrade, which either refreshes them or, if GitHub can't be reached, starts their clock at that moment.
 
 ## Requirements
 

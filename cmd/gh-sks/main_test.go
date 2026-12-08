@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/setup"
 )
 
@@ -192,9 +194,143 @@ func TestListShowsExpiry(t *testing.T) {
 	if err := a.list(nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"EXPIRES", "never", "2025-06-30T15:00:00Z (expired)", "2025-07-01T00:00:00Z\n"} {
+	for _, want := range []string{"EXPIRES", "never", "2025-06-30T15:00:00Z (expired)", "2025-07-01T00:00:00Z "} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("list output missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestKeysEnforcesMaxStaleOffline(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "users")
+	settings := filepath.Join(dir, "gh-sks.conf")
+	if err := os.WriteFile(cfg, []byte("alice short max_stale=1h\nalice global\nalice never max_stale=off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cached := "ssh-ed25519 SHORT synced=2025-06-30T12:00:00Z github:short\n" +
+		"ssh-ed25519 GLOBAL synced=2025-06-30T12:00:00Z github:global\n" +
+		"ssh-ed25519 NEVER synced=2025-06-30T12:00:00Z github:never\n" +
+		"ssh-ed25519 UNMAPPED synced=2025-06-30T12:00:00Z github:removed\n" +
+		"ssh-ed25519 LEGACY github:global\n"
+	if err := os.WriteFile(filepath.Join(cacheDir, "alice"), []byte(cached), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	synced := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, SettingsFile: settings, CacheDir: cacheDir},
+		stdout: &out,
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	served := func(now time.Time) string {
+		t.Helper()
+		out.Reset()
+		a.clock = func() time.Time { return now }
+		if err := a.keys([]string{"alice"}); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			if f := strings.Fields(l); len(f) > 1 {
+				ids = append(ids, f[1])
+			}
+		}
+		return strings.Join(ids, ",")
+	}
+
+	// No settings file: built-in 7d for everything without max_stale.
+	if got := served(synced.Add(time.Hour - time.Second)); got != "SHORT,GLOBAL,NEVER,UNMAPPED,LEGACY" {
+		t.Errorf("before 1h = %s", got)
+	}
+	if got := served(synced.Add(time.Hour)); got != "GLOBAL,NEVER,UNMAPPED,LEGACY" {
+		t.Errorf("at 1h = %s", got)
+	}
+	if got := served(synced.Add(7 * 24 * time.Hour)); got != "NEVER,LEGACY" {
+		t.Errorf("at 7d = %s", got)
+	}
+	// The global setting applies at login without a sync.
+	if err := os.WriteFile(settings, []byte("max_stale = 2h\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := served(synced.Add(2 * time.Hour)); got != "NEVER,LEGACY" {
+		t.Errorf("at 2h with global 2h = %s", got)
+	}
+	// Missing config files fall back to the built-in default, not "off".
+	a.paths.ConfigFile = filepath.Join(dir, "missing")
+	a.paths.SettingsFile = filepath.Join(dir, "missing.conf")
+	if got := served(synced.Add(7 * 24 * time.Hour)); got != "LEGACY" {
+		t.Errorf("without config at 7d = %s", got)
+	}
+}
+
+func TestAddArgsMaxStale(t *testing.T) {
+	a := &app{clock: time.Now}
+	for args, want := range map[string]config.MaxStale{
+		"ubuntu octocat --max-stale 24h":                               config.MaxStale(24 * time.Hour),
+		"ubuntu octocat --max-stale=off":                               config.MaxStaleOff,
+		"--max-stale 7d ubuntu octocat":                                config.MaxStale(7 * 24 * time.Hour),
+		"ubuntu octocat":                                               0,
+		"ubuntu octocat --expires 2999-01-01T00:00:00Z --max-stale 1h": config.MaxStale(time.Hour),
+	} {
+		m, err := a.addArgs(strings.Fields(args))
+		if err != nil || m.MaxStale != want {
+			t.Errorf("addArgs(%q) = %+v, %v; want max_stale %v", args, m, err, want)
+		}
+	}
+	for _, args := range []string{
+		"ubuntu octocat --max-stale",
+		"ubuntu octocat --max-stale 0",
+		"ubuntu octocat --max-stale soon",
+		"ubuntu octocat --max-stale -1h",
+		"ubuntu octocat --max-stale 1h --max-stale 2h",
+	} {
+		var ue usageError
+		if _, err := a.addArgs(strings.Fields(args)); !errors.As(err, &ue) {
+			t.Errorf("addArgs(%q) err = %v, want usage error", args, err)
+		}
+	}
+}
+
+func TestListShowsMaxStale(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.WriteFile(cfg, []byte("alice fresh\nalice stale max_stale=1h\nalice old\nalice none max_stale=off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "alice"), []byte(
+		"ssh-ed25519 A synced=2025-06-30T12:00:00Z github:fresh\n"+
+			"ssh-ed25519 B synced=2025-06-30T12:00:00Z github:stale\n"+
+			"ssh-ed25519 C github:old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, CacheDir: cacheDir},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC) },
+	}
+	if err := a.list(nil); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(out.String(), "\n")
+	for i, want := range []string{
+		"MAX STALE",
+		"7d (default)  2025-06-30T12:00:00Z (served until 2025-07-07T12:00:00Z)",
+		"1h            2025-06-30T12:00:00Z (stale, not served)",
+		"7d (default)  unknown",
+		"off           -",
+	} {
+		if !strings.Contains(lines[i], want) {
+			t.Errorf("list line %d = %q, want it to contain %q", i, lines[i], want)
 		}
 	}
 }

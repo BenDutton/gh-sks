@@ -19,52 +19,98 @@ import (
 // ownerPrefix tags each cached key with the GitHub user it came from.
 const ownerPrefix = "github:"
 
-// Line formats a cached key line: "<key> github:<user> [expires=<RFC 3339>]".
-// The trailing fields form the key's comment, so sshd ignores them.
-func Line(key, githubUser string, expires time.Time) string {
-	s := key + " " + ownerPrefix + githubUser
-	if !expires.IsZero() {
-		s += " " + config.ExpiresPrefix + config.FormatExpiry(expires)
+// SyncedPrefix introduces the time a cached key was last fetched from GitHub.
+const SyncedPrefix = "synced="
+
+// Entry is one parsed cached key line.
+type Entry struct {
+	Key        string
+	GitHubUser string
+	// Synced is when the key was last fetched from GitHub. It is zero for
+	// lines cached before gh-sks recorded it.
+	Synced time.Time
+	// Expires is when the grant ends; zero means never.
+	Expires time.Time
+}
+
+// Line formats a cached key line:
+//
+//	<key> [synced=<RFC 3339>] github:<user> [expires=<RFC 3339>]
+//
+// The trailing fields form the key's comment, so sshd ignores them. synced=
+// sits before the owner tag so that versions which only know the
+// "<key> github:<user> [expires=...]" layout still find the owner and
+// expiration in the last two fields and treat synced= as part of the key's
+// comment.
+func Line(e Entry) string {
+	s := e.Key + " "
+	if !e.Synced.IsZero() {
+		s += SyncedPrefix + config.FormatExpiry(e.Synced) + " "
+	}
+	s += ownerPrefix + e.GitHubUser
+	if !e.Expires.IsZero() {
+		s += " " + config.ExpiresPrefix + config.FormatExpiry(e.Expires)
 	}
 	return s
 }
 
 // ParseLine splits a cached key line produced by Line. ok is false when the
-// line carries no owner tag. err is non-nil when it carries an expiration
-// that cannot be parsed.
-func ParseLine(line string) (key, githubUser string, expires time.Time, ok bool, err error) {
+// line carries no owner tag. err is non-nil when it carries an expiration or
+// sync time that cannot be parsed.
+func ParseLine(line string) (e Entry, ok bool, err error) {
 	fields := strings.Fields(line)
 	n := len(fields)
 	if n > 0 {
 		if v, found := strings.CutPrefix(fields[n-1], config.ExpiresPrefix); found {
-			if expires, err = config.ParseExpiry(v); err != nil {
-				return "", "", time.Time{}, false, err
+			if e.Expires, err = config.ParseExpiry(v); err != nil {
+				return Entry{}, false, err
 			}
 			n--
 		}
 	}
 	if n < 3 {
-		return "", "", expires, false, nil
+		return Entry{Expires: e.Expires}, false, nil
 	}
 	user, found := strings.CutPrefix(fields[n-1], ownerPrefix)
 	if !found || user == "" {
-		return "", "", expires, false, nil
+		return Entry{Expires: e.Expires}, false, nil
 	}
-	return strings.Join(fields[:n-1], " "), strings.ToLower(user), expires, true, nil
+	n--
+	// A key is at least "<type> <base64>", so synced= is only recognised
+	// after those two fields.
+	if n >= 3 {
+		if v, found := strings.CutPrefix(fields[n-1], SyncedPrefix); found {
+			if e.Synced, err = config.ParseExpiry(v); err != nil {
+				return Entry{}, false, err
+			}
+			n--
+		}
+	}
+	e.Key = strings.Join(fields[:n], " ")
+	e.GitHubUser = strings.ToLower(user)
+	return e, true, nil
 }
 
+// MaxStaleFunc returns the max_stale that applies to keys a GitHub user
+// contributes to the Linux user whose cache is being read.
+type MaxStaleFunc func(githubUser string) config.MaxStale
+
 // Active returns the lines of cached data that still authorize logins at
-// now. Lines whose expiration has passed, or cannot be parsed, are dropped,
-// so expiry is enforced at login without contacting GitHub or waiting for
-// the next sync.
-func Active(data []byte, now time.Time) []byte {
+// now. Lines whose expiration has passed, whose sync time is older than
+// maxStale allows, or which cannot be parsed are dropped, so both limits are
+// enforced at login without contacting GitHub or waiting for the next sync.
+// A nil maxStale disables the staleness check.
+func Active(data []byte, now time.Time, maxStale MaxStaleFunc) []byte {
 	var out []byte
 	for _, line := range strings.SplitAfter(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		_, _, expires, _, err := ParseLine(line)
-		if err != nil || (!expires.IsZero() && !now.Before(expires)) {
+		e, ok, err := ParseLine(line)
+		if err != nil || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
+			continue
+		}
+		if ok && maxStale != nil && maxStale(e.GitHubUser).Stale(e.Synced, now) {
 			continue
 		}
 		out = append(out, line...)

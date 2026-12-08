@@ -4,8 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/BenDutton/gh-sks/internal/config"
 )
 
 func TestCache(t *testing.T) {
@@ -68,26 +71,83 @@ func TestCacheRejectsSymlinkDir(t *testing.T) {
 
 func TestLineRoundTrip(t *testing.T) {
 	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	synced := time.Date(2025, 6, 29, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		expires time.Time
-		line    string
+		synced, expires time.Time
+		line            string
 	}{
-		{time.Time{}, "ssh-ed25519 AAAA github:octocat"},
-		{exp, "ssh-ed25519 AAAA github:octocat expires=2025-06-30T15:00:00Z"},
+		{time.Time{}, time.Time{}, "ssh-ed25519 AAAA github:octocat"},
+		{time.Time{}, exp, "ssh-ed25519 AAAA github:octocat expires=2025-06-30T15:00:00Z"},
+		{synced, time.Time{}, "ssh-ed25519 AAAA synced=2025-06-29T12:00:00Z github:octocat"},
+		{synced, exp, "ssh-ed25519 AAAA synced=2025-06-29T12:00:00Z github:octocat expires=2025-06-30T15:00:00Z"},
 	} {
-		if got := Line("ssh-ed25519 AAAA", "octocat", tc.expires); got != tc.line {
+		in := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", Synced: tc.synced, Expires: tc.expires}
+		if got := Line(in); got != tc.line {
 			t.Errorf("Line = %q, want %q", got, tc.line)
 		}
-		key, user, expires, ok, err := ParseLine(tc.line)
-		if err != nil || !ok || key != "ssh-ed25519 AAAA" || user != "octocat" || !expires.Equal(tc.expires) {
-			t.Errorf("ParseLine(%q) = %q, %q, %v, %v, %v", tc.line, key, user, expires, ok, err)
+		e, ok, err := ParseLine(tc.line)
+		if err != nil || !ok || e.Key != in.Key || e.GitHubUser != "octocat" || !e.Expires.Equal(tc.expires) || !e.Synced.Equal(tc.synced) {
+			t.Errorf("ParseLine(%q) = %+v, %v, %v", tc.line, e, ok, err)
 		}
 	}
-	if _, _, _, ok, err := ParseLine("ssh-ed25519 AAAA"); ok || err != nil {
+	if _, ok, err := ParseLine("ssh-ed25519 AAAA"); ok || err != nil {
 		t.Errorf("ParseLine(untagged) ok=%v err=%v", ok, err)
 	}
-	if _, _, _, _, err := ParseLine("ssh-ed25519 AAAA github:x expires=junk"); err == nil {
-		t.Error("ParseLine accepted malformed expiration")
+	for _, bad := range []string{
+		"ssh-ed25519 AAAA github:x expires=junk",
+		"ssh-ed25519 AAAA synced=junk github:x",
+	} {
+		if _, _, err := ParseLine(bad); err == nil {
+			t.Errorf("ParseLine(%q) accepted a malformed timestamp", bad)
+		}
+	}
+}
+
+// legacyParseLine is ParseLine as released before sync times were recorded.
+// Downgraded installs parse the cache with it.
+func legacyParseLine(line string) (key, githubUser string, expires time.Time, ok bool, err error) {
+	fields := strings.Fields(line)
+	n := len(fields)
+	if n > 0 {
+		if v, found := strings.CutPrefix(fields[n-1], config.ExpiresPrefix); found {
+			if expires, err = config.ParseExpiry(v); err != nil {
+				return "", "", time.Time{}, false, err
+			}
+			n--
+		}
+	}
+	if n < 3 {
+		return "", "", expires, false, nil
+	}
+	user, found := strings.CutPrefix(fields[n-1], ownerPrefix)
+	if !found || user == "" {
+		return "", "", expires, false, nil
+	}
+	return strings.Join(fields[:n-1], " "), strings.ToLower(user), expires, true, nil
+}
+
+func TestLegacyParserReadsSyncedLines(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	synced := time.Date(2025, 6, 29, 12, 0, 0, 0, time.UTC)
+	for _, expires := range []time.Time{{}, exp} {
+		line := Line(Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", Synced: synced, Expires: expires})
+		key, user, gotExp, ok, err := legacyParseLine(line)
+		// The old parser must still find the owner and the expiration; it
+		// sees synced= as part of the key's comment.
+		if err != nil || !ok || user != "octocat" || !gotExp.Equal(expires) ||
+			key != "ssh-ed25519 AAAA synced=2025-06-29T12:00:00Z" {
+			t.Errorf("legacyParseLine(%q) = %q, %q, %v, %v, %v", line, key, user, gotExp, ok, err)
+		}
+		// When an old version preserves that key during an outage it writes
+		// it back as "<key> github:<user> [expires=...]", which the current
+		// parser reads as the original entry.
+		back := key + " " + ownerPrefix + user
+		if !gotExp.IsZero() {
+			back += " " + config.ExpiresPrefix + config.FormatExpiry(gotExp)
+		}
+		if back != line {
+			t.Errorf("legacy round trip = %q, want %q", back, line)
+		}
 	}
 }
 
@@ -100,7 +160,7 @@ func TestActive(t *testing.T) {
 		"ssh-rsa LEGACY\n" +
 		"ssh-ed25519 NOEOL github:dave")
 
-	before := string(Active(data, exp.Add(-time.Second)))
+	before := string(Active(data, exp.Add(-time.Second), nil))
 	want := "ssh-ed25519 PERM github:alice\n" +
 		"ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z\n" +
 		"ssh-rsa LEGACY\n" +
@@ -109,12 +169,42 @@ func TestActive(t *testing.T) {
 		t.Errorf("Active(before) = %q, want %q", before, want)
 	}
 
-	at := string(Active(data, exp))
+	at := string(Active(data, exp, nil))
 	want = "ssh-ed25519 PERM github:alice\nssh-rsa LEGACY\nssh-ed25519 NOEOL github:dave\n"
 	if at != want {
 		t.Errorf("Active(at expiry) = %q, want %q", at, want)
 	}
-	if got := Active(nil, exp); len(got) != 0 {
+	if got := Active(nil, exp, nil); len(got) != 0 {
 		t.Errorf("Active(nil) = %q", got)
+	}
+}
+
+func TestActiveMaxStale(t *testing.T) {
+	synced := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	data := []byte("ssh-ed25519 DAY synced=2025-06-30T12:00:00Z github:day\n" +
+		"ssh-ed25519 OFF synced=2025-06-30T12:00:00Z github:off\n" +
+		"ssh-ed25519 OLD github:day\n" +
+		"ssh-ed25519 BADSYNC synced=junk github:day\n")
+	limits := func(gh string) config.MaxStale {
+		if gh == "off" {
+			return config.MaxStaleOff
+		}
+		return config.MaxStale(24 * time.Hour)
+	}
+
+	before := string(Active(data, synced.Add(24*time.Hour-time.Second), limits))
+	want := "ssh-ed25519 DAY synced=2025-06-30T12:00:00Z github:day\n" +
+		"ssh-ed25519 OFF synced=2025-06-30T12:00:00Z github:off\n" +
+		"ssh-ed25519 OLD github:day\n"
+	if before != want {
+		t.Errorf("Active(before cutoff) = %q, want %q", before, want)
+	}
+	// At the cutoff the 24h key is withheld. "off" never expires, and a
+	// line cached before sync times were recorded stays fresh.
+	at := string(Active(data, synced.Add(24*time.Hour), limits))
+	want = "ssh-ed25519 OFF synced=2025-06-30T12:00:00Z github:off\n" +
+		"ssh-ed25519 OLD github:day\n"
+	if at != want {
+		t.Errorf("Active(at cutoff) = %q, want %q", at, want)
 	}
 }

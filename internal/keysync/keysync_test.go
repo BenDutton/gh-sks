@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +29,10 @@ func (f fakeFetcher) Keys(_ context.Context, user string) ([]string, error) {
 	return nil, github.ErrNotFound
 }
 
+// testNow is the default sync time. Successful fetches, and cached keys
+// first seen without a sync time, are stamped with it.
+var testNow = time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+
 func setup(t *testing.T, config string) (Options, keycache.Cache) {
 	t.Helper()
 	dir := t.TempDir()
@@ -41,6 +47,7 @@ func setup(t *testing.T, config string) (Options, keycache.Cache) {
 		LockPath:   filepath.Join(dir, "sync.lock"),
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Out:        io.Discard,
+		Now:        func() time.Time { return testNow },
 	}, cache
 }
 
@@ -74,10 +81,10 @@ func TestRun(t *testing.T) {
 		t.Fatal("Run = nil, want transient fetch error")
 	}
 
-	if got, want := read(t, cache, "alice"), "ssh-ed25519 A github:octocat\nssh-rsa B github:defunkt\n"; got != want {
+	if got, want := read(t, cache, "alice"), "ssh-ed25519 A synced=2025-06-30T15:00:00Z github:octocat\nssh-rsa B synced=2025-06-30T15:00:00Z github:defunkt\n"; got != want {
 		t.Errorf("alice = %q, want %q", got, want)
 	}
-	if got, want := read(t, cache, "bob"), "ssh-rsa OLD github:flaky\n"; got != want {
+	if got, want := read(t, cache, "bob"), "ssh-rsa OLD synced=2025-06-30T15:00:00Z github:flaky\n"; got != want {
 		t.Errorf("bob (transient failure) = %q, want preserved %q", got, want)
 	}
 	if got := read(t, cache, "carol"); got != "" {
@@ -113,7 +120,7 @@ func TestRunRevokesRemovedMappingOnFetchFailure(t *testing.T) {
 		t.Fatal("Run = nil, want transient fetch error")
 	}
 
-	wantAlice := "ssh-ed25519 GOOD_NEW github:good\nssh-rsa FLAKY_CACHED github:flaky\n"
+	wantAlice := "ssh-ed25519 GOOD_NEW synced=2025-06-30T15:00:00Z github:good\nssh-rsa FLAKY_CACHED synced=2025-06-30T15:00:00Z github:flaky\n"
 	if got := read(t, cache, "alice"); got != wantAlice {
 		t.Errorf("alice = %q, want %q", got, wantAlice)
 	}
@@ -208,16 +215,16 @@ func TestRunExpiringMappings(t *testing.T) {
 	if err := Run(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := read(t, cache, "alice"), "ssh-rsa DEF github:defunkt\n"; got != want {
+	if got, want := read(t, cache, "alice"), "ssh-rsa DEF synced=2025-06-30T15:00:00Z github:defunkt\n"; got != want {
 		t.Errorf("alice = %q, want %q", got, want)
 	}
-	if got, want := read(t, cache, "bob"), "ssh-ed25519 OCTO github:octocat expires=2025-07-01T00:00:00Z\n"; got != want {
+	if got, want := read(t, cache, "bob"), "ssh-ed25519 OCTO synced=2025-06-30T15:00:00Z github:octocat expires=2025-07-01T00:00:00Z\n"; got != want {
 		t.Errorf("bob = %q, want %q", got, want)
 	}
 	if got := read(t, cache, "carol"); got != "" {
 		t.Errorf("carol = %q, want removed", got)
 	}
-	if got, want := read(t, cache, "dave"), "ssh-ed25519 TEMP github:temp expires=2025-08-01T00:00:00Z\n"; got != want {
+	if got, want := read(t, cache, "dave"), "ssh-ed25519 TEMP synced=2025-06-30T15:00:00Z github:temp expires=2025-08-01T00:00:00Z\n"; got != want {
 		t.Errorf("dave = %q, want %q", got, want)
 	}
 	if fetched["ghost"] != 0 {
@@ -246,10 +253,10 @@ func TestRunExpiryAppliesDuringOutage(t *testing.T) {
 	if err := Run(context.Background(), opts); err == nil {
 		t.Fatal("Run = nil, want transient fetch error")
 	}
-	if got, want := read(t, cache, "alice"), "ssh-ed25519 GOOD github:good\n"; got != want {
+	if got, want := read(t, cache, "alice"), "ssh-ed25519 GOOD synced=2025-06-30T15:00:00Z github:good\n"; got != want {
 		t.Errorf("alice = %q, want %q (expired grant dropped, unrelated kept)", got, want)
 	}
-	if got, want := read(t, cache, "bob"), "ssh-rsa FLAKY github:flaky expires=2025-06-30T16:00:00Z\n"; got != want {
+	if got, want := read(t, cache, "bob"), "ssh-rsa FLAKY synced=2025-06-30T15:00:00Z github:flaky expires=2025-06-30T16:00:00Z\n"; got != want {
 		t.Errorf("bob = %q, want %q (re-tagged with current expiration)", got, want)
 	}
 }
@@ -265,4 +272,230 @@ func (c countingFetcher) Keys(ctx context.Context, user string) ([]string, error
 	c.n[user]++
 	c.mu.Unlock()
 	return c.fakeFetcher.Keys(ctx, user)
+}
+
+// recordingHandler keeps log records so tests can check warnings.
+type recordingHandler struct {
+	mu      *sync.Mutex
+	records *[]slog.Record
+	attrs   []slog.Attr
+}
+
+func newRecorder() (*slog.Logger, func() []slog.Record) {
+	var recs []slog.Record
+	h := recordingHandler{mu: &sync.Mutex{}, records: &recs}
+	return slog.New(h), func() []slog.Record {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return append([]slog.Record(nil), recs...)
+	}
+}
+
+func (h recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	r = r.Clone()
+	r.AddAttrs(h.attrs...)
+	h.mu.Lock()
+	*h.records = append(*h.records, r)
+	h.mu.Unlock()
+	return nil
+}
+func (h recordingHandler) WithAttrs(a []slog.Attr) slog.Handler {
+	h.attrs = append(append([]slog.Attr(nil), h.attrs...), a...)
+	return h
+}
+func (h recordingHandler) WithGroup(string) slog.Handler { return h }
+
+// logged reports whether a record at level mentions msg and github user gh.
+func logged(recs []slog.Record, level slog.Level, msg, gh string) bool {
+	for _, r := range recs {
+		if r.Level != level || !strings.Contains(r.Message, msg) {
+			continue
+		}
+		found := false
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "github_user" && a.Value.String() == gh {
+				found = true
+				return false
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRunPartialFailureOnlyRefreshesFetchedUsers(t *testing.T) {
+	opts, cache := setup(t, "alice good\nalice flaky\n")
+	if _, err := cache.Write("alice", []string{
+		"ssh-ed25519 GOOD_OLD synced=2025-06-29T15:00:00Z github:good",
+		"ssh-rsa FLAKY synced=2025-06-29T15:00:00Z github:flaky",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{
+		"good":  []string{"ssh-ed25519 GOOD_NEW"},
+		"flaky": errors.New("timeout"),
+	}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+	want := "ssh-ed25519 GOOD_NEW synced=2025-06-30T15:00:00Z github:good\n" +
+		"ssh-rsa FLAKY synced=2025-06-29T15:00:00Z github:flaky\n"
+	if got := read(t, cache, "alice"); got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+}
+
+func TestRunUpgradeFromCacheWithoutSyncTimes(t *testing.T) {
+	opts, cache := setup(t, "alice flaky max_stale=1h\n")
+	if _, err := cache.Write("alice", []string{"ssh-rsa FLAKY github:flaky"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"flaky": errors.New("timeout")}
+
+	// The first sync after upgrading cannot tell how old the keys are, so it
+	// keeps them and starts their clock now instead of cutting them off.
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+	want := "ssh-rsa FLAKY synced=2025-06-30T15:00:00Z github:flaky\n"
+	if got := read(t, cache, "alice"); got != want {
+		t.Errorf("after first sync = %q, want %q", got, want)
+	}
+
+	// The clock then runs from that sync, not from each later failed one.
+	opts.Now = func() time.Time { return testNow.Add(59 * time.Minute) }
+	_ = Run(context.Background(), opts)
+	if got := read(t, cache, "alice"); got != want {
+		t.Errorf("before cutoff = %q, want %q", got, want)
+	}
+	opts.Now = func() time.Time { return testNow.Add(time.Hour) }
+	_ = Run(context.Background(), opts)
+	if got := read(t, cache, "alice"); got != "" {
+		t.Errorf("at cutoff = %q, want removed", got)
+	}
+}
+
+func TestRunMaxStaleWarningAndCutoff(t *testing.T) {
+	// synced is 2025-06-30T15:00:00Z; vary the clock against a 4h limit.
+	opts, cache := setup(t, "alice flaky max_stale=4h\nalice good\n")
+	seed := []string{
+		"ssh-rsa FLAKY synced=2025-06-30T15:00:00Z github:flaky",
+		"ssh-ed25519 GOOD synced=2025-06-30T15:00:00Z github:good",
+	}
+	opts.Fetcher = fakeFetcher{
+		"flaky": errors.New("timeout"),
+		"good":  []string{"ssh-ed25519 GOOD"},
+	}
+	for _, tc := range []struct {
+		age        time.Duration
+		kept, warn bool
+	}{
+		{2*time.Hour - time.Second, true, false},
+		{2 * time.Hour, true, true}, // half of max_stale
+		{4*time.Hour - time.Second, true, true},
+		{4 * time.Hour, false, false}, // enforced
+	} {
+		if _, err := cache.Write("alice", seed); err != nil {
+			t.Fatal(err)
+		}
+		log, records := newRecorder()
+		opts.Logger = log
+		opts.Now = func() time.Time { return testNow.Add(tc.age) }
+		if err := Run(context.Background(), opts); err == nil {
+			t.Fatal("Run = nil, want transient fetch error")
+		}
+		got := read(t, cache, "alice")
+		if kept := strings.Contains(got, "FLAKY"); kept != tc.kept {
+			t.Errorf("age %v: cache = %q, want flaky kept=%v", tc.age, got, tc.kept)
+		}
+		if !strings.Contains(got, "GOOD") {
+			t.Errorf("age %v: unrelated mapping lost: %q", tc.age, got)
+		}
+		recs := records()
+		if w := logged(recs, slog.LevelWarn, "will stop being served", "flaky"); w != tc.warn {
+			t.Errorf("age %v: half-way warning = %v, want %v", tc.age, w, tc.warn)
+		}
+		if e := logged(recs, slog.LevelError, "no longer served", "flaky"); e != !tc.kept {
+			t.Errorf("age %v: enforcement error = %v, want %v", tc.age, e, !tc.kept)
+		}
+	}
+}
+
+func TestRunMaxStaleSettingLevels(t *testing.T) {
+	// Keys last synced 2 days ago; GitHub is down for everyone.
+	const config = "alice builtin\n" +
+		"alice global\n" +
+		"alice short max_stale=1d\n" +
+		"alice long max_stale=3d\n" +
+		"alice never max_stale=off\n"
+	var seed []string
+	for _, gh := range []string{"builtin", "global", "short", "long", "never"} {
+		seed = append(seed, "ssh-ed25519 "+strings.ToUpper(gh)+" synced=2025-06-28T15:00:00Z github:"+gh)
+	}
+	fetcher := fakeFetcher{}
+	for _, gh := range []string{"builtin", "global", "short", "long", "never"} {
+		fetcher[gh] = errors.New("unreachable")
+	}
+
+	for _, tc := range []struct {
+		settings string
+		want     []string
+	}{
+		// No settings file: built-in 7d keeps the unset mappings.
+		{"", []string{"BUILTIN", "GLOBAL", "LONG", "NEVER"}},
+		// Global 1d cuts off the unset mappings, but per-mapping values win.
+		{"max_stale = 1d\n", []string{"LONG", "NEVER"}},
+		// Global off keeps unset mappings; per-mapping 1d still applies.
+		{"max_stale = off\n", []string{"BUILTIN", "GLOBAL", "LONG", "NEVER"}},
+		// An invalid global value falls back to the built-in default.
+		{"max_stale = soon\n", []string{"BUILTIN", "GLOBAL", "LONG", "NEVER"}},
+	} {
+		opts, cache := setup(t, config)
+		if tc.settings != "" {
+			opts.SettingsPath = filepath.Join(t.TempDir(), "gh-sks.conf")
+			if err := os.WriteFile(opts.SettingsPath, []byte(tc.settings), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := cache.Write("alice", seed); err != nil {
+			t.Fatal(err)
+		}
+		opts.Fetcher = fetcher
+		_ = Run(context.Background(), opts)
+		got := read(t, cache, "alice")
+		for _, k := range []string{"BUILTIN", "GLOBAL", "SHORT", "LONG", "NEVER"} {
+			if want := slices.Contains(tc.want, k); strings.Contains(got, k) != want {
+				t.Errorf("settings %q: %s kept = %v, want %v\n%s", tc.settings, k, !want, want, got)
+			}
+		}
+	}
+}
+
+func TestRunSkipsInvalidMaxStale(t *testing.T) {
+	opts, cache := setup(t, "alice octocat max_stale=soon\nbob octocat\n")
+	log, records := newRecorder()
+	opts.Logger = log
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want no keys for malformed mapping", got)
+	}
+	if got := read(t, cache, "bob"); got == "" {
+		t.Error("bob lost keys")
+	}
+	warned := false
+	for _, r := range records() {
+		if r.Level == slog.LevelWarn && strings.Contains(r.Message, "malformed") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Error("no warning for malformed max_stale")
+	}
 }

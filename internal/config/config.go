@@ -1,6 +1,7 @@
 // Package config reads and edits the gh-sks mapping file.
 //
-// The file contains one "<linux_user> <github_username> [expires=<RFC 3339>]"
+// The file contains one
+// "<linux_user> <github_username> [expires=<RFC 3339>] [max_stale=<duration>]"
 // mapping per line. Blank lines and lines starting with # are ignored.
 package config
 
@@ -32,6 +33,8 @@ type Mapping struct {
 	// Expires, when non-zero, is the instant the grant stops authorizing
 	// logins. It is always stored in UTC with second precision.
 	Expires time.Time
+	// MaxStale, when set, overrides the global max_stale for this grant.
+	MaxStale MaxStale
 }
 
 // String formats m as a mapping file line.
@@ -39,6 +42,9 @@ func (m Mapping) String() string {
 	s := m.LinuxUser + " " + m.GitHubUser
 	if !m.Expires.IsZero() {
 		s += " " + ExpiresPrefix + FormatExpiry(m.Expires)
+	}
+	if m.MaxStale.Set() {
+		s += " " + MaxStalePrefix + m.MaxStale.String()
 	}
 	return s
 }
@@ -122,20 +128,27 @@ func parseLine(line string) (m Mapping, skip bool, err error) {
 		return Mapping{}, true, nil
 	}
 	fields := strings.Fields(trimmed)
-	if len(fields) != 2 && len(fields) != 3 {
-		return Mapping{}, false, fmt.Errorf("expected 2 or 3 fields, got %d", len(fields))
+	if len(fields) < 2 || len(fields) > 4 {
+		return Mapping{}, false, fmt.Errorf("expected 2 to 4 fields, got %d", len(fields))
 	}
 	m, err = NewMapping(fields[0], fields[1])
 	if err != nil {
 		return Mapping{}, false, err
 	}
-	if len(fields) == 3 {
-		v, ok := strings.CutPrefix(fields[2], ExpiresPrefix)
-		if !ok {
-			return Mapping{}, false, fmt.Errorf("unexpected field %q", fields[2])
-		}
-		if m.Expires, err = ParseExpiry(v); err != nil {
-			return Mapping{}, false, err
+	var haveExpires, haveMaxStale bool
+	for _, f := range fields[2:] {
+		if v, ok := strings.CutPrefix(f, ExpiresPrefix); ok && !haveExpires {
+			haveExpires = true
+			if m.Expires, err = ParseExpiry(v); err != nil {
+				return Mapping{}, false, err
+			}
+		} else if v, ok := strings.CutPrefix(f, MaxStalePrefix); ok && !haveMaxStale {
+			haveMaxStale = true
+			if m.MaxStale, err = ParseMaxStale(v); err != nil {
+				return Mapping{}, false, err
+			}
+		} else {
+			return Mapping{}, false, fmt.Errorf("unexpected field %q", f)
 		}
 	}
 	return m, false, nil
@@ -173,17 +186,17 @@ func Load(path string) (File, error) {
 type AddResult int
 
 const (
-	// Unchanged means an equivalent mapping with the same expiration exists.
+	// Unchanged means an equivalent mapping with the same options exists.
 	Unchanged AddResult = iota
 	// Added means a new mapping line was appended.
 	Added
-	// Updated means existing lines for the pair now carry m's expiration.
+	// Updated means existing lines for the pair now carry m's options.
 	Updated
 )
 
 // Add appends m to the file at path, creating it if needed. If the pair is
-// already mapped, its lines are rewritten with m's expiration instead, so
-// re-adding a pair extends, shortens or clears its expiration.
+// already mapped, its lines are rewritten with m's expiration and max_stale
+// instead, so re-adding a pair extends, shortens or clears them.
 func Add(path string, m Mapping) (AddResult, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return Unchanged, err
@@ -205,7 +218,7 @@ func Add(path string, m Mapping) (AddResult, error) {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {
 			found = true
-			if !existing.Expires.Equal(m.Expires) {
+			if !existing.Expires.Equal(m.Expires) || existing.MaxStale != m.MaxStale {
 				changed = true
 				line = m.String()
 			}

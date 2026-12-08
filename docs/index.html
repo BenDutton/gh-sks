@@ -73,7 +73,7 @@ sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span>
               <span>/etc/gh-sks/github_authorized_users</span>
               <span>Config format</span>
             </div>
-            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt; [expires=&lt;time&gt;]</span>
+            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt; [expires=&lt;time&gt;] [max_stale=&lt;duration&gt;]</span>
 <span class="cmd-cmt"># Multiple GitHub users can share a Linux user.</span>
 
 ubuntu octocat
@@ -83,7 +83,10 @@ ubuntu defunkt
 deploy torvalds
 
 <span class="cmd-cmt"># Temporary access: new logins stop at this RFC 3339 time</span>
-deploy contractor expires=2025-06-30T17:00:00Z</code></pre>
+deploy contractor expires=2025-06-30T17:00:00Z
+
+<span class="cmd-cmt"># Stop serving keys that haven't synced for 24h (default 7d)</span>
+root alice max_stale=24h</code></pre>
           </div>
         </div>
       </div>
@@ -110,7 +113,7 @@ deploy contractor expires=2025-06-30T17:00:00Z</code></pre>
             <h3 class="card-title"><span class="step-num">2</span>Cached Every 15 Minutes</h3>
             <p>
               A hardened <code>systemd</code> timer runs <code>gh-sks sync</code> as an unprivileged <code>gh-sks</code> user, caching keys in <code>/var/lib/gh-sks/keys/</code>.
-              If GitHub is unreachable, existing cached keys stay intact.
+              If GitHub is unreachable, existing cached keys stay intact until they pass <code>max_stale</code> (7 days by default).
             </p>
           </div>
 
@@ -154,7 +157,7 @@ deploy contractor expires=2025-06-30T17:00:00Z</code></pre>
 
           <div class="card">
             <h3 class="card-title">List Mappings</h3>
-            <p>Show all configured Linux to GitHub user mappings.</p>
+            <p>Show all configured Linux to GitHub user mappings, with each one's last sync and cutoff.</p>
             <div class="cmd-block">
               <pre><code><span class="cmd-bin">gh-sks</span> <span class="cmd-sub">list</span></code></pre>
               <button class="copy-icon" type="button" title="Copy command" data-copy="gh-sks list"></button>
