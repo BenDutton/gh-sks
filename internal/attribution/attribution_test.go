@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -270,5 +271,47 @@ func TestReadLogins(t *testing.T) {
 	_, err = ReadLogins(ctx, run("", "Failed to parse timestamp: yesterdayy\n", errors.New("exit status 1")), "yesterdayy")
 	if err == nil || !strings.Contains(err.Error(), "Failed to parse timestamp") {
 		t.Errorf("journalctl failure: err = %v", err)
+	}
+}
+
+func TestReadHistoryRejectsSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte(fpA+" deploy octocat 2026-12-01T10:00:00Z\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{link, fifo} {
+		done := make(chan error, 1)
+		go func() { _, err := ReadHistory(p); done <- err }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, keycache.ErrNotRegular) {
+				t.Errorf("ReadHistory(%s) err = %v, want ErrNotRegular", filepath.Base(p), err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("ReadHistory(%s) blocked", filepath.Base(p))
+		}
+	}
+
+	// The next record replaces the planted entries with a regular file.
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyB, "contractor", time.Time{}) + "\n"})
+	for _, p := range []string{link, fifo} {
+		if err := RecordHistory(p, c, time.Now()); err != nil {
+			t.Fatalf("RecordHistory(%s) = %v", filepath.Base(p), err)
+		}
+		if got, err := ReadHistory(p); err != nil || len(got) != 1 || got[0].Fingerprint != fpB {
+			t.Errorf("ReadHistory(%s) after replace = %+v, %v", filepath.Base(p), got, err)
+		}
+	}
+	if b, _ := os.ReadFile(target); !strings.Contains(string(b), fpA) || strings.Contains(string(b), fpB) {
+		t.Errorf("symlink target was modified: %q", b)
 	}
 }

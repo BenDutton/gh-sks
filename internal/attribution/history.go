@@ -3,6 +3,7 @@ package attribution
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"slices"
@@ -31,10 +32,18 @@ const historyHeader = "# gh-sks fingerprint history: <fingerprint> <linux_user> 
 // ReadHistory reads the fingerprint history. A missing file is empty.
 // Malformed lines are skipped.
 func ReadHistory(path string) ([]HistoryEntry, error) {
-	data, err := os.ReadFile(path)
+	// The history lives in the service-writable state directory, so open it
+	// like a cache entry: a planted symlink or FIFO must not make a reader
+	// (or a sync holding the cache lock) block on or read another file.
+	f, err := keycache.OpenRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("reading fingerprint history: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("reading fingerprint history: %w", err)
 	}
@@ -62,7 +71,9 @@ func ReadHistory(path string) ([]HistoryEntry, error) {
 // with the cache's ownership.
 func RecordHistory(path string, cache keycache.Cache, now time.Time) error {
 	hist, err := ReadHistory(path)
-	if err != nil {
+	// A symlink or special file planted at path is replaced, not followed:
+	// the atomic rename below swaps the directory entry itself.
+	if err != nil && !errors.Is(err, keycache.ErrNotRegular) {
 		return err
 	}
 	now = now.UTC().Truncate(time.Second)
