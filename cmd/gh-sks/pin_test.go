@@ -1,0 +1,124 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/BenDutton/gh-sks/internal/github"
+	"github.com/BenDutton/gh-sks/internal/setup"
+)
+
+type fakeLookup map[string]any // int64 or error
+
+func (f fakeLookup) LookupUser(_ context.Context, name, _ string) (github.UserLookup, error) {
+	switch v := f[name].(type) {
+	case int64:
+		return github.UserLookup{User: github.User{Login: name, ID: v}}, nil
+	case error:
+		return github.UserLookup{}, v
+	}
+	return github.UserLookup{}, github.ErrNotFound
+}
+
+func pinApp(t *testing.T, cfg string, lookup fakeLookup) (*app, string, *bytes.Buffer) {
+	t.Helper()
+	geteuid = func() int { return 0 }
+	t.Cleanup(func() { geteuid = os.Geteuid })
+	path := filepath.Join(t.TempDir(), "users")
+	if cfg != "" {
+		if err := os.WriteFile(path, []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	return &app{
+		paths:  setup.Paths{ConfigFile: path},
+		stdout: &out,
+		stderr: &out,
+		log:    slog.New(slog.NewTextHandler(&out, nil)),
+		github: lookup,
+	}, path, &out
+}
+
+func TestAddPinsID(t *testing.T) {
+	a, path, _ := pinApp(t, "", fakeLookup{"octocat": int64(583231)})
+	if err := a.add(context.Background(), []string{"root", "OctoCat"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "root octocat id=583231\n" {
+		t.Errorf("config = %q", b)
+	}
+}
+
+func TestAddFailsWithoutID(t *testing.T) {
+	for name, err := range map[string]error{
+		"limited": github.ErrRateLimited,
+		"offline": errors.New("dial tcp: no route to host"),
+		"ghost":   nil, // not found
+	} {
+		lookup := fakeLookup{}
+		if err != nil {
+			lookup[name] = err
+		}
+		a, path, _ := pinApp(t, "", lookup)
+		if err := a.add(context.Background(), []string{"root", name}); err == nil {
+			t.Errorf("add %s = nil, want error", name)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("add %s wrote the config", name)
+		}
+	}
+}
+
+func TestPinAll(t *testing.T) {
+	cfg := "# c\nalice octocat\nbob octocat expires=2999-01-01T00:00:00Z\ncarol defunkt id=7\ndave flaky\n"
+	a, path, _ := pinApp(t, cfg, fakeLookup{"octocat": int64(1), "defunkt": int64(2), "flaky": errors.New("timeout")})
+	if err := a.pin(context.Background(), []string{"--all"}); err == nil {
+		t.Error("pin --all = nil, want error for flaky")
+	}
+	want := "# c\nalice octocat id=1\nbob octocat id=1 expires=2999-01-01T00:00:00Z\ncarol defunkt id=7\ndave flaky\n"
+	if b, _ := os.ReadFile(path); string(b) != want {
+		t.Errorf("config =\n%s\nwant\n%s", b, want)
+	}
+}
+
+func TestPinOne(t *testing.T) {
+	a, path, _ := pinApp(t, "alice octocat\nbob octocat\n", fakeLookup{"octocat": int64(1)})
+	if err := a.pin(context.Background(), []string{"bob", "octocat"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "alice octocat\nbob octocat id=1\n" {
+		t.Errorf("config = %q", b)
+	}
+	if err := a.pin(context.Background(), []string{"nobody", "octocat"}); err == nil {
+		t.Error("pin of a missing mapping = nil, want error")
+	}
+	var ue usageError
+	if err := a.pin(context.Background(), nil); !errors.As(err, &ue) {
+		t.Errorf("pin with no args = %v, want usage error", err)
+	}
+}
+
+func TestListShowsID(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	if err := os.WriteFile(cfg, []byte("alice octocat id=583231\nbob defunkt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{paths: setup.Paths{ConfigFile: cfg}, stdout: &out}
+	if err := a.list(nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"GITHUB ID", "583231", "unpinned"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("list output missing %q:\n%s", want, out.String())
+		}
+	}
+}

@@ -21,7 +21,7 @@ sudo gh-sks sync
 
 ## How It Works
 
-- You map Linux accounts to GitHub usernames in `/etc/gh-sks/github_authorized_users`.
+- You map Linux accounts to GitHub usernames in `/etc/gh-sks/github_authorized_users`. Each mapping is pinned to the GitHub account's numeric ID, so nobody who later takes over the username gets access.
 - A `systemd` timer syncs `https://github.com/<user>.keys` every 15 minutes into a local cache (`/var/lib/gh-sks/keys/`), running as an unprivileged `gh-sks` user.
 - OpenSSH queries `gh-sks keys <linux_user>` at login via `AuthorizedKeysCommand`. Because it only reads the local cache, logins keep working even if GitHub is unreachable.
 - Your users' `~/.ssh/authorized_keys` files are never touched, so manually added keys keep working as normal.
@@ -33,6 +33,7 @@ sudo gh-sks add <linux_user> <github_user>      # grant access
 sudo gh-sks add <linux_user> <github_user> --expires 2025-06-30T17:00:00Z
                                                 # grant temporary access
 sudo gh-sks remove <linux_user> <github_user>   # revoke access
+sudo gh-sks pin --all                           # pin mappings made before IDs were recorded
 gh-sks list                                     # list current mappings
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
@@ -48,14 +49,28 @@ journalctl -u gh-sks
 systemctl status gh-sks.timer
 ```
 
-You can also edit `/etc/gh-sks/github_authorized_users` directly, using one `<linux_user> <github_user>` pair per line (`#` comments and blank lines are ignored):
+You can also edit `/etc/gh-sks/github_authorized_users` directly, using one `<linux_user> <github_user> [id=<github_user_id>] [expires=<time>]` mapping per line (`#` comments and blank lines are ignored). Run `sudo gh-sks pin --all` after adding lines by hand to record their IDs:
 
 ```
-ubuntu octocat
-ubuntu defunkt
-deploy torvalds
-deploy contractor expires=2025-06-30T17:00:00Z
+ubuntu octocat id=583231
+ubuntu defunkt id=2
+deploy torvalds id=1024025
+deploy contractor id=7654321 expires=2025-06-30T17:00:00Z
 ```
+
+### Pinned GitHub accounts
+
+GitHub usernames can be reused: if a mapped user renames or deletes their account, someone else can register the freed name. To stop that person inheriting access, each mapping records the GitHub account's numeric ID (`id=`), which never changes.
+
+- **Adding:** `gh-sks add` looks up the ID with `https://api.github.com/users/<user>` and stores it. If GitHub can't be reached, `add` fails rather than writing an unpinned mapping. Running `add` again for an existing pair pins it to whichever account holds the name now.
+- **Syncing:** sync only accepts keys for a pinned mapping while the GitHub API confirms the username still belongs to the pinned ID. On a mismatch it drops the mapping's keys, logs an error naming both IDs, and exits with an error until you run `sudo gh-sks add` again (to accept the new account) or `sudo gh-sks remove`.
+- **Renames:** a renamed account's old name stops working, which is safe. Sync looks the pinned ID up and logs the account's new name with the exact commands to update the mapping. Mappings never follow a rename on their own.
+- **Existing mappings:** mappings without `id=` keep working, but every sync warns about them. Run `sudo gh-sks pin --all` (or `sudo gh-sks pin <linux_user> <github_user>`) to record the ID of the account that holds each name now. `pin` never changes a mapping that is already pinned, and sync never edits the config file itself.
+- **Check interval and rate limits:** the GitHub API allows 60 unauthenticated requests per hour per IP address, shared with anything else on that address. Sync therefore re-checks each pinned GitHub user at most once an hour and remembers results in `/var/lib/gh-sks/github_ids.json`. Each distinct pinned GitHub user costs about one request an hour, so keep a server (or all servers behind one public IP) below roughly **50 pinned GitHub users**. `gh-sks list` shows every mapping's ID.
+- **Takeover window:** a username taken over by a new account is caught at the first ID check after the takeover, so new keys can be accepted for up to the check interval plus one sync interval (about 75 minutes by default). Run `sudo gh-sks sync` after deleting `/var/lib/gh-sks/github_ids.json` to force an immediate re-check.
+- **Outages and rate limits:** a rate-limited or failed ID check never removes access and never counts as a mismatch. Until a check succeeds, the mapping keeps its cached keys but no new keys are accepted for it, and sync exits with an error so the problem shows in `systemctl status gh-sks`.
+
+**Downgrading:** older gh-sks versions skip lines with `id=` as malformed, so their first successful sync removes pinned mappings. Before installing an older version, remove the `id=` fields from the config file.
 
 ### Temporary access
 
@@ -77,7 +92,7 @@ Mappings without an expiration work exactly as before.
 
 - Linux (`amd64` or `arm64`) with `systemd`
 - OpenSSH with `Include /etc/ssh/sshd_config.d/*.conf` enabled (default on modern Ubuntu, Debian, Fedora, and RHEL)
-- Outbound HTTPS access to `github.com`
+- Outbound HTTPS access to `github.com` and `api.github.com`
 
 ## Upgrading from v1
 

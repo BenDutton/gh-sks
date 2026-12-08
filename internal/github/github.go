@@ -1,4 +1,5 @@
-// Package github fetches users' public SSH keys from github.com/<user>.keys.
+// Package github fetches users' public SSH keys from github.com/<user>.keys
+// and looks up account IDs through the GitHub REST API.
 package github
 
 import (
@@ -26,6 +27,7 @@ const maxBodyBytes = 1 << 20
 // Client fetches public keys.
 type Client struct {
 	BaseURL   string
+	APIURL    string // defaults to DefaultAPIURL
 	HTTP      *http.Client
 	UserAgent string
 }
@@ -34,6 +36,7 @@ type Client struct {
 func New(userAgent string) *Client {
 	return &Client{
 		BaseURL:   DefaultBaseURL,
+		APIURL:    DefaultAPIURL,
 		HTTP:      &http.Client{Timeout: 10 * time.Second},
 		UserAgent: userAgent,
 	}

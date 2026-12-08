@@ -1,6 +1,7 @@
 // Package config reads and edits the gh-sks mapping file.
 //
-// The file contains one "<linux_user> <github_username> [expires=<RFC 3339>]"
+// The file contains one
+// "<linux_user> <github_username> [id=<github_user_id>] [expires=<RFC 3339>]"
 // mapping per line. Blank lines and lines starting with # are ignored.
 package config
 
@@ -25,10 +26,16 @@ import (
 // ExpiresPrefix introduces the optional expiration field of a mapping line.
 const ExpiresPrefix = "expires="
 
+// IDPrefix introduces the optional GitHub user ID field of a mapping line.
+const IDPrefix = "id="
+
 // Mapping grants a GitHub user's public keys access to a Linux account.
 type Mapping struct {
 	LinuxUser  string
 	GitHubUser string
+	// ID, when non-zero, pins the mapping to the GitHub account with this
+	// numeric ID. Account IDs never change or get reused, unlike usernames.
+	ID int64
 	// Expires, when non-zero, is the instant the grant stops authorizing
 	// logins. It is always stored in UTC with second precision.
 	Expires time.Time
@@ -37,6 +44,9 @@ type Mapping struct {
 // String formats m as a mapping file line.
 func (m Mapping) String() string {
 	s := m.LinuxUser + " " + m.GitHubUser
+	if m.ID != 0 {
+		s += " " + IDPrefix + strconv.FormatInt(m.ID, 10)
+	}
 	if !m.Expires.IsZero() {
 		s += " " + ExpiresPrefix + FormatExpiry(m.Expires)
 	}
@@ -83,6 +93,19 @@ func ParseExpiry(s string) (time.Time, error) {
 // the offset hours and minutes.
 var expiryRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-](\d{2}):(\d{2}))$`)
 
+// ParseID parses a GitHub user ID: a positive decimal integer without a
+// sign or leading zeros.
+func ParseID(s string) (int64, error) {
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != s {
+		return 0, fmt.Errorf("invalid github user id %q", s)
+	}
+	return id, nil
+}
+
+// Pinned reports whether m is pinned to a GitHub user ID.
+func (m Mapping) Pinned() bool { return m.ID != 0 }
+
 // FormatExpiry formats t as stored in the mapping file and key cache.
 func FormatExpiry(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
@@ -122,21 +145,30 @@ func parseLine(line string) (m Mapping, skip bool, err error) {
 		return Mapping{}, true, nil
 	}
 	fields := strings.Fields(trimmed)
-	if len(fields) != 2 && len(fields) != 3 {
-		return Mapping{}, false, fmt.Errorf("expected 2 or 3 fields, got %d", len(fields))
+	if len(fields) < 2 || len(fields) > 4 {
+		return Mapping{}, false, fmt.Errorf("expected 2 to 4 fields, got %d", len(fields))
 	}
 	m, err = NewMapping(fields[0], fields[1])
 	if err != nil {
 		return Mapping{}, false, err
 	}
-	if len(fields) == 3 {
-		v, ok := strings.CutPrefix(fields[2], ExpiresPrefix)
-		if !ok {
-			return Mapping{}, false, fmt.Errorf("unexpected field %q", fields[2])
+	var haveID, haveExpires bool
+	for _, f := range fields[2:] {
+		if v, ok := strings.CutPrefix(f, IDPrefix); ok && !haveID {
+			haveID = true
+			if m.ID, err = ParseID(v); err != nil {
+				return Mapping{}, false, err
+			}
+			continue
 		}
-		if m.Expires, err = ParseExpiry(v); err != nil {
-			return Mapping{}, false, err
+		if v, ok := strings.CutPrefix(f, ExpiresPrefix); ok && !haveExpires {
+			haveExpires = true
+			if m.Expires, err = ParseExpiry(v); err != nil {
+				return Mapping{}, false, err
+			}
+			continue
 		}
+		return Mapping{}, false, fmt.Errorf("unexpected field %q", f)
 	}
 	return m, false, nil
 }
@@ -173,17 +205,20 @@ func Load(path string) (File, error) {
 type AddResult int
 
 const (
-	// Unchanged means an equivalent mapping with the same expiration exists.
+	// Unchanged means an equivalent mapping with the same ID and expiration
+	// exists.
 	Unchanged AddResult = iota
 	// Added means a new mapping line was appended.
 	Added
-	// Updated means existing lines for the pair now carry m's expiration.
+	// Updated means existing lines for the pair now carry m's ID and
+	// expiration.
 	Updated
 )
 
 // Add appends m to the file at path, creating it if needed. If the pair is
-// already mapped, its lines are rewritten with m's expiration instead, so
-// re-adding a pair extends, shortens or clears its expiration.
+// already mapped, its lines are rewritten with m's ID and expiration
+// instead, so re-adding a pair re-pins it and extends, shortens or clears its
+// expiration.
 func Add(path string, m Mapping) (AddResult, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return Unchanged, err
@@ -205,7 +240,7 @@ func Add(path string, m Mapping) (AddResult, error) {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {
 			found = true
-			if !existing.Expires.Equal(m.Expires) {
+			if existing.ID != m.ID || !existing.Expires.Equal(m.Expires) {
 				changed = true
 				line = m.String()
 			}
@@ -265,6 +300,49 @@ func Remove(path string, m Mapping) (bool, error) {
 		return false, nil
 	}
 	return true, writePreservingMeta(path, out.Bytes())
+}
+
+// Pin records GitHub user IDs on unpinned mapping lines in the file at path,
+// preserving comments and other lines. id returns the ID to record for a
+// mapping, or 0 to leave its line alone. Lines that are already pinned are
+// never changed: re-pinning is an explicit "gh-sks add". Pin returns the
+// number of lines it pinned.
+func Pin(path string, id func(Mapping) int64) (int, error) {
+	if _, err := os.Stat(path); err != nil {
+		return 0, err
+	}
+	unlock, err := lockConfig(path)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var out bytes.Buffer
+	pinned := 0
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := sc.Text()
+		if existing, skip, err := parseLine(line); !skip && err == nil && !existing.Pinned() {
+			if n := id(existing); n > 0 {
+				existing.ID = n
+				line = existing.String()
+				pinned++
+			}
+		}
+		out.WriteString(line)
+		out.WriteByte('\n')
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	if pinned == 0 {
+		return 0, nil
+	}
+	return pinned, writePreservingMeta(path, out.Bytes())
 }
 
 func writePreservingMeta(path string, data []byte) error {

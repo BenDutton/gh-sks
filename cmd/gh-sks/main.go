@@ -43,6 +43,8 @@ Commands:
                                       optionally until an RFC 3339 time such as
                                       2025-06-30T17:00:00Z
   remove <linux_user> <github_user>   Remove a mapping
+  pin <linux_user> <github_user> | --all
+                                      Pin existing mappings to their GitHub user ID
   list                                List configured mappings
   sync [--dry-run]                    Refresh cached keys from GitHub now
   keys <linux_user>                   Print cached keys (used by sshd)
@@ -65,6 +67,33 @@ type app struct {
 	stderr io.Writer
 	log    *slog.Logger
 	clock  func() time.Time // defaults to time.Now
+	github userLookup       // defaults to the GitHub API
+}
+
+// userLookup finds the account that holds a GitHub username.
+type userLookup interface {
+	LookupUser(ctx context.Context, name, etag string) (github.UserLookup, error)
+}
+
+func (a *app) lookup() userLookup {
+	if a.github != nil {
+		return a.github
+	}
+	return github.New("gh-sks/" + version)
+}
+
+// githubID returns the ID of the account that currently holds githubUser.
+func (a *app) githubID(ctx context.Context, githubUser string) (int64, error) {
+	u, err := a.lookup().LookupUser(ctx, githubUser, "")
+	switch {
+	case errors.Is(err, github.ErrNotFound):
+		return 0, fmt.Errorf("GitHub user %s not found", githubUser)
+	case errors.Is(err, github.ErrRateLimited):
+		return 0, fmt.Errorf("looking up GitHub user %s: %w; try again later", githubUser, err)
+	case err != nil:
+		return 0, fmt.Errorf("looking up GitHub user %s: %w", githubUser, err)
+	}
+	return u.ID, nil
 }
 
 func (a *app) now() time.Time {
@@ -94,9 +123,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var err error
 	switch cmd {
 	case "add":
-		err = a.add(rest)
+		err = a.add(ctx, rest)
 	case "remove":
 		err = a.remove(rest)
+	case "pin":
+		err = a.pin(ctx, rest)
 	case "list":
 		err = a.list(rest)
 	case "sync":
@@ -133,8 +164,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+// geteuid is replaced in tests.
+var geteuid = os.Geteuid
+
 func requireRoot(cmd string) error {
-	if os.Geteuid() != 0 {
+	if geteuid() != 0 {
 		return fmt.Errorf("'gh-sks %s' must be run as root (use sudo)", cmd)
 	}
 	return nil
@@ -207,7 +241,7 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 	return m, nil
 }
 
-func (a *app) add(args []string) error {
+func (a *app) add(ctx context.Context, args []string) error {
 	m, err := a.addArgs(args)
 	if err != nil {
 		return err
@@ -218,17 +252,23 @@ func (a *app) add(args []string) error {
 	if _, err := user.Lookup(m.LinuxUser); err != nil {
 		a.log.Warn("Linux user does not exist on this system", "linux_user", m.LinuxUser)
 	}
+	// Pin the mapping to the account that holds the name now, so a later
+	// owner of the name never inherits its access. Never write an unpinned
+	// mapping because GitHub could not be reached.
+	if m.ID, err = a.githubID(ctx, m.GitHubUser); err != nil {
+		return err
+	}
 	res, err := config.Add(a.paths.ConfigFile, m)
 	if err != nil {
 		return err
 	}
-	attrs := []any{"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expires", expiresText(m.Expires)}
+	attrs := []any{"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "github_id", m.ID, "expires", expiresText(m.Expires)}
 	switch res {
 	case config.Unchanged:
 		a.log.Warn("Mapping already exists", attrs...)
 		return nil
 	case config.Updated:
-		a.log.Info("Updated mapping expiration", attrs...)
+		a.log.Info("Updated mapping", attrs...)
 	default:
 		a.log.Info("Added mapping", attrs...)
 	}
@@ -259,6 +299,92 @@ func (a *app) remove(args []string) error {
 	return nil
 }
 
+const pinUsage = usageError("usage: gh-sks pin <linux_user> <github_user> | --all")
+
+// pin records GitHub user IDs on existing unpinned mappings. It never
+// changes a mapping that is already pinned.
+func (a *app) pin(ctx context.Context, args []string) error {
+	var only *config.Mapping
+	switch {
+	case len(args) == 1 && (args[0] == "--all" || args[0] == "-all"):
+	case len(args) == 2:
+		m, err := config.NewMapping(args[0], args[1])
+		if err != nil {
+			return usageError(err.Error())
+		}
+		only = &m
+	default:
+		return pinUsage
+	}
+	if err := requireRoot("pin"); err != nil {
+		return err
+	}
+	cfg, err := config.Load(a.paths.ConfigFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("config file not found: %s", a.paths.ConfigFile)
+	}
+	if err != nil {
+		return err
+	}
+
+	ids := map[string]int64{}
+	var errs []error
+	found, alreadyPinned := false, 0
+	for _, m := range cfg.Mappings {
+		if only != nil && !m.Equal(*only) {
+			continue
+		}
+		found = true
+		if m.Pinned() {
+			alreadyPinned++
+			continue
+		}
+		if _, done := ids[m.GitHubUser]; done {
+			continue
+		}
+		id, err := a.githubID(ctx, m.GitHubUser)
+		if err != nil {
+			errs = append(errs, err)
+			a.log.Error("Could not pin mapping", "github_user", m.GitHubUser, "err", err)
+			if errors.Is(err, github.ErrRateLimited) {
+				break
+			}
+			ids[m.GitHubUser] = 0
+			continue
+		}
+		ids[m.GitHubUser] = id
+	}
+	if only != nil && !found {
+		return fmt.Errorf("mapping not found: %s", *only)
+	}
+
+	var pinned []config.Mapping
+	n, err := config.Pin(a.paths.ConfigFile, func(m config.Mapping) int64 {
+		if only != nil && !m.Equal(*only) {
+			return 0
+		}
+		id := ids[m.GitHubUser]
+		if id > 0 {
+			m.ID = id
+			pinned = append(pinned, m)
+		}
+		return id
+	})
+	if err != nil {
+		return err
+	}
+	for _, m := range pinned {
+		a.log.Info("Pinned mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser, "github_id", m.ID)
+	}
+	switch {
+	case n == 0 && len(errs) == 0 && alreadyPinned > 0:
+		a.log.Info("Already pinned; run 'sudo gh-sks add' to pin a mapping to a different account")
+	case n == 0 && len(errs) == 0:
+		a.log.Info("No mappings to pin")
+	}
+	return errors.Join(errs...)
+}
+
 func (a *app) list(args []string) error {
 	if err := noArgs("list", args); err != nil {
 		return err
@@ -276,13 +402,17 @@ func (a *app) list(args []string) error {
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	now := a.now()
-	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES")
+	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tGITHUB ID\tEXPIRES")
 	for _, m := range cfg.Mappings {
 		exp := expiresText(m.Expires)
 		if m.Expired(now) {
 			exp += " (expired)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp)
+		id := "unpinned"
+		if m.Pinned() {
+			id = strconv.FormatInt(m.ID, 10)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, id, exp)
 	}
 	return tw.Flush()
 }
@@ -336,14 +466,17 @@ func (a *app) sync(ctx context.Context, args []string) error {
 			}
 		}
 	}
+	client := github.New("gh-sks/" + version)
 	return keysync.Run(ctx, keysync.Options{
-		ConfigPath: a.paths.ConfigFile,
-		Cache:      a.cache(),
-		LockPath:   a.paths.LockFile,
-		DryRun:     *dryRun,
-		Fetcher:    github.New("gh-sks/" + version),
-		Logger:     a.log,
-		Out:        a.stdout,
+		ConfigPath:  a.paths.ConfigFile,
+		Cache:       a.cache(),
+		LockPath:    a.paths.LockFile,
+		DryRun:      *dryRun,
+		Fetcher:     client,
+		IDChecker:   client,
+		IDStatePath: filepath.Join(a.paths.StateDir, "github_ids.json"),
+		Logger:      a.log,
+		Out:         a.stdout,
 	})
 }
 

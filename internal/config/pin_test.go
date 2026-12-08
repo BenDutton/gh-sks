@@ -1,0 +1,103 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseID(t *testing.T) {
+	in := "alice octocat id=583231\n" +
+		"bob defunkt expires=2025-06-30T17:00:00Z id=2\n" +
+		"carol x id=1 expires=2025-06-30T17:00:00Z\n" +
+		"bad1 x id=0\n" +
+		"bad2 x id=-1\n" +
+		"bad3 x id=01\n" +
+		"bad4 x id=+1\n" +
+		"bad5 x id=abc\n" +
+		"bad6 x id=1 id=1\n" +
+		"bad7 x id=99999999999999999999\n" +
+		"bad8 x id=1 expires=2025-06-30T17:00:00Z extra\n" +
+		"bad9 x id=\n"
+	f, err := Parse(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Date(2025, 6, 30, 17, 0, 0, 0, time.UTC)
+	want := []Mapping{
+		{LinuxUser: "alice", GitHubUser: "octocat", ID: 583231},
+		{LinuxUser: "bob", GitHubUser: "defunkt", ID: 2, Expires: exp},
+		{LinuxUser: "carol", GitHubUser: "x", ID: 1, Expires: exp},
+	}
+	if len(f.Mappings) != len(want) {
+		t.Fatalf("mappings = %v, want %v", f.Mappings, want)
+	}
+	for i := range want {
+		if f.Mappings[i] != want[i] {
+			t.Errorf("mapping %d = %+v, want %+v", i, f.Mappings[i], want[i])
+		}
+	}
+	if len(f.Malformed) != 9 {
+		t.Errorf("malformed = %q, want 9 lines", f.Malformed)
+	}
+	if got := want[1].String(); got != "bob defunkt id=2 expires=2025-06-30T17:00:00Z" {
+		t.Errorf("String = %q", got)
+	}
+}
+
+func TestAddRepins(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "users")
+	if err := os.WriteFile(path, []byte("alice octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := Mapping{LinuxUser: "alice", GitHubUser: "octocat", ID: 1}
+	if res, err := Add(path, m); err != nil || res != Updated {
+		t.Fatalf("Add pin = %v, %v", res, err)
+	}
+	if res, err := Add(path, m); err != nil || res != Unchanged {
+		t.Fatalf("Add same = %v, %v", res, err)
+	}
+	m.ID = 2
+	if res, err := Add(path, m); err != nil || res != Updated {
+		t.Fatalf("Add repin = %v, %v", res, err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "alice octocat id=2\n" {
+		t.Errorf("file = %q", b)
+	}
+}
+
+func TestPin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "users")
+	in := "# comment\n" +
+		"alice octocat\n" +
+		"bob octocat expires=2025-06-30T17:00:00Z\n" +
+		"carol defunkt id=7\n" +
+		"dave ghost\n" +
+		"broken line here x y\n"
+	if err := os.WriteFile(path, []byte(in), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]int64{"octocat": 583231, "defunkt": 99}
+	n, err := Pin(path, func(m Mapping) int64 { return ids[m.GitHubUser] })
+	if err != nil || n != 2 {
+		t.Fatalf("Pin = %d, %v", n, err)
+	}
+	want := "# comment\n" +
+		"alice octocat id=583231\n" +
+		"bob octocat id=583231 expires=2025-06-30T17:00:00Z\n" +
+		"carol defunkt id=7\n" + // already pinned: left alone
+		"dave ghost\n" +
+		"broken line here x y\n"
+	b, _ := os.ReadFile(path)
+	if string(b) != want {
+		t.Errorf("file =\n%s\nwant\n%s", b, want)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o640 {
+		t.Errorf("mode = %v, want preserved 0640", fi.Mode().Perm())
+	}
+	if n, err := Pin(path, func(Mapping) int64 { return 0 }); err != nil || n != 0 {
+		t.Errorf("Pin nothing = %d, %v", n, err)
+	}
+}

@@ -41,6 +41,16 @@ type Options struct {
 	Out         io.Writer // dry-run key listings
 	Concurrency int
 	Now         func() time.Time // defaults to time.Now
+
+	// IDChecker confirms that each pinned mapping's GitHub username still
+	// belongs to the pinned account. Without one, pinned mappings get no
+	// new keys and keep their cached ones.
+	IDChecker IDChecker
+	// IDStatePath stores the last successful ID check of each username so
+	// checks can be spread out. Not written in dry-run mode.
+	IDStatePath string
+	// IDCheckInterval defaults to DefaultIDCheckInterval.
+	IDCheckInterval time.Duration
 }
 
 func (o Options) now() time.Time {
@@ -59,6 +69,12 @@ type fetchResult struct {
 // from it lose their cached keys. A transient fetch failure preserves cached
 // keys only for the failing configured GitHub user so an outage cannot lock
 // anyone out or retain keys from removed mappings.
+//
+// A mapping pinned to a GitHub user ID only accepts keys while the GitHub
+// API confirms, within IDCheckInterval, that its username belongs to that
+// account. A confirmed mismatch drops the mapping's keys. When the check
+// cannot be made, the mapping is treated like a transient fetch failure:
+// cached keys are kept and new ones are not accepted.
 func Run(ctx context.Context, opts Options) error {
 	log := opts.Logger
 	if log == nil {
@@ -69,6 +85,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 4
+	}
+	if opts.IDCheckInterval <= 0 {
+		opts.IDCheckInterval = DefaultIDCheckInterval
 	}
 
 	if opts.DryRun {
@@ -97,10 +116,12 @@ func Run(ctx context.Context, opts Options) error {
 
 	// Drop expired grants before fetching so they never reach the cache.
 	// When a pair is listed more than once, the latest expiration wins and a
-	// non-expiring line wins over any expiring one.
+	// non-expiring line wins over any expiring one. A pinned line's ID
+	// applies to the pair; lines pinning different IDs make it ambiguous.
 	now := opts.now()
 	type pair struct{ linux, gh string }
 	expiry := map[pair]time.Time{}
+	pinID := map[pair]int64{} // -1: conflicting IDs
 	var active []config.Mapping
 	for _, m := range cfg.Mappings {
 		if m.Expired(now) {
@@ -108,6 +129,12 @@ func Run(ctx context.Context, opts Options) error {
 			continue
 		}
 		p := pair{m.LinuxUser, m.GitHubUser}
+		switch cur := pinID[p]; {
+		case cur == 0:
+			pinID[p] = m.ID
+		case m.ID != 0 && m.ID != cur:
+			pinID[p] = -1
+		}
 		cur, dup := expiry[p]
 		switch {
 		case !dup:
@@ -119,13 +146,78 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}
 
-	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency)
-
 	var errs []error
+
+	// Confirm which account holds each pinned username.
+	pins := map[string][]int64{}
+	for _, m := range active {
+		switch id := pinID[pair{m.LinuxUser, m.GitHubUser}]; {
+		case id == 0:
+			log.Warn("Mapping is not pinned to a GitHub user ID; run 'sudo gh-sks pin --all' to pin it",
+				"linux_user", m.LinuxUser, "github_user", m.GitHubUser)
+		case id > 0 && !slices.Contains(pins[m.GitHubUser], id):
+			pins[m.GitHubUser] = append(pins[m.GitHubUser], id)
+		}
+	}
+	idState := loadIDState(opts.IDStatePath, log)
+	before := maps.Clone(idState)
+	ids, renamed := checkIDs(ctx, opts.IDChecker, pins, idState, now, opts.IDCheckInterval, log)
+	if !opts.DryRun && opts.IDStatePath != "" && !maps.EqualFunc(before, idState, sameRecord) {
+		if err := saveIDState(opts.IDStatePath, idState, opts.Cache.UID, opts.Cache.GID); err != nil {
+			errs = append(errs, fmt.Errorf("saving GitHub user ID state: %w", err))
+		}
+	}
+	for _, gh := range slices.Sorted(maps.Keys(ids)) {
+		if err := ids[gh].err; err != nil {
+			log.Error("Failed to check GitHub user ID; not accepting new keys for pinned mappings", "github_user", gh, "err", err)
+			errs = append(errs, fmt.Errorf("github %s: checking user id: %w", gh, err))
+		}
+	}
+
+	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency)
 	for _, gh := range slices.Sorted(maps.Keys(results)) {
 		if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
 			errs = append(errs, fmt.Errorf("github %s: %w", gh, err))
 		}
+	}
+
+	// Combine each mapping's key fetch with its ID check.
+	effective := make(map[pair]fetchResult, len(active))
+	for _, m := range active {
+		p := pair{m.LinuxUser, m.GitHubUser}
+		r := results[m.GitHubUser]
+		id := pinID[p]
+		ml := log.With("linux_user", m.LinuxUser, "github_user", m.GitHubUser)
+		st := ids[m.GitHubUser]
+		switch {
+		case id == 0:
+		case id < 0:
+			ml.Error("Mapping is listed with conflicting GitHub user IDs; not syncing its keys. Remove the extra lines or re-run 'sudo gh-sks add'")
+			errs = append(errs, fmt.Errorf("%s %s: conflicting github user ids", m.LinuxUser, m.GitHubUser))
+			r = fetchResult{err: errIDMismatch}
+		case errors.Is(r.err, github.ErrNotFound):
+			// GitHub confirmed the name is gone; nothing to keep.
+		case st.err != nil:
+			r = fetchResult{err: fmt.Errorf("checking user id: %w", st.err)}
+		case st.rec.NotFound:
+			r = fetchResult{err: github.ErrNotFound}
+		case st.rec.ID != id:
+			ml.Error("GitHub username now belongs to a different account; not syncing its keys. If this is expected, re-run 'sudo gh-sks add' to pin the new account",
+				"pinned_id", id, "current_id", st.rec.ID)
+			errs = append(errs, fmt.Errorf("%s %s: github username belongs to id %d, pinned to %d", m.LinuxUser, m.GitHubUser, st.rec.ID, id))
+			r = fetchResult{err: errIDMismatch}
+		}
+		if id > 0 {
+			if login := renamed[id]; login != "" {
+				fix := fmt.Sprintf("sudo gh-sks remove %s %s && sudo gh-sks add %s %s", m.LinuxUser, m.GitHubUser, m.LinuxUser, strings.ToLower(login))
+				if exp := expiry[p]; !exp.IsZero() {
+					fix += " --expires " + config.FormatExpiry(exp)
+				}
+				ml.Warn("Pinned GitHub account was renamed; update the mapping to restore its access",
+					"github_id", id, "new_github_user", login, "fix", fix)
+			}
+		}
+		effective[p] = r
 	}
 
 	userMappings := map[string][]string{}
@@ -140,7 +232,7 @@ func Run(ctx context.Context, opts Options) error {
 
 		var hadFailure bool
 		for _, gh := range ghUsers {
-			if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
+			if err := effective[pair{name, gh}].err; err != nil && !errors.Is(err, github.ErrNotFound) && !errors.Is(err, errIDMismatch) {
 				hadFailure = true
 				break
 			}
@@ -162,14 +254,16 @@ func Run(ctx context.Context, opts Options) error {
 
 		var keys []string
 		for _, gh := range ghUsers {
-			r := results[gh]
+			r := effective[pair{name, gh}]
 			exp := expiry[pair{name, gh}]
 			ml := l.With("github_user", gh)
 			switch {
+			case errors.Is(r.err, errIDMismatch):
+				// Logged above.
 			case errors.Is(r.err, github.ErrNotFound):
 				ml.Warn("GitHub user not found (HTTP 404)")
 			case r.err != nil:
-				ml.Error("Failed to fetch keys; keeping cached keys", "err", r.err)
+				ml.Error("Failed to fetch or verify keys; keeping cached keys", "err", r.err)
 				// Re-tag preserved keys with the current expiration so a
 				// changed expiry takes effect even while GitHub is down.
 				for _, k := range cachedByUser[gh] {
@@ -254,6 +348,10 @@ func Run(ctx context.Context, opts Options) error {
 		log.Info("Sync complete", "updated", updated, "unchanged", unchanged, "removed", removed, "failed", failed)
 	}
 	return errors.Join(errs...)
+}
+
+func sameRecord(a, b idRecord) bool {
+	return a.ID == b.ID && a.NotFound == b.NotFound && a.ETag == b.ETag && a.Checked.Equal(b.Checked)
 }
 
 func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {
