@@ -43,6 +43,7 @@ type Paths struct {
 	StateDir    string
 	CacheDir    string
 	LockFile    string
+	CacheLock   string
 	SystemdDir  string
 	SSHDConfig  string
 	SSHDDropIn  string
@@ -59,6 +60,7 @@ var Default = Paths{
 	StateDir:    "/var/lib/gh-sks",
 	CacheDir:    "/var/lib/gh-sks/keys",
 	LockFile:    "/var/lib/gh-sks/sync.lock",
+	CacheLock:   "/var/lib/gh-sks/cache.lock",
 	SystemdDir:  "/etc/systemd/system",
 	SSHDConfig:  "/etc/ssh/sshd_config",
 	SSHDDropIn:  "/etc/ssh/sshd_config.d/10-gh-sks.conf",

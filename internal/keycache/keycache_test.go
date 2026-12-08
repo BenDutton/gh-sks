@@ -1,6 +1,7 @@
 package keycache
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -64,6 +65,54 @@ func TestCacheRejectsSymlinkDir(t *testing.T) {
 	if err := c.Remove("alice"); err == nil {
 		t.Error("Remove() succeeded on symlink dir, want error")
 	}
+}
+
+func TestCacheNeverFollowsSymlinkedEntry(t *testing.T) {
+	root := t.TempDir()
+	secret := filepath.Join(root, "secret")
+	if err := os.WriteFile(secret, []byte("  root-only  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := Cache{Dir: filepath.Join(root, "keys"), UID: -1, GID: -1}
+	if err := os.Mkdir(c.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(c.Dir, "alice")
+	plant := func() {
+		t.Helper()
+		os.Remove(link)
+		if err := os.Symlink(secret, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secretUnchanged := func() {
+		t.Helper()
+		if b, _ := os.ReadFile(secret); string(b) != "  root-only  \n" {
+			t.Errorf("symlink target modified: %q", b)
+		}
+	}
+
+	plant()
+	if b, err := c.Read("alice"); !errors.Is(err, ErrNotRegular) || b != nil {
+		t.Errorf("Read = %q, %v; want nil, ErrNotRegular", b, err)
+	}
+
+	if _, err := c.Write("alice", []string{"ssh-ed25519 A"}); err != nil {
+		t.Fatalf("Write over symlink: %v", err)
+	}
+	if fi, err := os.Lstat(link); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("entry after Write: %v, %v; want regular file", fi, err)
+	}
+	secretUnchanged()
+
+	plant()
+	if _, err := c.Write("alice", nil); err != nil {
+		t.Fatalf("Write(nil) over symlink: %v", err)
+	}
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Errorf("entry after Write(nil): err=%v, want removed", err)
+	}
+	secretUnchanged()
 }
 
 func TestLineRoundTrip(t *testing.T) {
