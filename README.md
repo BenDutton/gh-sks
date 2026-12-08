@@ -102,3 +102,7 @@ Breaking changes:
 go test ./...
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/gh-sks
 ```
+
+---
+
+*`gh-sks` is an independent open-source project and is not affiliated with, endorsed by, or an official product of GitHub, Inc.*
