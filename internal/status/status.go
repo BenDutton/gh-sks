@@ -231,8 +231,15 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 
 		// Expired grants are skipped by sync and filtered by 'gh-sks keys',
 		// so they are expected to have no fetch history or usable keys.
+		// If the expiration was shortened after the last sync, the cache can
+		// still hold keys tagged with the old, later expiration (or none),
+		// and those keep authorizing logins until the next sync.
 		if m.Expired(r.Now) {
 			ms.Status = "expired"
+			if ms.CachedKeys > 0 {
+				ms.Status = "expired (keys still active)"
+				r.problem("%s: grant expired %s but %d cached key(s) still authorize logins; run 'sudo gh-sks sync' to apply the expiration", label, ago(r.Now, m.Expires), ms.CachedKeys)
+			}
 			r.Mappings = append(r.Mappings, ms)
 			continue
 		}

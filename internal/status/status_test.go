@@ -423,3 +423,23 @@ func TestExpiringGrants(t *testing.T) {
 		t.Errorf("got %d mappings, want duplicates collapsed to 3", len(r.Mappings))
 	}
 }
+
+// A shortened expiration that passes before the next sync leaves keys in the
+// cache under their old expiration; status must not call that healthy.
+func TestExpiredGrantWithActiveCachedKeys(t *testing.T) {
+	// now is 2026-06-01T12:00:00Z; the config now expires the grant at 11:00,
+	// but the last sync cached keys with a later expiration and with none.
+	f := newFixture(t, "alice octocat expires=2026-06-01T11:00:00Z\nbob octocat expires=2026-06-01T11:00:00Z\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat expires=2026-07-01T00:00:00Z\n")
+	f.cache(t, "bob", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(2*time.Minute, map[string]*syncstate.User{"octocat": ok(2*time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: grant expired 1h0m ago but 1 cached key(s) still authorize logins; run 'sudo gh-sks sync'")
+	assertProblem(t, r, "bob <- octocat: grant expired 1h0m ago but 1 cached key(s) still authorize logins")
+	for _, m := range r.Mappings {
+		if m.Status != "expired (keys still active)" || m.CachedKeys != 1 {
+			t.Errorf("%s <- %s = %+v", m.LinuxUser, m.GitHubUser, m)
+		}
+	}
+}
