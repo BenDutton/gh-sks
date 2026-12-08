@@ -10,9 +10,70 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/BenDutton/gh-sks/internal/atomicfile"
+	"github.com/BenDutton/gh-sks/internal/config"
 )
+
+// ownerPrefix tags each cached key with the GitHub user it came from.
+const ownerPrefix = "github:"
+
+// Line formats a cached key line: "<key> github:<user> [expires=<RFC 3339>]".
+// The trailing fields form the key's comment, so sshd ignores them.
+func Line(key, githubUser string, expires time.Time) string {
+	s := key + " " + ownerPrefix + githubUser
+	if !expires.IsZero() {
+		s += " " + config.ExpiresPrefix + config.FormatExpiry(expires)
+	}
+	return s
+}
+
+// ParseLine splits a cached key line produced by Line. ok is false when the
+// line carries no owner tag. err is non-nil when it carries an expiration
+// that cannot be parsed.
+func ParseLine(line string) (key, githubUser string, expires time.Time, ok bool, err error) {
+	fields := strings.Fields(line)
+	n := len(fields)
+	if n > 0 {
+		if v, found := strings.CutPrefix(fields[n-1], config.ExpiresPrefix); found {
+			if expires, err = config.ParseExpiry(v); err != nil {
+				return "", "", time.Time{}, false, err
+			}
+			n--
+		}
+	}
+	if n < 3 {
+		return "", "", expires, false, nil
+	}
+	user, found := strings.CutPrefix(fields[n-1], ownerPrefix)
+	if !found || user == "" {
+		return "", "", expires, false, nil
+	}
+	return strings.Join(fields[:n-1], " "), strings.ToLower(user), expires, true, nil
+}
+
+// Active returns the lines of cached data that still authorize logins at
+// now. Lines whose expiration has passed, or cannot be parsed, are dropped,
+// so expiry is enforced at login without contacting GitHub or waiting for
+// the next sync.
+func Active(data []byte, now time.Time) []byte {
+	var out []byte
+	for _, line := range strings.SplitAfter(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		_, _, expires, _, err := ParseLine(line)
+		if err != nil || (!expires.IsZero() && !now.Before(expires)) {
+			continue
+		}
+		out = append(out, line...)
+		if !strings.HasSuffix(line, "\n") {
+			out = append(out, '\n')
+		}
+	}
+	return out
+}
 
 // Cache is a directory with one file per Linux user.
 type Cache struct {
@@ -134,33 +195,4 @@ func (c Cache) ensureDir() error {
 		return os.Chown(c.Dir, c.UID, c.GID)
 	}
 	return nil
-}
-
-// KeysByGitHubUser groups cached authorized_keys lines by the GitHub user
-// recorded in their trailing "github:<user>" comment. Lines without that
-// comment are ignored. GitHub usernames are lowercased.
-func KeysByGitHubUser(data []byte) map[string][]string {
-	byUser := map[string][]string{}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if user, ok := keyOwner(line); ok {
-			byUser[user] = append(byUser[user], line)
-		}
-	}
-	return byUser
-}
-
-func keyOwner(line string) (string, bool) {
-	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return "", false
-	}
-	user, ok := strings.CutPrefix(fields[len(fields)-1], "github:")
-	if !ok || user == "" {
-		return "", false
-	}
-	return strings.ToLower(user), true
 }

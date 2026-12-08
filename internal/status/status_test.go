@@ -395,3 +395,31 @@ func TestExecutableIssues(t *testing.T) {
 		t.Errorf("missing binary should be left to CheckBinaryPermissions: %q", got)
 	}
 }
+
+func TestExpiringGrants(t *testing.T) {
+	// now is 2026-06-01T12:00:00Z.
+	f := newFixture(t, "alice octocat expires=2026-07-01T00:00:00Z\n"+
+		"alice octocat expires=2026-05-01T00:00:00Z\n"+ // older duplicate: latest expiry wins
+		"alice defunkt expires=2026-05-01T00:00:00Z\n"+ // expired grant
+		"bob temp expires=2026-06-01T11:00:00Z\n") // expired after the last sync cached it
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat expires=2026-07-01T00:00:00Z\n")
+	f.cache(t, "bob", "ssh-ed25519 T github:temp expires=2026-06-01T11:00:00Z\n")
+	f.state(t, synced(5*time.Minute, map[string]*syncstate.User{"octocat": ok(5*time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	if !r.Healthy() {
+		t.Fatalf("expired grants reported as problems: %q", r.Problems)
+	}
+	if m := findMapping(t, r, "octocat"); m.Status != "ok" || m.CachedKeys != 1 {
+		t.Errorf("octocat = %+v, want ok with 1 cached key", m)
+	}
+	if m := findMapping(t, r, "defunkt"); m.Status != "expired" {
+		t.Errorf("defunkt status = %q, want expired", m.Status)
+	}
+	if m := findMapping(t, r, "temp"); m.Status != "expired" || m.CachedKeys != 0 {
+		t.Errorf("temp = %+v, want expired with no usable cached keys", m)
+	}
+	if len(r.Mappings) != 3 {
+		t.Errorf("got %d mappings, want duplicates collapsed to 3", len(r.Mappings))
+	}
+}

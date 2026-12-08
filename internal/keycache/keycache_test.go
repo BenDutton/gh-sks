@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestCache(t *testing.T) {
@@ -62,5 +63,58 @@ func TestCacheRejectsSymlinkDir(t *testing.T) {
 	}
 	if err := c.Remove("alice"); err == nil {
 		t.Error("Remove() succeeded on symlink dir, want error")
+	}
+}
+
+func TestLineRoundTrip(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		expires time.Time
+		line    string
+	}{
+		{time.Time{}, "ssh-ed25519 AAAA github:octocat"},
+		{exp, "ssh-ed25519 AAAA github:octocat expires=2025-06-30T15:00:00Z"},
+	} {
+		if got := Line("ssh-ed25519 AAAA", "octocat", tc.expires); got != tc.line {
+			t.Errorf("Line = %q, want %q", got, tc.line)
+		}
+		key, user, expires, ok, err := ParseLine(tc.line)
+		if err != nil || !ok || key != "ssh-ed25519 AAAA" || user != "octocat" || !expires.Equal(tc.expires) {
+			t.Errorf("ParseLine(%q) = %q, %q, %v, %v, %v", tc.line, key, user, expires, ok, err)
+		}
+	}
+	if _, _, _, ok, err := ParseLine("ssh-ed25519 AAAA"); ok || err != nil {
+		t.Errorf("ParseLine(untagged) ok=%v err=%v", ok, err)
+	}
+	if _, _, _, _, err := ParseLine("ssh-ed25519 AAAA github:x expires=junk"); err == nil {
+		t.Error("ParseLine accepted malformed expiration")
+	}
+}
+
+func TestActive(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	data := []byte("ssh-ed25519 PERM github:alice\n" +
+		"ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z\n" +
+		"ssh-ed25519 BAD github:carol expires=junk\n" +
+		"ssh-ed25519 ZERO github:erin expires=0001-01-01T00:00:00Z\n" +
+		"ssh-rsa LEGACY\n" +
+		"ssh-ed25519 NOEOL github:dave")
+
+	before := string(Active(data, exp.Add(-time.Second)))
+	want := "ssh-ed25519 PERM github:alice\n" +
+		"ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z\n" +
+		"ssh-rsa LEGACY\n" +
+		"ssh-ed25519 NOEOL github:dave\n"
+	if before != want {
+		t.Errorf("Active(before) = %q, want %q", before, want)
+	}
+
+	at := string(Active(data, exp))
+	want = "ssh-ed25519 PERM github:alice\nssh-rsa LEGACY\nssh-ed25519 NOEOL github:dave\n"
+	if at != want {
+		t.Errorf("Active(at expiry) = %q, want %q", at, want)
+	}
+	if got := Active(nil, exp); len(got) != 0 {
+		t.Errorf("Active(nil) = %q", got)
 	}
 }

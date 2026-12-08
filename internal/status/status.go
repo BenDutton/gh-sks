@@ -152,10 +152,17 @@ func (r *Report) checkConfig(opts Options) []config.Mapping {
 	for _, line := range cfg.Malformed {
 		r.problem("Malformed config line ignored: %q", line)
 	}
+	// Collapse repeated pairs the way sync does: a non-expiring line wins,
+	// otherwise the latest expiration.
 	var out []config.Mapping
 	for _, m := range cfg.Mappings {
-		if !slices.ContainsFunc(out, m.Equal) {
+		i := slices.IndexFunc(out, m.Equal)
+		switch {
+		case i < 0:
 			out = append(out, m)
+		case out[i].Expires.IsZero():
+		case m.Expires.IsZero() || m.Expires.After(out[i].Expires):
+			out[i].Expires = m.Expires
 		}
 	}
 	return out
@@ -190,7 +197,7 @@ func (r *Report) checkState(opts Options) *syncstate.State {
 func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *syncstate.State) {
 	cache := keycache.Cache{Dir: opts.Paths.CacheDir, UID: -1, GID: -1}
 	type cached struct {
-		byUser map[string][]string
+		byUser map[string]int // keys that still authorize logins
 		err    error
 	}
 	cachedFor := map[string]cached{}
@@ -210,7 +217,7 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 		c, ok := cachedFor[m.LinuxUser]
 		if !ok {
 			data, err := cache.Read(m.LinuxUser)
-			c = cached{byUser: keycache.KeysByGitHubUser(data), err: err}
+			c = cached{byUser: activeKeysByGitHubUser(data, r.Now), err: err}
 			cachedFor[m.LinuxUser] = c
 			if err != nil {
 				r.problem("Cannot read cached keys for %s: %v", m.LinuxUser, err)
@@ -219,7 +226,15 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 		if c.err != nil {
 			ms.CachedKeys = -1
 		} else {
-			ms.CachedKeys = len(c.byUser[m.GitHubUser])
+			ms.CachedKeys = c.byUser[m.GitHubUser]
+		}
+
+		// Expired grants are skipped by sync and filtered by 'gh-sks keys',
+		// so they are expected to have no fetch history or usable keys.
+		if m.Expired(r.Now) {
+			ms.Status = "expired"
+			r.Mappings = append(r.Mappings, ms)
+			continue
 		}
 
 		var u *syncstate.User
@@ -565,4 +580,16 @@ func until(now, t time.Time) string {
 	default:
 		return fmt.Sprintf("%dh%dm", int(d/time.Hour), int(d%time.Hour/time.Minute))
 	}
+}
+
+// activeKeysByGitHubUser counts cached keys per GitHub user, ignoring keys
+// whose grant has expired since 'gh-sks keys' no longer serves them.
+func activeKeysByGitHubUser(data []byte, now time.Time) map[string]int {
+	counts := map[string]int{}
+	for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
+		if _, user, _, ok, err := keycache.ParseLine(line); ok && err == nil {
+			counts[user]++
+		}
+	}
+	return counts
 }
