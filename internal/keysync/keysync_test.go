@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -265,4 +266,44 @@ func (c countingFetcher) Keys(ctx context.Context, user string) ([]string, error
 	c.n[user]++
 	c.mu.Unlock()
 	return c.fakeFetcher.Keys(ctx, user)
+}
+
+func TestRunRecordsFingerprintHistory(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	opts, _ := setup(t, "deploy contractor\n")
+	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	opts.Fetcher = fakeFetcher{"contractor": []string{key}}
+
+	// Dry runs leave the history alone.
+	dry := opts
+	dry.DryRun = true
+	if err := Run(context.Background(), dry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(opts.HistoryPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry run wrote history: %v", err)
+	}
+
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(opts.HistoryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fp + " deploy contractor "; !strings.Contains(string(b), want) {
+		t.Errorf("history = %q, want a line starting %q", b, want)
+	}
+
+	// After revocation the key leaves the cache but stays in the history.
+	if err := os.WriteFile(opts.ConfigPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if b2, err := os.ReadFile(opts.HistoryPath); err != nil || !strings.Contains(string(b2), fp+" deploy contractor ") {
+		t.Errorf("history after revocation = %q, %v", b2, err)
+	}
 }

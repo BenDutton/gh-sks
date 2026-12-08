@@ -22,6 +22,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/attribution"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/keycache"
@@ -46,6 +47,8 @@ Commands:
   list                                List configured mappings
   sync [--dry-run]                    Refresh cached keys from GitHub now
   keys <linux_user>                   Print cached keys (used by sshd)
+  who <fingerprint>                   Show who owns a SHA256 key fingerprint
+  logins [--since <time>]             Show recent SSH logins with their GitHub users
   install                             Install or repair the system integration
   update                              Update to the latest release
   uninstall                           Remove gh-sks from this system
@@ -65,6 +68,8 @@ type app struct {
 	stderr io.Writer
 	log    *slog.Logger
 	clock  func() time.Time // defaults to time.Now
+	// journal runs journalctl; nil runs the real command.
+	journal attribution.RunFunc
 }
 
 func (a *app) now() time.Time {
@@ -103,6 +108,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = a.sync(ctx, rest)
 	case "keys":
 		err = a.keys(rest)
+	case "who":
+		err = a.who(rest)
+	case "logins":
+		err = a.logins(ctx, rest)
 	case "install":
 		err = a.install(ctx, rest)
 	case "update":
@@ -124,6 +133,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case errors.As(err, &ue):
 		fmt.Fprintf(stderr, "gh-sks: %v\n", err)
 		return 2
+	case errors.Is(err, errNoMatch):
+		return 1
 	case errors.Is(err, keysync.ErrLocked):
 		a.log.Warn(err.Error())
 		return 1
@@ -337,13 +348,14 @@ func (a *app) sync(ctx context.Context, args []string) error {
 		}
 	}
 	return keysync.Run(ctx, keysync.Options{
-		ConfigPath: a.paths.ConfigFile,
-		Cache:      a.cache(),
-		LockPath:   a.paths.LockFile,
-		DryRun:     *dryRun,
-		Fetcher:    github.New("gh-sks/" + version),
-		Logger:     a.log,
-		Out:        a.stdout,
+		ConfigPath:  a.paths.ConfigFile,
+		Cache:       a.cache(),
+		LockPath:    a.paths.LockFile,
+		HistoryPath: a.paths.HistoryFile,
+		DryRun:      *dryRun,
+		Fetcher:     github.New("gh-sks/" + version),
+		Logger:      a.log,
+		Out:         a.stdout,
 	})
 }
 

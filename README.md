@@ -37,6 +37,8 @@ gh-sks list                                     # list current mappings
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
 gh-sks keys <linux_user>                        # show cached keys for a user
+gh-sks who <fingerprint>                        # show who owns a key fingerprint
+sudo gh-sks logins [--since <time>]             # show recent logins and their GitHub users
 sudo gh-sks update                              # update to the latest release
 sudo gh-sks uninstall                           # remove gh-sks, timer, sshd config, and cache
 ```
@@ -72,6 +74,38 @@ Add `--expires <time>` to `gh-sks add` (or `expires=<time>` to a line in the fil
 Mappings without an expiration work exactly as before.
 
 **Downgrading:** older gh-sks versions do not check expirations at login and serve the cache as-is. They skip `expires=` lines in the config as malformed, so their first successful sync removes temporary grants. Until then, cached temporary keys keep working past their expiration. Before installing an older version, remove the `expires=` lines (or the temporary mappings) and run `sudo gh-sks sync`, or clear the cache with `sudo rm -f /var/lib/gh-sks/keys/*`.
+
+### Who logged in?
+
+When several GitHub users share one Linux account, sshd's log shows only the key fingerprint:
+
+```
+Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+```
+
+`gh-sks who` maps a fingerprint (with or without the `SHA256:` prefix) to the Linux and GitHub users it belongs to. It reads only the local cache, so it works offline, and it exits with status 1 when no key matches:
+
+```bash
+gh-sks who SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+```
+
+`gh-sks logins` reads sshd's `Accepted publickey` messages from the systemd journal (the last 24 hours by default) and attributes each one:
+
+```bash
+sudo gh-sks logins --since "2026-12-01"
+```
+
+```
+TIME                  LINUX USER  GITHUB USER  FROM
+2026-12-08T14:02:11Z  deploy      contractor   203.0.113.7
+2026-12-08T15:40:02Z  deploy      unknown      198.51.100.4
+```
+
+- `--since` takes anything `journalctl --since` accepts, such as `today`, `-2h`, or `2026-12-01 09:00`.
+- Entries are matched by sshd's syslog identifier (`sshd`, or `sshd-session` on OpenSSH 9.8+), so it works whether the service is named `ssh` or `sshd`. It needs no change to the sshd config.
+- Reading other services' journal entries needs root or membership in the `adm` or `systemd-journal` group. If sshd logs only to syslog (`/var/log/auth.log`, `/var/log/secure`), copy the fingerprint from there into `gh-sks who`.
+- Keys not managed by gh-sks, such as those in `~/.ssh/authorized_keys`, show as `unknown`.
+- Each sync records the fingerprints it cached in `/var/lib/gh-sks/fingerprints` and keeps them for 180 days after they were last seen. Logins with a key that has since been revoked are still attributed, marked `(removed)`.
 
 ## Requirements
 

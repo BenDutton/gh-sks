@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -196,5 +197,92 @@ func TestListShowsExpiry(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("list output missing %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestWhoAndLogins(t *testing.T) {
+	const (
+		keyA = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+		fpA  = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+		fpB  = "SHA256:zQSJxsyEhrjo2UYA+n0VhUcmRDdpWLZB4S/ROTxMB78"
+	)
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	hist := filepath.Join(dir, "fingerprints")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "deploy"), []byte(keyA+" github:contractor expires=2030-01-01T00:00:00Z\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hist, []byte(fpB+" deploy former 2026-11-01T00:00:00Z\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	var journalArgs []string
+	a := &app{
+		paths:  setup.Paths{CacheDir: cacheDir, HistoryFile: hist},
+		stdout: &out,
+		stderr: &errBuf,
+		log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
+		clock:  func() time.Time { return time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC) },
+		journal: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+			journalArgs = args
+			msg := func(ts, m string) string {
+				return `{"__REALTIME_TIMESTAMP":"` + ts + `","MESSAGE":"` + m + `"}` + "\n"
+			}
+			return []byte(msg("1796738531000000", "Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 "+fpA) +
+				msg("1796738600000000", "Accepted publickey for deploy from 203.0.113.8 port 1 ssh2: ED25519 "+fpB) +
+				msg("1796738700000000", "Accepted publickey for ubuntu from 203.0.113.9 port 2 ssh2: RSA SHA256:"+strings.Repeat("A", 43))), nil, nil
+		},
+	}
+
+	for _, fp := range []string{fpA, strings.TrimPrefix(fpA, "SHA256:")} {
+		out.Reset()
+		if err := a.who([]string{fp}); err != nil {
+			t.Fatalf("who(%s) = %v", fp, err)
+		}
+		if got := out.String(); !strings.Contains(got, "deploy") || !strings.Contains(got, "contractor") || !strings.Contains(got, "active until 2030-01-01T00:00:00Z") {
+			t.Errorf("who(%s) output = %q", fp, got)
+		}
+	}
+	out.Reset()
+	if err := a.who([]string{fpB}); err != nil || !strings.Contains(out.String(), "removed (last synced 2026-11-01T00:00:00Z)") {
+		t.Errorf("who(history) = %v, %q", err, out.String())
+	}
+
+	// No match exits 1; a malformed fingerprint is a usage error (exit 2).
+	ctx := context.Background()
+	if code := run(ctx, []string{"who", "SHA256:" + strings.Repeat("B", 43)}, &out, &errBuf); code != 1 {
+		t.Errorf("who(unknown) exit = %d, want 1", code)
+	}
+	if code := run(ctx, []string{"who", "nope"}, &out, &errBuf); code != 2 {
+		t.Errorf("who(malformed) exit = %d, want 2", code)
+	}
+
+	out.Reset()
+	if err := a.logins(ctx, []string{"--since", "-1h"}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(journalArgs, "--since=-1h") {
+		t.Errorf("journal args = %q", journalArgs)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("logins output:\n%s", out.String())
+	}
+	for i, want := range [][]string{
+		{"2026-12-08T14:02:11Z", "deploy", "contractor", "203.0.113.7"},
+		{"deploy", "former (removed)", "203.0.113.8"},
+		{"ubuntu", "unknown", "203.0.113.9"},
+	} {
+		for _, w := range want {
+			if !strings.Contains(lines[i+1], w) {
+				t.Errorf("logins line %d = %q, missing %q", i+1, lines[i+1], w)
+			}
+		}
+	}
+	if err := a.logins(ctx, []string{"extra"}); err == nil {
+		t.Error("logins(extra) succeeded")
 	}
 }

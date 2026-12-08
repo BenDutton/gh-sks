@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/attribution"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/keycache"
@@ -32,9 +33,13 @@ type Fetcher interface {
 
 // Options configures a sync run.
 type Options struct {
-	ConfigPath  string
-	Cache       keycache.Cache
-	LockPath    string // ignored in dry-run mode
+	ConfigPath string
+	Cache      keycache.Cache
+	LockPath   string // ignored in dry-run mode
+	// HistoryPath, if set, is the fingerprint history file updated after
+	// each sync so past logins can be attributed after a key is removed.
+	// Ignored in dry-run mode.
+	HistoryPath string
 	DryRun      bool
 	Fetcher     Fetcher
 	Logger      *slog.Logger
@@ -246,6 +251,14 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		removed++
 		l.Info("Removed cached keys for unmapped user")
+	}
+
+	if !opts.DryRun && opts.HistoryPath != "" {
+		// Attribution is a convenience: failing to record it must not fail
+		// the sync that keeps logins working.
+		if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, now); err != nil {
+			log.Warn("Failed to update fingerprint history", "path", opts.HistoryPath, "err", err)
+		}
 	}
 
 	if opts.DryRun {
