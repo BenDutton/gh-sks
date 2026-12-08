@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/BenDutton/gh-sks/internal/atomicfile"
 )
@@ -46,7 +47,9 @@ var githubUserRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
 func NewMapping(linuxUser, githubUser string) (Mapping, error) {
 	linuxUser = strings.TrimSpace(linuxUser)
 	githubUser = strings.TrimSpace(githubUser)
-	if linuxUser == "" || strings.HasPrefix(linuxUser, ".") || strings.ContainsAny(linuxUser, " \t/:\x00") {
+	if linuxUser == "" || strings.HasPrefix(linuxUser, ".") ||
+		strings.ContainsAny(linuxUser, "/:\x00") ||
+		strings.IndexFunc(linuxUser, unicode.IsSpace) >= 0 {
 		return Mapping{}, fmt.Errorf("invalid linux username %q", linuxUser)
 	}
 	if !githubUserRE.MatchString(githubUser) {

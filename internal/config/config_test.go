@@ -37,7 +37,7 @@ erin a b
 }
 
 func TestNewMappingRejectsUnsafeLinuxUsers(t *testing.T) {
-	for _, bad := range []string{"", ".", "..", ".hidden", "a/b", "a:b", "a b", "a\x00b"} {
+	for _, bad := range []string{"", ".", "..", ".hidden", "a/b", "a:b", "a b", "a\tb", "unused\nroot", "a\rb", "a\vb", "a\fb", "a\u00a0b", "a\x00b"} {
 		if _, err := NewMapping(bad, "octocat"); err == nil {
 			t.Errorf("NewMapping(%q, octocat) succeeded, want error", bad)
 		}

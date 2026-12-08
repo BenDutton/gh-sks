@@ -5,6 +5,7 @@ package legacy
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,23 +23,36 @@ func stripFile(path string) (bool, error) {
 
 	dirfd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return false, nil
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
+		}
+		return false, fmt.Errorf("cannot safely inspect %s: %w", dir, err)
 	}
 	defer syscall.Close(dirfd)
 
-	fd, err := syscall.Openat(dirfd, base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(dirfd, base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return false, nil
+		if errors.Is(err, syscall.ENOENT) {
+			return false, nil
+		}
+		return false, fmt.Errorf("cannot safely open %s: %w", path, err)
 	}
 	f := os.NewFile(uintptr(fd), path)
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
+	if err != nil {
+		f.Close()
+		return false, err
+	}
+	if !fi.Mode().IsRegular() {
 		f.Close()
 		return false, nil
 	}
 	data, err := io.ReadAll(f)
 	f.Close()
-	if err != nil || !HasBlock(string(data)) {
+	if err != nil {
+		return false, err
+	}
+	if !HasBlock(string(data)) {
 		return false, nil
 	}
 
