@@ -29,8 +29,14 @@ case "$(uname -m)" in
 esac
 
 ASSET="gh-sks_linux_${ARCH}"
+BIN="/usr/local/bin/gh-sks"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+STAGE=""
+cleanup() {
+    rm -rf "$TMP"
+    [ -n "$STAGE" ] && rm -f "$STAGE"
+}
+trap cleanup EXIT
 
 echo "==> Downloading ${ASSET}"
 curl -fsSL "${RELEASE_URL}/${ASSET}" -o "${TMP}/${ASSET}"
@@ -39,5 +45,13 @@ curl -fsSL "${RELEASE_URL}/checksums.txt" -o "${TMP}/checksums.txt"
 echo "==> Verifying checksum"
 (cd "$TMP" && grep " ${ASSET}\$" checksums.txt | sha256sum -c -)
 
-chmod 755 "${TMP}/${ASSET}"
-"${TMP}/${ASSET}" install
+# Install into /usr/local/bin before executing so hosts with /tmp mounted
+# noexec can install without executing from TMP, and rename atomically to
+# avoid ETXTBSY when upgrading in place.
+install -d -m 0755 -o root -g root "$(dirname "$BIN")"
+STAGE="$(mktemp "${BIN}.tmp.XXXXXX")"
+install -m 0755 -o root -g root "${TMP}/${ASSET}" "$STAGE"
+mv -f "$STAGE" "$BIN"
+STAGE=""
+
+"$BIN" install
