@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -232,6 +233,7 @@ func TestCheck(t *testing.T) {
 		{args: []string{"-q", filepath.Join(dir, "missing")}, code: 2},
 		{args: []string{"--bogus"}, code: 2, errText: "usage: gh-sks check"},
 		{args: []string{clean, warn}, code: 2, errText: "usage: gh-sks check"},
+		{args: []string{"-q", "--bogus"}, code: 2},
 	}
 	for _, tc := range tests {
 		var out, errBuf bytes.Buffer
@@ -242,7 +244,7 @@ func TestCheck(t *testing.T) {
 			stdin:  strings.NewReader(tc.stdin),
 			log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
 		}
-		code := exitCode(a, a.check(tc.args))
+		code := exitCode(a, a.check(context.Background(), tc.args))
 		if code != tc.code || out.String() != tc.out || !strings.Contains(errBuf.String(), tc.errText) {
 			t.Errorf("check %q = %d\nstdout %q\nstderr %q\nwant %d, %q, stderr containing %q", tc.args, code, out.String(), errBuf.String(), tc.code, tc.out, tc.errText)
 		}
@@ -271,5 +273,24 @@ func TestRemoveReportsMissingStateDirNotConfig(t *testing.T) {
 	}
 	if isNotExistAt(errors.New("other"), cfg) {
 		t.Error("unrelated error recognised as missing config")
+	}
+}
+
+func TestCheckStdinCancelled(t *testing.T) {
+	r, w := io.Pipe() // never written: a read blocks until cancelled
+	defer w.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errBuf bytes.Buffer
+	a := &app{stdout: &out, stderr: &errBuf, stdin: r}
+	done := make(chan int, 1)
+	go func() { done <- exitCode(a, a.check(ctx, []string{"--no-local", "-"})) }()
+	cancel()
+	select {
+	case code := <-done:
+		if code != 2 || !strings.Contains(errBuf.String(), "context canceled") {
+			t.Errorf("cancelled check = %d, stderr %q; want 2 and the reason", code, errBuf.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("check kept waiting on stdin after cancellation")
 	}
 }

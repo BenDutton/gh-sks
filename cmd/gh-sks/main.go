@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -73,6 +74,7 @@ type app struct {
 	stdin       io.Reader
 	lookupUser  func(string) (*user.User, error)
 	lookupGroup func(string) (*user.Group, error)
+	groupIDs    func(*user.User) ([]string, error)
 }
 
 func (a *app) now() time.Time {
@@ -108,7 +110,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "list":
 		err = a.list(rest)
 	case "check":
-		err = a.check(rest)
+		err = a.check(ctx, rest)
 	case "sync":
 		err = a.sync(ctx, rest)
 	case "keys":
@@ -346,8 +348,8 @@ const checkUsage = usageError("usage: gh-sks check [--strict] [--quiet] [--no-lo
 // check validates a mapping file with the same parser as sync. It exits 1
 // for errors (and for warnings with --strict) and 2 if the file can't be
 // read. It needs no root and touches nothing but the file it reads.
-func (a *app) check(args []string) error {
-	var strict, quiet, noLocal bool
+func (a *app) check(ctx context.Context, args []string) error {
+	var strict, quiet, noLocal, badArgs bool
 	var pos []string
 	for _, arg := range args {
 		switch arg {
@@ -359,12 +361,15 @@ func (a *app) check(args []string) error {
 			noLocal = true
 		default:
 			if arg != "-" && strings.HasPrefix(arg, "-") {
-				return checkUsage
+				badArgs = true
 			}
 			pos = append(pos, arg)
 		}
 	}
-	if len(pos) > 1 {
+	if badArgs || len(pos) > 1 {
+		if quiet {
+			return exitStatus(2)
+		}
 		return checkUsage
 	}
 	path := a.paths.ConfigFile
@@ -390,12 +395,19 @@ func (a *app) check(args []string) error {
 		in = fh
 	}
 
-	res, err := check.Run(in, check.Options{
-		Now:         a.now,
-		Local:       !noLocal,
-		LookupUser:  a.lookupUser,
-		LookupGroup: a.lookupGroup,
-	})
+	// main catches SIGINT and SIGTERM to cancel ctx, so a read blocked on a
+	// terminal or pipe must give way to it rather than wait for EOF.
+	data, err := readAll(ctx, in)
+	var res check.Result
+	if err == nil {
+		res, err = check.Run(bytes.NewReader(data), check.Options{
+			Now:         a.now,
+			Local:       !noLocal,
+			LookupUser:  a.lookupUser,
+			LookupGroup: a.lookupGroup,
+			GroupIDs:    a.groupIDs,
+		})
+	}
 	if err != nil {
 		if !quiet {
 			fmt.Fprintf(a.stderr, "gh-sks: reading %s: %v\n", name, err)
@@ -411,6 +423,26 @@ func (a *app) check(args []string) error {
 		return exitStatus(1)
 	}
 	return nil
+}
+
+// readAll reads r to EOF, or returns ctx's error as soon as it is done. A
+// read still blocked then is abandoned; the process is about to exit.
+func readAll(ctx context.Context, r io.Reader) ([]byte, error) {
+	type result struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		data, err := io.ReadAll(r)
+		ch <- result{data, err}
+	}()
+	select {
+	case res := <-ch:
+		return res.data, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func expiresText(t time.Time) string {

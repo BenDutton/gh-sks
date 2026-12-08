@@ -73,6 +73,8 @@ It needs no root and doesn't touch the cache, the sshd config or GitHub. Each pr
 - **Errors** are lines sync would skip: the wrong number of fields, an invalid Linux or GitHub username, an unknown or repeated `key=value` field, or a value that doesn't parse, such as a bad `expires=` timestamp.
 - **Warnings** are valid lines that are probably a mistake: a `<linux_user> <github_user>` pair listed more than once, a grant that has already expired, a Linux user that doesn't exist on this machine, and mappings to privileged accounts (`root`, user ID 0, or members of `sudo` or `wheel`).
 
+Accounts and group memberships are looked up with `getent` and `id`, so users from LDAP, SSSD and other account services count. If a lookup fails for any reason other than the account not existing, `check` warns that it couldn't finish that check rather than passing it silently.
+
 | Exit status | Meaning |
 | --- | --- |
 | 0 | No errors (warnings allowed) |

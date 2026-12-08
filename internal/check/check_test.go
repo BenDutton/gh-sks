@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -95,14 +96,12 @@ func TestRunLocalAccounts(t *testing.T) {
 			return nil, user.UnknownGroupError(name)
 		},
 	}
-	// (*user.User).GroupIds reads the real system, so fake it too.
-	groupIDs = func(u *user.User) ([]string, error) {
+	opts.GroupIDs = func(u *user.User) ([]string, error) {
 		if u.Username == "admin" {
 			return []string{"1001", "10"}, nil
 		}
 		return []string{u.Gid}, nil
 	}
-	t.Cleanup(func() { groupIDs = (*user.User).GroupIds })
 
 	in := "alice octocat\nalice defunkt\nadmin octocat\ntoor octocat\nroot octocat\nmissing octocat\n"
 	res, err := Run(strings.NewReader(in), opts)
@@ -133,6 +132,85 @@ func TestRunLocalAccounts(t *testing.T) {
 	res, _ = Run(strings.NewReader(in), opts)
 	if len(res.Problems) != 1 || res.Problems[0].Line != 5 {
 		t.Errorf("without Local: %+v, want only the root warning", res.Problems)
+	}
+}
+
+func TestRunReportsIncompleteLocalChecks(t *testing.T) {
+	ioErr := errors.New("ldap unreachable")
+	opts := Options{
+		Now:   fixedNow,
+		Local: true,
+		LookupUser: func(name string) (*user.User, error) {
+			switch name {
+			case "flaky":
+				return nil, ioErr
+			case "wheelprimary":
+				return &user.User{Username: name, Uid: "1002", Gid: "10"}, nil
+			}
+			return &user.User{Username: name, Uid: "1000", Gid: "1000"}, nil
+		},
+		LookupGroup: func(name string) (*user.Group, error) {
+			if name == "sudo" {
+				return nil, ioErr
+			}
+			return &user.Group{Name: name, Gid: "10"}, nil
+		},
+		GroupIDs: func(*user.User) ([]string, error) { return nil, ioErr },
+	}
+	res, err := Run(strings.NewReader("flaky octocat\nalice octocat\nwheelprimary octocat\n"), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`f:1: warning: could not look up Linux user "flaky": ldap unreachable`,
+		`f:2: warning: could not check whether alice is in a privileged group: looking up group "sudo": ldap unreachable; listing groups: ldap unreachable`,
+		// The primary group is known even when listing groups fails.
+		`f:3: warning: maps octocat to wheelprimary, a member of the privileged group "wheel"`,
+	}
+	var got []string
+	for _, p := range res.Problems {
+		got = append(got, p.Format("f"))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("problems:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+func TestFormatEscapesControlCharacters(t *testing.T) {
+	res, err := Run(strings.NewReader("alice\x1b[2J octocat\nalice\x1b[2J octocat\n"), Options{Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Problems) != 1 {
+		t.Fatalf("problems = %+v", res.Problems)
+	}
+	got := res.Problems[0].Format("f\r")
+	if want := `f\x0d:2: warning: alice\x1b[2J octocat is already mapped on line 1`; got != want {
+		t.Errorf("Format = %q, want %q", got, want)
+	}
+}
+
+func TestNSSLookups(t *testing.T) {
+	if _, err := exec.LookPath("getent"); err != nil {
+		t.Skip("getent not installed")
+	}
+	u, err := nssLookupUser("root")
+	if err != nil || u.Uid != "0" {
+		t.Fatalf("nssLookupUser(root) = %+v, %v", u, err)
+	}
+	if gids, err := nssGroupIDs(u); err != nil || !slices.Contains(gids, "0") {
+		t.Errorf("nssGroupIDs(root) = %v, %v", gids, err)
+	}
+	var unknown user.UnknownUserError
+	if _, err := nssLookupUser("gh-sks-no-such-user"); !errors.As(err, &unknown) {
+		t.Errorf("missing user err = %v, want UnknownUserError", err)
+	}
+	var unknownGroup user.UnknownGroupError
+	if _, err := nssLookupGroup("gh-sks-no-such-group"); !errors.As(err, &unknownGroup) {
+		t.Errorf("missing group err = %v, want UnknownGroupError", err)
+	}
+	if g, err := nssLookupGroup("root"); err != nil || g.Gid != "0" {
+		t.Errorf("nssLookupGroup(root) = %+v, %v", g, err)
 	}
 }
 

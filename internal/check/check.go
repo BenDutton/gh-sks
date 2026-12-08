@@ -5,11 +5,15 @@
 package check
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os/user"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/BenDutton/gh-sks/internal/config"
 )
@@ -38,9 +42,26 @@ type Problem struct {
 	Message  string
 }
 
-// Format renders p as "<name>:<line>: <severity>: <message>".
+// Format renders p as "<name>:<line>: <severity>: <message>". Control and
+// other non-printable characters, which a mapping file may contain in a
+// Linux username, are escaped so they can't rewrite a terminal.
 func (p Problem) Format(name string) string {
-	return fmt.Sprintf("%s:%d: %s: %s", name, p.Line, p.Severity, p.Message)
+	return escape(fmt.Sprintf("%s:%d: %s: %s", name, p.Line, p.Severity, p.Message))
+}
+
+func escape(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == utf8.RuneError || unicode.IsPrint(r):
+			b.WriteRune(r) // U+FFFD for invalid UTF-8, which is harmless
+		case r < 0x100:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		default:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		}
+	}
+	return b.String()
 }
 
 // PrivilegedGroups are the groups whose members get a privileged-account
@@ -54,9 +75,14 @@ type Options struct {
 	// Local enables checks against this machine's accounts: that the Linux
 	// user exists and whether it is in a privileged group.
 	Local bool
-	// LookupUser and LookupGroup default to os/user. Tests replace them.
+	// LookupUser, LookupGroup and GroupIDs default to the system's account
+	// services (see nss.go). LookupUser and LookupGroup must return
+	// user.UnknownUserError and user.UnknownGroupError for a confirmed
+	// missing account; any other error is reported as an incomplete check.
+	// GroupIDs returns all the group IDs a user belongs to.
 	LookupUser  func(name string) (*user.User, error)
 	LookupGroup func(name string) (*user.Group, error)
+	GroupIDs    func(u *user.User) ([]string, error)
 }
 
 // Result is the outcome of checking a file.
@@ -72,6 +98,8 @@ func (r Result) Errors() bool {
 
 // Run parses and checks the mapping file read from r. The error is only for
 // failing to read r.
+//
+// Local checks may run getent and id, once per distinct Linux user.
 func Run(r io.Reader, opts Options) (Result, error) {
 	f, err := config.Parse(r)
 	if err != nil {
@@ -81,10 +109,13 @@ func Run(r io.Reader, opts Options) (Result, error) {
 		opts.Now = time.Now
 	}
 	if opts.LookupUser == nil {
-		opts.LookupUser = user.Lookup
+		opts.LookupUser = nssLookupUser
 	}
 	if opts.LookupGroup == nil {
-		opts.LookupGroup = user.LookupGroup
+		opts.LookupGroup = nssLookupGroup
+	}
+	if opts.GroupIDs == nil {
+		opts.GroupIDs = nssGroupIDs
 	}
 
 	var ps []Problem
@@ -121,10 +152,14 @@ func Run(r io.Reader, opts Options) (Result, error) {
 		switch {
 		case acct.missing:
 			warn("Linux user %q does not exist on this machine", m.LinuxUser)
+		case acct.lookupErr != nil:
+			warn("could not look up Linux user %q: %v", m.LinuxUser, acct.lookupErr)
 		case acct.uid0 && m.LinuxUser != "root":
 			warn("maps %s to %s, which has user ID 0", m.GitHubUser, m.LinuxUser)
 		case acct.group != "":
 			warn("maps %s to %s, a member of the privileged group %q", m.GitHubUser, m.LinuxUser, acct.group)
+		case acct.groupErr != nil:
+			warn("could not check whether %s is in a privileged group: %v", m.LinuxUser, acct.groupErr)
 		}
 	}
 
@@ -137,35 +172,46 @@ func Run(r io.Reader, opts Options) (Result, error) {
 	return Result{File: f, Problems: ps}, nil
 }
 
-// groupIDs is (*user.User).GroupIds, replaceable in tests.
-var groupIDs = (*user.User).GroupIds
-
 type account struct {
-	missing bool
-	uid0    bool
-	group   string // first privileged group the user belongs to
+	missing   bool  // confirmed not to exist
+	lookupErr error // the lookup failed for another reason
+	uid0      bool
+	group     string // first privileged group the user belongs to
+	groupErr  error  // membership could not be fully determined
 }
 
 type accounts struct {
-	opts  Options
-	cache map[string]account
-	gids  map[string]string // privileged group ID -> name
+	opts      Options
+	cache     map[string]account
+	gids      map[string]string // privileged group ID -> name
+	gidsErr   error
+	gidsKnown bool
 }
 
 func newAccounts(opts Options) *accounts {
 	return &accounts{opts: opts, cache: map[string]account{}}
 }
 
-func (a *accounts) privilegedGIDs() map[string]string {
-	if a.gids == nil {
+func (a *accounts) privilegedGIDs() (map[string]string, error) {
+	if !a.gidsKnown {
+		a.gidsKnown = true
 		a.gids = map[string]string{}
+		var errs []error
 		for _, name := range PrivilegedGroups {
-			if g, err := a.opts.LookupGroup(name); err == nil {
+			g, err := a.opts.LookupGroup(name)
+			var unknown user.UnknownGroupError
+			switch {
+			case errors.As(err, &unknown):
+				// The group doesn't exist here, so nobody is in it.
+			case err != nil:
+				errs = append(errs, fmt.Errorf("looking up group %q: %w", name, err))
+			default:
 				a.gids[g.Gid] = name
 			}
 		}
+		a.gidsErr = joinErrs(errs...)
 	}
-	return a.gids
+	return a.gids, a.gidsErr
 }
 
 func (a *accounts) get(name string) account {
@@ -174,27 +220,45 @@ func (a *accounts) get(name string) account {
 	}
 	var acct account
 	u, err := a.opts.LookupUser(name)
-	if err != nil {
-		// Any lookup failure, not only UnknownUserError, means sshd would
-		// not be able to log anyone in as this user either.
+	var unknown user.UnknownUserError
+	switch {
+	case errors.As(err, &unknown):
 		acct.missing = true
-	} else {
+	case err != nil:
+		acct.lookupErr = err
+	default:
 		acct.uid0 = u.Uid == "0"
-		gids, _ := groupIDs(u)
-		priv := a.privilegedGIDs()
+		priv, privErr := a.privilegedGIDs()
+		// The primary group counts even if listing the others fails.
+		gids, gidsErr := a.opts.GroupIDs(u)
+		gids = append([]string{u.Gid}, gids...)
 		// Report groups in PrivilegedGroups order for stable output.
-		for _, name := range PrivilegedGroups {
-			for _, gid := range gids {
-				if priv[gid] == name {
-					acct.group = name
-					break
-				}
-			}
-			if acct.group != "" {
+		for _, g := range PrivilegedGroups {
+			if slices.ContainsFunc(gids, func(gid string) bool { return priv[gid] == g }) {
+				acct.group = g
 				break
 			}
 		}
+		if gidsErr != nil {
+			gidsErr = fmt.Errorf("listing groups: %w", gidsErr)
+		}
+		acct.groupErr = joinErrs(privErr, gidsErr)
 	}
 	a.cache[name] = acct
 	return acct
+}
+
+// joinErrs joins the non-nil errors on one line, since each problem is
+// printed as a single line.
+func joinErrs(errs ...error) error {
+	var msgs []string
+	for _, err := range errs {
+		if err != nil {
+			msgs = append(msgs, err.Error())
+		}
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(msgs, "; "))
 }
