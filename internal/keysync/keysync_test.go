@@ -52,7 +52,7 @@ func read(t *testing.T, c keycache.Cache, user string) string {
 }
 
 func TestRun(t *testing.T) {
-	opts, cache := setup(t, "alice octocat\nalice defunkt\nbob flaky\ncarol ghost\n")
+	opts, cache := setup(t, "alice octocat\nalice OctoCat\nalice defunkt\nbob flaky\ncarol ghost\n")
 	for user, keys := range map[string][]string{
 		"bob":   {"ssh-rsa OLD github:flaky"},
 		"carol": {"ssh-rsa REVOKED github:ghost"},
@@ -68,8 +68,8 @@ func TestRun(t *testing.T) {
 		"flaky":   errors.New("timeout"),
 	}
 
-	if err := Run(context.Background(), opts); err != nil {
-		t.Fatal(err)
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
 	}
 
 	if got, want := read(t, cache, "alice"), "ssh-ed25519 A github:octocat\nssh-rsa B github:defunkt\n"; got != want {

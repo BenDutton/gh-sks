@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"syscall"
 
 	"github.com/BenDutton/gh-sks/internal/atomicfile"
 	"github.com/BenDutton/gh-sks/internal/legacy"
@@ -281,6 +282,35 @@ func (in *Installer) installUnits(ctx context.Context) error {
 	return nil
 }
 
+// CheckBinaryPermissions verifies that path and every parent directory up to /
+// are owned by root and not group- or world-writable, as required by OpenSSH
+// for AuthorizedKeysCommand.
+func CheckBinaryPermissions(path string) []string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return []string{fmt.Sprintf("cannot resolve %s: %v", path, err)}
+	}
+	var issues []string
+	for cur := abs; ; cur = filepath.Dir(cur) {
+		fi, err := os.Stat(cur)
+		if err != nil {
+			issues = append(issues, fmt.Sprintf("cannot stat %s: %v", cur, err))
+		} else {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+				issues = append(issues, fmt.Sprintf("%s is owned by uid %d (OpenSSH requires root ownership for AuthorizedKeysCommand)", cur, st.Uid))
+			}
+			if perm := fi.Mode().Perm(); perm&0o022 != 0 {
+				issues = append(issues, fmt.Sprintf("%s has mode %04o (OpenSSH rejects group/world-writable paths for AuthorizedKeysCommand; chmod go-w %s)", cur, perm, cur))
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+	}
+	return issues
+}
+
 // installSSHD writes the sshd drop-in. ok reports whether sshd_config looks
 // like it will actually use the drop-in.
 func (in *Installer) installSSHD(ctx context.Context) (ok bool, err error) {
@@ -292,6 +322,10 @@ func (in *Installer) installSSHD(ctx context.Context) (ok bool, err error) {
 			ok = false
 		}
 		f.Close()
+	}
+	for _, issue := range CheckBinaryPermissions(p.Binary) {
+		in.Log.Warn(issue)
+		ok = false
 	}
 
 	if err := os.MkdirAll(filepath.Dir(p.SSHDDropIn), 0o755); err != nil {
@@ -364,8 +398,11 @@ func (in *Installer) Uninstall(ctx context.Context) error {
 	_ = os.Remove(p.LegacyLock)
 
 	for _, dir := range []string{p.StateDir, p.ConfigDir} {
-		collect(os.RemoveAll(dir))
-		in.Log.Info("removed directory", "path", dir)
+		if err := os.RemoveAll(dir); err != nil {
+			collect(err)
+		} else {
+			in.Log.Info("removed directory", "path", dir)
+		}
 	}
 
 	if _, err := user.Lookup(ServiceUser); err == nil {

@@ -89,8 +89,20 @@ func Run(ctx context.Context, opts Options) error {
 
 	results := fetchAll(ctx, opts.Fetcher, cfg.Mappings, opts.Concurrency)
 
+	var errs []error
+	for _, gh := range slices.Sorted(maps.Keys(results)) {
+		if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("github %s: %w", gh, err))
+		}
+	}
+
 	states := map[string]*userState{}
+	seen := map[config.Mapping]bool{}
 	for _, m := range cfg.Mappings {
+		if seen[m] {
+			continue
+		}
+		seen[m] = true
 		st, ok := states[m.LinuxUser]
 		if !ok {
 			st = &userState{}
@@ -114,7 +126,6 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}
 
-	var errs []error
 	for _, name := range slices.Sorted(maps.Keys(states)) {
 		st := states[name]
 		l := log.With("linux_user", name)

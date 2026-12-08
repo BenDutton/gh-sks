@@ -71,12 +71,30 @@ func (c *Client) Keys(ctx context.Context, user string) ([]string, error) {
 	sc := bufio.NewScanner(io.LimitReader(resp.Body, maxBodyBytes))
 	sc.Buffer(make([]byte, 64*1024), maxBodyBytes)
 	for sc.Scan() {
-		if k := strings.TrimSpace(sc.Text()); k != "" {
-			keys = append(keys, k)
+		k := strings.TrimSpace(sc.Text())
+		if k == "" {
+			continue
 		}
+		if !isValidPublicKey(k) {
+			return nil, fmt.Errorf("unexpected key format in response for %s", user)
+		}
+		keys = append(keys, k)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
 	return keys, nil
+}
+
+// isValidPublicKey checks that line looks like a raw "<type> <base64>" SSH
+// public key from github.com/<user>.keys, without authorized_keys options.
+func isValidPublicKey(line string) bool {
+	fields := strings.Fields(line)
+	if len(fields) != 2 {
+		return false
+	}
+	keyType := fields[0]
+	return strings.HasPrefix(keyType, "ssh-") ||
+		strings.HasPrefix(keyType, "ecdsa-") ||
+		strings.HasPrefix(keyType, "sk-")
 }

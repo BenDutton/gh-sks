@@ -3,8 +3,15 @@
 package setup
 
 import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/BenDutton/gh-sks/internal/legacy"
 )
 
 func TestSSHDConfigIssues(t *testing.T) {
@@ -24,5 +31,84 @@ func TestSSHDConfigIssues(t *testing.T) {
 				t.Errorf("issues = %q, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCheckBinaryPermissionsDetectsGroupWritable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(dir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "gh-sks")
+	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	issues := CheckBinaryPermissions(bin)
+	foundMode := false
+	for _, issue := range issues {
+		if strings.Contains(issue, dir) && strings.Contains(issue, "0775") {
+			foundMode = true
+		}
+	}
+	if !foundMode {
+		t.Errorf("expected group-writable warning for %s, got %q", dir, issues)
+	}
+}
+
+func TestUninstallRemovesArtifacts(t *testing.T) {
+	root := t.TempDir()
+	p := Paths{
+		Binary:      filepath.Join(root, "bin", "gh-sks"),
+		ConfigDir:   filepath.Join(root, "etc", "gh-sks"),
+		ConfigFile:  filepath.Join(root, "etc", "gh-sks", "github_authorized_users"),
+		StateDir:    filepath.Join(root, "var", "lib", "gh-sks"),
+		CacheDir:    filepath.Join(root, "var", "lib", "gh-sks", "keys"),
+		LockFile:    filepath.Join(root, "var", "lib", "gh-sks", "sync.lock"),
+		SystemdDir:  filepath.Join(root, "etc", "systemd", "system"),
+		SSHDConfig:  filepath.Join(root, "etc", "ssh", "sshd_config"),
+		SSHDDropIn:  filepath.Join(root, "etc", "ssh", "sshd_config.d", "10-gh-sks.conf"),
+		LegacyGlobs: []string{filepath.Join(root, "home", "*", ".ssh", "authorized_keys")},
+		LegacyLock:  filepath.Join(root, "var", "lock", "gh-sks.lock"),
+	}
+	for _, f := range []string{
+		p.Binary, p.ConfigFile, filepath.Join(p.CacheDir, "alice"),
+		filepath.Join(p.SystemdDir, "gh-sks.service"),
+		filepath.Join(p.SystemdDir, "gh-sks.timer"),
+		p.SSHDDropIn, p.LegacyLock,
+	} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ak := filepath.Join(root, "home", "alice", ".ssh", "authorized_keys")
+	if err := os.MkdirAll(filepath.Dir(ak), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ak, []byte("ssh-rsa keep\n"+legacy.MarkerBegin+"\nssh-ed25519 drop\n"+legacy.MarkerEnd+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	in := &Installer{
+		Paths: p,
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Run:   func(context.Context, string, ...string) error { return nil },
+	}
+	if err := in.Uninstall(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{p.Binary, p.ConfigDir, p.StateDir, p.SSHDDropIn, p.LegacyLock} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s still exists after Uninstall", gone)
+		}
+	}
+	if got, _ := os.ReadFile(ak); string(got) != "ssh-rsa keep\n" {
+		t.Errorf("authorized_keys = %q, want manual key preserved", got)
 	}
 }

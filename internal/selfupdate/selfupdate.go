@@ -75,6 +75,9 @@ func (u *Updater) Update(ctx context.Context, target string) (string, error) {
 	h := sha256.New()
 	_, err = io.Copy(io.MultiWriter(tmp, h), body)
 	body.Close()
+	if err == nil {
+		err = tmp.Sync()
+	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}

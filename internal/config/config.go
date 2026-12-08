@@ -46,7 +46,7 @@ var githubUserRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
 func NewMapping(linuxUser, githubUser string) (Mapping, error) {
 	linuxUser = strings.TrimSpace(linuxUser)
 	githubUser = strings.TrimSpace(githubUser)
-	if linuxUser == "" || strings.ContainsAny(linuxUser, " \t/:") {
+	if linuxUser == "" || strings.HasPrefix(linuxUser, ".") || strings.ContainsAny(linuxUser, " \t/:\x00") {
 		return Mapping{}, fmt.Errorf("invalid linux username %q", linuxUser)
 	}
 	if !githubUserRE.MatchString(githubUser) {

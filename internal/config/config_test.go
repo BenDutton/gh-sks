@@ -34,6 +34,14 @@ erin a b
 	}
 }
 
+func TestNewMappingRejectsUnsafeLinuxUsers(t *testing.T) {
+	for _, bad := range []string{"", ".", "..", ".hidden", "a/b", "a:b", "a b", "a\x00b"} {
+		if _, err := NewMapping(bad, "octocat"); err == nil {
+			t.Errorf("NewMapping(%q, octocat) succeeded, want error", bad)
+		}
+	}
+}
+
 func TestAddAndRemove(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "users")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

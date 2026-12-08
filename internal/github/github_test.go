@@ -16,6 +16,10 @@ func TestKeys(t *testing.T) {
 		case "/empty.keys":
 		case "/ghost.keys":
 			http.NotFound(w, r)
+		case "/html.keys":
+			w.Write([]byte("<html><body>error</body></html>\n"))
+		case "/options.keys":
+			w.Write([]byte("command=\"/bin/sh\" ssh-ed25519 AAAA1\n"))
 		default:
 			w.WriteHeader(http.StatusTooManyRequests)
 		}
@@ -37,5 +41,11 @@ func TestKeys(t *testing.T) {
 	}
 	if _, err := c.Keys(ctx, "limited"); err == nil || errors.Is(err, ErrNotFound) {
 		t.Errorf("limited err = %v, want transient error", err)
+	}
+	if _, err := c.Keys(ctx, "html"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("html err = %v, want error", err)
+	}
+	if _, err := c.Keys(ctx, "options"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("options err = %v, want error", err)
 	}
 }
