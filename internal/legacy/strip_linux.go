@@ -23,7 +23,7 @@ func stripFile(path string) (bool, error) {
 
 	dirfd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, syscall.ENOENT) {
 			return false, nil
 		}
 		return false, fmt.Errorf("cannot safely inspect %s: %w", dir, err)

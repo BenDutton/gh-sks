@@ -208,10 +208,90 @@ func ensureOwnedDir(dir string, uid, gid int) error {
 	return nil
 }
 
+// ErrLegacyLocked is returned when the v1 lock file is held by a running sync.
+var ErrLegacyLocked = errors.New("legacy sync lock is held by another process")
+
+// acquireLegacyLock acquires an exclusive non-blocking flock on path if path
+// or its parent directory exists. It returns a release callback (which removes
+// the lock file when remove is true or when this call created it, then unlocks
+// and closes the descriptor) or nil when no lock path is configured or its
+// parent directory does not exist.
+func acquireLegacyLock(path string) (func(remove bool), error) {
+	if path == "" {
+		return nil, nil
+	}
+	for range 3 {
+		existed := true
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if errors.Is(err, fs.ErrNotExist) {
+			existed = false
+			f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
+			if errors.Is(err, fs.ErrExist) {
+				continue
+			}
+		}
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("opening legacy lock %s: %w", path, err)
+		}
+
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, fmt.Errorf("stating legacy lock %s: %w", path, err)
+		}
+		if !fi.Mode().IsRegular() {
+			f.Close()
+			return nil, fmt.Errorf("legacy lock %s is not a regular file", path)
+		}
+
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			f.Close()
+			if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+				return nil, fmt.Errorf("%s: %w; wait for the running v1 sync to finish and retry", path, ErrLegacyLocked)
+			}
+			return nil, fmt.Errorf("locking legacy lock %s: %w", path, err)
+		}
+
+		pathFi, statErr := os.Lstat(path)
+		if statErr != nil || !os.SameFile(fi, pathFi) {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			f.Close()
+			continue
+		}
+
+		return func(remove bool) {
+			if remove || !existed {
+				_ = os.Remove(path)
+			}
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		}, nil
+	}
+	return nil, fmt.Errorf("acquiring legacy lock %s: file changed concurrently", path)
+}
+
 func (in *Installer) stripLegacy() error {
+	release, err := acquireLegacyLock(in.Paths.LegacyLock)
+	if err != nil {
+		return err
+	}
+	removeLock := false
+	if release != nil {
+		defer func() {
+			release(removeLock)
+		}()
+	}
+
 	paths := legacy.ExpandGlobs(in.Paths.LegacyGlobs)
 	paths = append(paths, legacy.PasswdAuthorizedKeys(in.Paths.PasswdFile)...)
-	return legacy.StripPaths(paths, in.Log)
+	if err := legacy.StripPaths(paths, in.Log); err != nil {
+		return err
+	}
+	removeLock = true
+	return nil
 }
 
 // Install sets up (or upgrades) gh-sks. self is the path of the running
@@ -267,7 +347,6 @@ func (in *Installer) Install(ctx context.Context, self string) error {
 		if err := in.stripLegacy(); err != nil {
 			return err
 		}
-		_ = os.Remove(p.LegacyLock)
 	}
 	in.Log.Info("Installation complete", "config", p.ConfigFile)
 	return nil
@@ -542,7 +621,6 @@ func (in *Installer) Uninstall(ctx context.Context) error {
 	in.Log.Info("Removed systemd units")
 
 	collect(in.stripLegacy())
-	_ = os.Remove(p.LegacyLock)
 
 	for _, dir := range []string{p.StateDir, p.ConfigDir} {
 		if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {

@@ -86,6 +86,40 @@ func TestRun(t *testing.T) {
 	}
 }
 
+func TestRunRevokesRemovedMappingOnFetchFailure(t *testing.T) {
+	opts, cache := setup(t, "alice good\nalice flaky\nbob flaky\n")
+	for user, keys := range map[string][]string{
+		"alice": {
+			"ssh-ed25519 OLD github:olduser",
+			"ssh-ed25519 GOOD_OLD github:good",
+			"ssh-rsa FLAKY_CACHED github:flaky",
+		},
+		"bob": {
+			"ssh-ed25519 OLD github:olduser",
+		},
+	} {
+		if _, err := cache.Write(user, keys); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts.Fetcher = fakeFetcher{
+		"good":  []string{"ssh-ed25519 GOOD_NEW"},
+		"flaky": errors.New("timeout"),
+	}
+
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+
+	wantAlice := "ssh-ed25519 GOOD_NEW github:good\nssh-rsa FLAKY_CACHED github:flaky\n"
+	if got := read(t, cache, "alice"); got != wantAlice {
+		t.Errorf("alice = %q, want %q", got, wantAlice)
+	}
+	if got := read(t, cache, "bob"); got != "" {
+		t.Errorf("bob = %q, want removed when only cached key was from removed mapping", got)
+	}
+}
+
 func TestRunDryRunWritesNothing(t *testing.T) {
 	opts, cache := setup(t, "alice octocat\n")
 	if _, err := cache.Write("dave", []string{"k"}); err != nil {

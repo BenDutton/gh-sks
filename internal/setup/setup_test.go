@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/BenDutton/gh-sks/internal/legacy"
@@ -258,5 +259,124 @@ func TestCheckBinaryPermissionsResolvesSymlinks(t *testing.T) {
 	}
 	if !foundWritable {
 		t.Errorf("CheckBinaryPermissions(%s) = %v, expected issue mentioning resolved writable parent", linkBin, issues)
+	}
+}
+
+func TestStripLegacyRespectsHeldLock(t *testing.T) {
+	root := t.TempDir()
+	lockPath := filepath.Join(root, "var", "lock", "gh-sks.lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+
+	ak := filepath.Join(root, "home", "alice", ".ssh", "authorized_keys")
+	if err := os.MkdirAll(filepath.Dir(ak), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orig := "ssh-rsa keep\n" + legacy.MarkerBegin + "\nssh-ed25519 drop\n" + legacy.MarkerEnd + "\n"
+	if err := os.WriteFile(ak, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	in := &Installer{
+		Paths: Paths{
+			LegacyGlobs: []string{filepath.Join(root, "home", "*", ".ssh", "authorized_keys")},
+			LegacyLock:  lockPath,
+		},
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	err = in.stripLegacy()
+	if !errors.Is(err, ErrLegacyLocked) {
+		t.Fatalf("stripLegacy() err = %v, want ErrLegacyLocked", err)
+	}
+	if _, statErr := os.Stat(lockPath); statErr != nil {
+		t.Errorf("LegacyLock was removed while held: %v", statErr)
+	}
+	if got, _ := os.ReadFile(ak); string(got) != orig {
+		t.Errorf("authorized_keys modified while lock held: got %q", got)
+	}
+
+	// Releasing the lock allows cleanup to proceed and remove the lock file.
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.stripLegacy(); err != nil {
+		t.Fatalf("stripLegacy() after unlock err = %v", err)
+	}
+	if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+		t.Errorf("LegacyLock still exists after stripLegacy succeeded")
+	}
+	if got, _ := os.ReadFile(ak); string(got) != "ssh-rsa keep\n" {
+		t.Errorf("authorized_keys = %q, want manual key preserved", got)
+	}
+}
+
+func TestStripLegacyRejectsSymlinkedLock(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "gh-sks.lock")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	in := &Installer{
+		Paths: Paths{LegacyLock: link},
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := in.stripLegacy(); err == nil {
+		t.Fatal("stripLegacy() succeeded on symlinked LegacyLock, want error")
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Errorf("symlinked LegacyLock was removed: %v", err)
+	}
+}
+
+func TestUninstallFailsSafelyWhenLegacyLockHeld(t *testing.T) {
+	root := t.TempDir()
+	lockPath := filepath.Join(root, "var", "lock", "gh-sks.lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		lockFile.Close()
+	}()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+
+	in := &Installer{
+		Paths: Paths{
+			Binary:     filepath.Join(root, "bin", "gh-sks"),
+			ConfigDir:  filepath.Join(root, "etc", "gh-sks"),
+			StateDir:   filepath.Join(root, "var", "lib", "gh-sks"),
+			SystemdDir: filepath.Join(root, "etc", "systemd", "system"),
+			SSHDDropIn: filepath.Join(root, "etc", "ssh", "sshd_config.d", "10-gh-sks.conf"),
+			LegacyLock: lockPath,
+		},
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Run: func(context.Context, string, ...string) error { return nil },
+	}
+	err = in.Uninstall(context.Background())
+	if !errors.Is(err, ErrLegacyLocked) {
+		t.Fatalf("Uninstall() err = %v, want ErrLegacyLocked", err)
+	}
+	if _, statErr := os.Stat(lockPath); statErr != nil {
+		t.Errorf("LegacyLock was removed while held during Uninstall: %v", statErr)
 	}
 }
