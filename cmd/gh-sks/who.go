@@ -96,29 +96,41 @@ func (a *app) logins(ctx context.Context, args []string) error {
 		if !l.Time.IsZero() {
 			ts = timeText(l.Time)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", ts, l.LinuxUser, loginOwner(idx.Lookup(l.Fingerprint), l.LinuxUser), l.From)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", ts, l.LinuxUser, loginOwner(idx, l), l.From)
 	}
 	return tw.Flush()
 }
 
-// loginOwner names the GitHub user(s) behind a login. Owners mapped to the
-// Linux user that logged in are preferred. A key that matches only through
-// the fingerprint history is marked "(removed)". Keys gh-sks does not manage
-// are "unknown".
-func loginOwner(matches []attribution.Match, linuxUser string) string {
-	same := slices.DeleteFunc(slices.Clone(matches), func(m attribution.Match) bool { return m.LinuxUser != linuxUser })
+// loginOwner names the GitHub user(s) whose key was used for a login,
+// judged by who held the key at the login's time. Owners mapped to the Linux
+// user that logged in are preferred. A key that has since been removed is
+// marked "(removed)", and "(uncertain)" is added when the login came after
+// the last sync that saw the key, so it may already have been removed. Keys
+// gh-sks does not manage, or did not yet manage then, are "unknown".
+func loginOwner(idx attribution.Index, l attribution.Login) string {
+	matches, certain := idx.LookupAt(l.Fingerprint, l.Time)
+	same := slices.DeleteFunc(slices.Clone(matches), func(m attribution.Match) bool { return m.LinuxUser != l.LinuxUser })
 	if len(same) > 0 {
 		matches = same
 	}
 	var names []string
+	seen := map[string]bool{}
 	for _, m := range matches {
-		name := m.GitHubUser
-		if !m.Cached {
-			name += " (removed)"
-		}
-		// A cached match for a user supersedes a history one.
-		if slices.Contains(names, m.GitHubUser) || slices.Contains(names, name) {
+		// A cached match for a user sorts first and supersedes a history one.
+		if seen[m.GitHubUser] {
 			continue
+		}
+		seen[m.GitHubUser] = true
+		var notes []string
+		if !m.Cached {
+			notes = append(notes, "removed")
+		}
+		if !certain {
+			notes = append(notes, "uncertain")
+		}
+		name := m.GitHubUser
+		if len(notes) > 0 {
+			name += " (" + strings.Join(notes, ", ") + ")"
 		}
 		names = append(names, name)
 	}

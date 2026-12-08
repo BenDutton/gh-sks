@@ -18,6 +18,9 @@ type Match struct {
 	// Cached is true if the key is in the cache now. Otherwise the match
 	// comes from the fingerprint history and the key has since been removed.
 	Cached bool
+	// FirstSeen is when a sync first saw the key, or zero if unknown (the
+	// key predates the history).
+	FirstSeen time.Time
 	// LastSeen is when a sync last saw the key in the cache. Only set for
 	// history matches.
 	LastSeen time.Time
@@ -52,12 +55,15 @@ func NewIndex(cache keycache.Cache, historyPath string) (Index, error) {
 		return nil, err
 	}
 	for _, h := range hist {
-		dup := slices.ContainsFunc(idx[h.Fingerprint], func(m Match) bool {
+		i := slices.IndexFunc(idx[h.Fingerprint], func(m Match) bool {
 			return m.LinuxUser == h.LinuxUser && m.GitHubUser == h.GitHubUser
 		})
-		if !dup {
-			idx.add(h.Fingerprint, Match{LinuxUser: h.LinuxUser, GitHubUser: h.GitHubUser, LastSeen: h.LastSeen})
+		if i >= 0 {
+			// Still cached: the history only says since when.
+			idx[h.Fingerprint][i].FirstSeen = h.FirstSeen
+			continue
 		}
+		idx.add(h.Fingerprint, Match{LinuxUser: h.LinuxUser, GitHubUser: h.GitHubUser, FirstSeen: h.FirstSeen, LastSeen: h.LastSeen})
 	}
 	return idx, nil
 }
@@ -114,4 +120,33 @@ func cachedEntries(name string, data []byte) []cachedEntry {
 		out = append(out, cachedEntry{fp: fp, github: gh, expires: expires})
 	}
 	return out
+}
+
+// LookupAt returns the owners of fp at time t, such as a login's time.
+// Owners whose key was first cached after t are dropped, so a key that
+// moved from one GitHub account to another is attributed to the account
+// that had it then. certain is false when no owner was known to hold the
+// key at t and the result only lists removed owners whose last sighting
+// precedes t: the key may have been removed in the gap before the next sync.
+// A zero t returns every owner.
+func (idx Index) LookupAt(fp string, t time.Time) (matches []Match, certain bool) {
+	all := idx.Lookup(fp)
+	if t.IsZero() {
+		return all, true
+	}
+	var held, after []Match
+	for _, m := range all {
+		if !m.FirstSeen.IsZero() && t.Before(m.FirstSeen) {
+			continue
+		}
+		if m.Cached || !t.After(m.LastSeen) {
+			held = append(held, m)
+		} else {
+			after = append(after, m)
+		}
+	}
+	if len(held) > 0 {
+		return held, true
+	}
+	return after, len(after) == 0
 }

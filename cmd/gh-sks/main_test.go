@@ -217,7 +217,7 @@ func TestWhoAndLogins(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cacheDir, "deploy"), []byte(keyA+" github:contractor expires=2030-01-01T00:00:00Z\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(hist, []byte(fpB+" deploy former 2026-11-01T00:00:00Z\n"), 0o644); err != nil {
+	if err := os.WriteFile(hist, []byte(fpB+" deploy former - 2026-12-08T14:00:00Z\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var out, errBuf bytes.Buffer
@@ -250,7 +250,7 @@ func TestWhoAndLogins(t *testing.T) {
 		}
 	}
 	out.Reset()
-	if err := a.who([]string{fpB}); err != nil || !strings.Contains(out.String(), "removed (last synced 2026-11-01T00:00:00Z)") {
+	if err := a.who([]string{fpB}); err != nil || !strings.Contains(out.String(), "removed (last synced 2026-12-08T14:00:00Z)") {
 		t.Errorf("who(history) = %v, %q", err, out.String())
 	}
 
@@ -276,7 +276,7 @@ func TestWhoAndLogins(t *testing.T) {
 	}
 	for i, want := range [][]string{
 		{"2026-12-08T14:02:11Z", "deploy", "contractor", "203.0.113.7"},
-		{"deploy", "former (removed)", "203.0.113.8"},
+		{"deploy", "former (removed, uncertain)", "203.0.113.8"}, // after its last sync
 		{"ubuntu", "unknown", "203.0.113.9"},
 	} {
 		for _, w := range want {

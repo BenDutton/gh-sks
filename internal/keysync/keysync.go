@@ -140,7 +140,7 @@ func Run(ctx context.Context, opts Options) error {
 	// them, so logins with keys it rotates out can still be attributed.
 	if !opts.DryRun && opts.HistoryPath != "" {
 		if _, err := os.Lstat(opts.HistoryPath); errors.Is(err, fs.ErrNotExist) {
-			if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, now); err != nil {
+			if err := attribution.SeedHistory(opts.HistoryPath, opts.Cache, now); err != nil {
 				log.Warn("Failed to record fingerprint history", "path", opts.HistoryPath, "err", err)
 			}
 		}

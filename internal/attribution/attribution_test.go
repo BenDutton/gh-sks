@@ -90,8 +90,8 @@ func TestIndexAndHistory(t *testing.T) {
 	}
 	got := idx.Lookup(strings.TrimPrefix(fpA, "SHA256:"))
 	want := []Match{
-		{LinuxUser: "deploy", GitHubUser: "octocat", Cached: true},
-		{LinuxUser: "ubuntu", GitHubUser: "octocat", Cached: true},
+		{LinuxUser: "deploy", GitHubUser: "octocat", Cached: true, FirstSeen: t1},
+		{LinuxUser: "ubuntu", GitHubUser: "octocat", Cached: true, FirstSeen: t1},
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Lookup(A) = %+v, want %+v", got, want)
@@ -129,8 +129,8 @@ func TestIndexAndHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if e.Fingerprint == fpA && !e.LastSeen.Equal(t2) {
-			t.Errorf("history entry %+v not refreshed to %v", e, t2)
+		if e.Fingerprint == fpA && (!e.LastSeen.Equal(t2) || !e.FirstSeen.Equal(t1)) {
+			t.Errorf("history entry %+v: want first seen %v, last seen %v", e, t1, t2)
 		}
 	}
 
@@ -155,10 +155,13 @@ func TestIndexAndHistory(t *testing.T) {
 func TestReadHistorySkipsMalformed(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "fingerprints")
 	data := "# comment\n" +
-		fpA + " deploy OctoCat 2026-12-01T10:00:00Z\n" +
-		fpA + " deploy octocat not-a-time\n" +
-		"SHA256:short deploy octocat 2026-12-01T10:00:00Z\n" +
-		fpA + " ../x octocat 2026-12-01T10:00:00Z\n" +
+		fpA + " deploy OctoCat - 2026-12-01T10:00:00Z\n" +
+		fpB + " deploy contractor 2026-11-01T10:00:00Z 2026-12-01T10:00:00Z\n" +
+		fpA + " deploy octocat - not-a-time\n" +
+		fpA + " deploy octocat yesterday 2026-12-01T10:00:00Z\n" +
+		fpA + " deploy octocat 2026-12-01T10:00:00Z\n" + // old 4-field form
+		"SHA256:short deploy octocat - 2026-12-01T10:00:00Z\n" +
+		fpA + " ../x octocat - 2026-12-01T10:00:00Z\n" +
 		fpA + " deploy\n"
 	if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
 		t.Fatal(err)
@@ -167,7 +170,8 @@ func TestReadHistorySkipsMalformed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].GitHubUser != "octocat" || got[0].LinuxUser != "deploy" {
+	if len(got) != 2 || got[0].GitHubUser != "octocat" || got[0].LinuxUser != "deploy" || !got[0].FirstSeen.IsZero() ||
+		got[1].GitHubUser != "contractor" || !got[1].FirstSeen.Equal(time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)) {
 		t.Errorf("ReadHistory = %+v", got)
 	}
 	if got, err := ReadHistory(filepath.Join(t.TempDir(), "missing")); err != nil || got != nil {
@@ -277,7 +281,7 @@ func TestReadLogins(t *testing.T) {
 func TestReadHistoryRejectsSpecialFiles(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
-	if err := os.WriteFile(target, []byte(fpA+" deploy octocat 2026-12-01T10:00:00Z\n"), 0o644); err != nil {
+	if err := os.WriteFile(target, []byte(fpA+" deploy octocat - 2026-12-01T10:00:00Z\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dir, "link")
@@ -313,5 +317,95 @@ func TestReadHistoryRejectsSpecialFiles(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(target); !strings.Contains(string(b), fpA) || strings.Contains(string(b), fpB) {
 		t.Errorf("symlink target was modified: %q", b)
+	}
+}
+
+func TestReadHistoryRejectsOversized(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "fingerprints")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A sparse file: large on paper, no disk used.
+	if err := f.Truncate(MaxHistorySize + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := ReadHistory(p); !errors.Is(err, ErrHistoryTooLarge) {
+		t.Errorf("ReadHistory(oversized) err = %v, want ErrHistoryTooLarge", err)
+	}
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	if err := RecordHistory(p, c, time.Now()); err != nil {
+		t.Fatalf("RecordHistory over oversized file = %v", err)
+	}
+	if got, err := ReadHistory(p); err != nil || len(got) != 1 {
+		t.Errorf("ReadHistory after replace = %+v, %v", got, err)
+	}
+}
+
+// A key that moves from one GitHub account to another is attributed by who
+// held it at the time of the login.
+func TestLookupAtFollowsOwnership(t *testing.T) {
+	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)   // alice's key first cached
+	t1 := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)  // last sync that saw it as alice's
+	t2 := time.Date(2026, 11, 10, 0, 15, 0, 0, time.UTC) // first sync that saw it as bob's
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "bob", time.Time{}) + "\n"})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	data := fpA + " deploy alice " + t0.Format(time.RFC3339) + " " + t1.Format(time.RFC3339) + "\n" +
+		fpA + " deploy bob " + t2.Format(time.RFC3339) + " " + t2.Format(time.RFC3339) + "\n"
+	if err := os.WriteFile(hist, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := func(ms []Match) []string {
+		var out []string
+		for _, m := range ms {
+			out = append(out, m.GitHubUser)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		at      time.Time
+		want    []string
+		certain bool
+	}{
+		{t0.Add(-time.Hour), nil, true},                     // before anyone had it via gh-sks
+		{t0.Add(time.Hour), []string{"alice"}, true},        // alice held it
+		{t1.Add(5 * time.Minute), []string{"alice"}, false}, // between syncs: alice may already have lost it
+		{t2.Add(time.Hour), []string{"bob"}, true},          // bob holds it now
+		{time.Time{}, []string{"bob", "alice"}, true},       // no time: every owner
+	} {
+		got, certain := idx.LookupAt(fpA, tc.at)
+		if !slices.Equal(owners(got), tc.want) || certain != tc.certain {
+			t.Errorf("LookupAt(%v) = %v, %v; want %v, %v", tc.at, owners(got), certain, tc.want, tc.certain)
+		}
+	}
+}
+
+// Keys already cached when the history starts have an unknown first-seen
+// time, so they match logins from before the history began.
+func TestSeedHistoryLeavesFirstSeenUnknown(t *testing.T) {
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if err := SeedHistory(hist, c, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordHistory(hist, c, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadHistory(hist)
+	if err != nil || len(got) != 1 || !got[0].FirstSeen.IsZero() || !got[0].LastSeen.Equal(now.Add(time.Hour)) {
+		t.Fatalf("history = %+v, %v", got, err)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms, certain := idx.LookupAt(fpA, now.Add(-30*24*time.Hour)); len(ms) != 1 || !certain {
+		t.Errorf("LookupAt(before history) = %+v, %v", ms, certain)
 	}
 }
