@@ -1,0 +1,241 @@
+package check
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/BenDutton/gh-sks/internal/keycache"
+	"github.com/BenDutton/gh-sks/internal/keysync"
+)
+
+var now = time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+
+func fixedNow() time.Time { return now }
+
+func TestRunReportsProblems(t *testing.T) {
+	in := strings.Join([]string{
+		"# comment",     // 1
+		"alice octocat", // 2
+		"alice OctoCat expires=2025-06-30T15:00:00Z", // 3 duplicate + expired at now
+		"alice",                            // 4
+		"bob x until=2030-01-01T00:00:00Z", // 5
+		"bob x expires=2030-01-01T00:00:00Z expires=2031-01-01T00:00:00Z", // 6
+		"bob bad/name",             // 7
+		"bob x expires=2030-01-01", // 8
+		"bob x extra",              // 9
+		"root octocat",             // 10
+		"",                         // 11
+	}, "\n")
+	res, err := Run(strings.NewReader(in), Options{Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"f:3: warning: alice octocat is already mapped on line 2",
+		"f:3: warning: grant for alice octocat expired at 2025-06-30T15:00:00Z",
+		"f:4: error: expected <linux_user> <github_user> [key=value ...], got 1 field",
+		`f:5: error: unknown field "until"`,
+		`f:6: error: duplicate field "expires"`,
+		`f:7: error: invalid github username "bad/name"`,
+		`f:8: error: invalid expiration "2030-01-01": want an RFC 3339 timestamp such as 2025-06-30T17:00:00Z`,
+		`f:9: error: unexpected field "extra": want key=value`,
+		"f:10: warning: maps octocat to the root account",
+	}
+	var got []string
+	for _, p := range res.Problems {
+		got = append(got, p.Format("f"))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if !res.Errors() {
+		t.Error("Errors() = false")
+	}
+}
+
+func TestRunCleanFile(t *testing.T) {
+	res, err := Run(strings.NewReader("alice octocat\nbob defunkt expires=2030-01-01T00:00:00Z\n"), Options{Now: fixedNow})
+	if err != nil || len(res.Problems) != 0 || res.Errors() {
+		t.Errorf("Run = %+v, %v; want no problems", res.Problems, err)
+	}
+}
+
+func TestRunLocalAccounts(t *testing.T) {
+	users := map[string]*user.User{
+		"alice": {Username: "alice", Uid: "1000", Gid: "1000"},
+		"admin": {Username: "admin", Uid: "1001", Gid: "1001"},
+		"toor":  {Username: "toor", Uid: "0", Gid: "0"},
+		"root":  {Username: "root", Uid: "0", Gid: "0"},
+	}
+	var lookups int
+	opts := Options{
+		Now:   fixedNow,
+		Local: true,
+		LookupUser: func(name string) (*user.User, error) {
+			lookups++
+			if u, ok := users[name]; ok {
+				return u, nil
+			}
+			return nil, user.UnknownUserError(name)
+		},
+		LookupGroup: func(name string) (*user.Group, error) {
+			if name == "wheel" {
+				return &user.Group{Name: "wheel", Gid: "10"}, nil
+			}
+			return nil, user.UnknownGroupError(name)
+		},
+	}
+	// (*user.User).GroupIds reads the real system, so fake it too.
+	groupIDs = func(u *user.User) ([]string, error) {
+		if u.Username == "admin" {
+			return []string{"1001", "10"}, nil
+		}
+		return []string{u.Gid}, nil
+	}
+	t.Cleanup(func() { groupIDs = (*user.User).GroupIds })
+
+	in := "alice octocat\nalice defunkt\nadmin octocat\ntoor octocat\nroot octocat\nmissing octocat\n"
+	res, err := Run(strings.NewReader(in), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`f:3: warning: maps octocat to admin, a member of the privileged group "wheel"`,
+		"f:4: warning: maps octocat to toor, which has user ID 0",
+		"f:5: warning: maps octocat to the root account",
+		`f:6: warning: Linux user "missing" does not exist on this machine`,
+	}
+	var got []string
+	for _, p := range res.Problems {
+		got = append(got, p.Format("f"))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if lookups != 5 {
+		t.Errorf("user lookups = %d, want 5 (one per distinct user)", lookups)
+	}
+	if res.Errors() {
+		t.Error("warnings counted as errors")
+	}
+
+	opts.Local = false
+	res, _ = Run(strings.NewReader(in), opts)
+	if len(res.Problems) != 1 || res.Problems[0].Line != 5 {
+		t.Errorf("without Local: %+v, want only the root warning", res.Problems)
+	}
+}
+
+type keyFetcher struct{}
+
+func (keyFetcher) Keys(_ context.Context, gh string) ([]string, error) {
+	return []string{"ssh-ed25519 K" + gh}, nil
+}
+
+// TestMatchesSync runs check and a real sync on the same fixtures and
+// requires the mappings check accepts (less expired ones, which check only
+// warns about) to be exactly the ones sync puts in the cache.
+func TestMatchesSync(t *testing.T) {
+	fixtures, err := filepath.Glob("testdata/*")
+	if err != nil || len(fixtures) == 0 {
+		t.Fatalf("no fixtures: %v", err)
+	}
+	for _, fixture := range fixtures {
+		t.Run(filepath.Base(fixture), func(t *testing.T) {
+			data, err := os.ReadFile(fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := Run(strings.NewReader(string(data)), Options{Now: fixedNow})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fromCheck []string
+			errLines := map[int]bool{}
+			for _, p := range res.Problems {
+				if p.Severity == Error {
+					errLines[p.Line] = true
+				}
+			}
+			for i, m := range res.File.Mappings {
+				if errLines[res.File.Lines[i]] {
+					t.Errorf("line %d is both a mapping and an error", res.File.Lines[i])
+				}
+				if !m.Expired(now) {
+					fromCheck = append(fromCheck, m.LinuxUser+" "+m.GitHubUser)
+				}
+			}
+			if len(errLines)+len(res.File.Mappings) != countMappingLines(string(data)) {
+				t.Errorf("check classified %d errors + %d mappings, file has %d non-comment lines",
+					len(errLines), len(res.File.Mappings), countMappingLines(string(data)))
+			}
+
+			dir := t.TempDir()
+			cache := keycache.Cache{Dir: filepath.Join(dir, "keys"), UID: -1, GID: -1}
+			var logs strings.Builder
+			err = keysync.Run(context.Background(), keysync.Options{
+				ConfigPath: fixture,
+				Cache:      cache,
+				LockPath:   filepath.Join(dir, "lock"),
+				Fetcher:    keyFetcher{},
+				Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
+				Out:        io.Discard,
+				Now:        fixedNow,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fromSync []string
+			entries, err := os.ReadDir(cache.Dir)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				b, err := cache.Read(e.Name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+					for _, f := range strings.Fields(line) {
+						if gh, ok := strings.CutPrefix(f, "github:"); ok {
+							fromSync = append(fromSync, e.Name()+" "+gh)
+						}
+					}
+				}
+			}
+
+			slices.Sort(fromCheck)
+			fromCheck = slices.Compact(fromCheck)
+			slices.Sort(fromSync)
+			if !slices.Equal(fromCheck, fromSync) {
+				t.Errorf("check accepts %q, sync used %q", fromCheck, fromSync)
+			}
+			// Every line check calls an error is one sync logs as skipped.
+			for line := range errLines {
+				if !strings.Contains(logs.String(), "Skipping malformed config line\" line="+strconv.Itoa(line)+" ") {
+					t.Errorf("sync did not report malformed line %d:\n%s", line, logs.String())
+				}
+			}
+		})
+	}
+}
+
+func countMappingLines(s string) int {
+	n := 0
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			n++
+		}
+	}
+	return n
+}

@@ -198,3 +198,55 @@ func TestListShowsExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestCheck(t *testing.T) {
+	dir := t.TempDir()
+	clean := filepath.Join(dir, "clean")
+	warn := filepath.Join(dir, "warn")
+	bad := filepath.Join(dir, "bad")
+	for path, data := range map[string]string{
+		clean: "alice octocat\n",
+		warn:  "alice octocat\nalice octocat\n",
+		bad:   "alice octocat\nalice\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		args    []string
+		stdin   string
+		code    int
+		out     string
+		errText string
+	}{
+		{args: []string{"--no-local", clean}, code: 0},
+		{args: []string{"--no-local", warn}, code: 0, out: warn + ":2: warning: alice octocat is already mapped on line 1\n"},
+		{args: []string{"--no-local", "--strict", warn}, code: 1, out: warn + ":2: warning: alice octocat is already mapped on line 1\n"},
+		{args: []string{bad, "--no-local"}, code: 1, out: bad + ":2: error: expected <linux_user> <github_user> [key=value ...], got 1 field\n"},
+		{args: []string{"--quiet", "--no-local", bad}, code: 1},
+		{args: []string{"--no-local", "-"}, stdin: "root\n", code: 1, out: "<stdin>:1: error: expected <linux_user> <github_user> [key=value ...], got 1 field\n"},
+		{args: []string{"--no-local"}, code: 0}, // default path is clean
+		{args: []string{filepath.Join(dir, "missing")}, code: 2, errText: "no such file"},
+		{args: []string{"-q", filepath.Join(dir, "missing")}, code: 2},
+		{args: []string{"--bogus"}, code: 2, errText: "usage: gh-sks check"},
+		{args: []string{clean, warn}, code: 2, errText: "usage: gh-sks check"},
+	}
+	for _, tc := range tests {
+		var out, errBuf bytes.Buffer
+		a := &app{
+			paths:  setup.Paths{ConfigFile: clean},
+			stdout: &out,
+			stderr: &errBuf,
+			stdin:  strings.NewReader(tc.stdin),
+			log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
+		}
+		code := exitCode(a, a.check(tc.args))
+		if code != tc.code || out.String() != tc.out || !strings.Contains(errBuf.String(), tc.errText) {
+			t.Errorf("check %q = %d\nstdout %q\nstderr %q\nwant %d, %q, stderr containing %q", tc.args, code, out.String(), errBuf.String(), tc.code, tc.out, tc.errText)
+		}
+		if tc.errText == "" && errBuf.Len() != 0 {
+			t.Errorf("check %q wrote to stderr: %q", tc.args, errBuf.String())
+		}
+	}
+}
