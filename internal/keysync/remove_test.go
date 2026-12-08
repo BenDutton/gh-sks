@@ -243,3 +243,67 @@ func TestRunConfigRemovedBeforeCommitWritesNothing(t *testing.T) {
 		t.Errorf("alice = %q, want untouched", got)
 	}
 }
+
+// Remove must not read through, or write into, a symlink planted in the
+// service-writable cache when it runs as root.
+func TestRemoveDropsSymlinkedEntry(t *testing.T) {
+	opts, cache := setupRemove(t, "alice octocat\n", nil)
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte(" secret \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cache.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(cache.Dir, "alice")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Remove(context.Background(), removeOpts(opts), mapping(t, "alice", "octocat")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Errorf("symlinked entry still present (err=%v)", err)
+	}
+	if b, _ := os.ReadFile(secret); string(b) != " secret \n" {
+		t.Errorf("symlink target modified: %q", b)
+	}
+}
+
+// Everything that touches the cache runs inside AsCacheOwner; the config
+// edit does not.
+func TestRemoveUsesCacheOwnerForCacheOnly(t *testing.T) {
+	opts, cache := setupRemove(t, "alice octocat\nalice defunkt\n", map[string][]string{
+		"alice": {"ssh-ed25519 A github:octocat", "ssh-rsa B github:defunkt"},
+	})
+	ro := removeOpts(opts)
+	m := mapping(t, "alice", "octocat")
+	var calls []bool // whether m was still configured at each call
+	ro.AsCacheOwner = func(fn func() error) error {
+		calls = append(calls, configured(t, opts.ConfigPath, m))
+		return fn()
+	}
+
+	if _, err := Remove(context.Background(), ro, m); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || !calls[0] || calls[1] {
+		t.Errorf("AsCacheOwner calls (configured?) = %v, want [true false]: lock before config edit, revoke after", calls)
+	}
+	if got, want := read(t, cache, "alice"), "ssh-rsa B github:defunkt\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+}
+
+func TestRemoveCacheOwnerFailureLeavesConfig(t *testing.T) {
+	opts, _ := setupRemove(t, "alice octocat\n", nil)
+	ro := removeOpts(opts)
+	ro.AsCacheOwner = func(func() error) error { return errors.New("setresuid: EPERM") }
+	if _, err := Remove(context.Background(), ro, mapping(t, "alice", "octocat")); err == nil {
+		t.Fatal("Remove = nil, want error")
+	}
+	if !configured(t, opts.ConfigPath, mapping(t, "alice", "octocat")) {
+		t.Error("config changed although the cache lock was never taken")
+	}
+}

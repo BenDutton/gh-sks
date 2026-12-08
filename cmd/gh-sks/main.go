@@ -180,11 +180,19 @@ func (a *app) remove(ctx context.Context, args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, removeLockTimeout)
 	defer cancel()
-	removed, err := keysync.Remove(ctx, keysync.RemoveOptions{
+	opts := keysync.RemoveOptions{
 		ConfigPath:    a.paths.ConfigFile,
 		Cache:         a.cache(),
 		CacheLockPath: a.paths.CacheLock,
-	}, m)
+	}
+	// The cache tree is writable by the service account, so never touch it
+	// with root credentials: a compromised service account could plant
+	// links there pointing at root-only files.
+	if opts.Cache.UID >= 0 && opts.Cache.GID >= 0 {
+		uid, gid := opts.Cache.UID, opts.Cache.GID
+		opts.AsCacheOwner = func(fn func() error) error { return asUser(uid, gid, fn) }
+	}
+	removed, err := keysync.Remove(ctx, opts, m)
 	var re *keysync.RevokeError
 	switch {
 	case errors.As(err, &re):

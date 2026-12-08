@@ -1,0 +1,49 @@
+//go:build linux
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"syscall"
+)
+
+// asUser runs fn with the effective uid/gid of uid/gid and no supplementary
+// groups, then restores root. The real and saved IDs stay root so the switch
+// is reversible. On Linux, Go applies these calls to every thread.
+//
+// If root cannot be restored the process exits, since continuing with
+// unknown credentials would be unsafe.
+func asUser(uid, gid int, fn func() error) (err error) {
+	groups, err := syscall.Getgroups()
+	if err != nil {
+		return fmt.Errorf("reading supplementary groups: %w", err)
+	}
+	if err := syscall.Setgroups(nil); err != nil {
+		return fmt.Errorf("clearing supplementary groups: %w", err)
+	}
+	restoreGroups := func() {
+		if rerr := syscall.Setgroups(groups); rerr != nil {
+			panic(fmt.Sprintf("gh-sks: restoring supplementary groups: %v", rerr))
+		}
+	}
+	if err := syscall.Setresgid(-1, gid, -1); err != nil {
+		restoreGroups()
+		return fmt.Errorf("switching to gid %d: %w", gid, err)
+	}
+	if err := syscall.Setresuid(-1, uid, -1); err != nil {
+		if rerr := syscall.Setresgid(-1, 0, -1); rerr != nil {
+			panic(fmt.Sprintf("gh-sks: restoring gid: %v", rerr))
+		}
+		restoreGroups()
+		return fmt.Errorf("switching to uid %d: %w", uid, err)
+	}
+	defer func() {
+		rerr := errors.Join(syscall.Setresuid(-1, 0, -1), syscall.Setresgid(-1, 0, -1))
+		if rerr != nil {
+			panic(fmt.Sprintf("gh-sks: restoring root credentials: %v", rerr))
+		}
+		restoreGroups()
+	}()
+	return fn()
+}

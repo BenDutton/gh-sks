@@ -2,6 +2,7 @@ package keysync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -14,6 +15,12 @@ type RemoveOptions struct {
 	ConfigPath    string
 	Cache         keycache.Cache
 	CacheLockPath string // see Options.CacheLockPath
+	// AsCacheOwner, when set, runs fn with the credentials of the account
+	// that owns the cache. Remove uses it for everything that touches the
+	// cache directory (taking the lock and rewriting the entry) so a root
+	// caller never follows links planted in that service-writable tree.
+	// The config edit runs outside it, with the caller's credentials.
+	AsCacheOwner func(fn func() error) error
 }
 
 // RevokeError reports that a mapping was removed from the config but its
@@ -39,8 +46,17 @@ func (e *RevokeError) Unwrap() error { return e.Err }
 // It returns false, with no error, if the mapping was not configured. A
 // failure after the config was updated is returned as a *RevokeError.
 func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, error) {
+	asOwner := opts.AsCacheOwner
+	if asOwner == nil {
+		asOwner = func(fn func() error) error { return fn() }
+	}
 	if opts.CacheLockPath != "" {
-		unlock, err := waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
+		var unlock func()
+		err := asOwner(func() error {
+			var err error
+			unlock, err = waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
+			return err
+		})
 		if err != nil {
 			return false, err
 		}
@@ -51,7 +67,7 @@ func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, er
 	if err != nil || !removed {
 		return false, err
 	}
-	if err := revoke(opts.Cache, m); err != nil {
+	if err := asOwner(func() error { return revoke(opts.Cache, m) }); err != nil {
 		return true, &RevokeError{Mapping: m, Err: err}
 	}
 	return true, nil
@@ -60,6 +76,11 @@ func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, er
 // revoke drops m.GitHubUser's keys from m.LinuxUser's cache entry.
 func revoke(c keycache.Cache, m config.Mapping) error {
 	data, err := c.Read(m.LinuxUser)
+	if errors.Is(err, keycache.ErrNotRegular) {
+		// Never read through a planted link; drop the entry outright. Other
+		// mappings' keys return on the next sync.
+		return c.Remove(m.LinuxUser)
+	}
 	if err != nil {
 		return err
 	}
