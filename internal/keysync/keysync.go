@@ -61,6 +61,7 @@ func (o Options) now() time.Time {
 type fetchResult struct {
 	keys []string
 	err  error
+	at   time.Time // when the fetch completed
 }
 
 // Run performs one sync. The config is the source of truth: mappings missing
@@ -101,14 +102,7 @@ func Run(ctx context.Context, opts Options) error {
 	for _, line := range cfg.Malformed {
 		log.Warn("Skipping malformed config line", "line", line)
 	}
-	settings, warnings, err := config.LoadSettings(opts.SettingsPath)
-	if err != nil {
-		log.Warn("Cannot read settings file; using built-in defaults", "path", opts.SettingsPath, "err", err)
-		settings = config.Settings{}
-	}
-	for _, w := range warnings {
-		log.Warn(w, "path", opts.SettingsPath)
-	}
+	settings := loadSettings(opts.SettingsPath, log)
 	if len(cfg.Mappings) == 0 {
 		log.Info("No mappings configured", "config", opts.ConfigPath)
 	}
@@ -117,7 +111,7 @@ func Run(ctx context.Context, opts Options) error {
 	now := opts.now()
 	active, expiry := activeMappings(cfg.Mappings, now, log)
 
-	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency)
+	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency, opts.now)
 
 	if !opts.DryRun && opts.CacheLockPath != "" {
 		unlock, err := waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
@@ -136,7 +130,9 @@ func Run(ctx context.Context, opts Options) error {
 		if err != nil {
 			return fmt.Errorf("reading config: %w", err)
 		}
-		cfg = latest // max_stale is resolved from the config being committed
+		// Resolve max_stale from the same, current files.
+		cfg = latest
+		settings = loadSettings(opts.SettingsPath, nil)
 		active, expiry = activeMappings(latest.Mappings, now, nil)
 		active = slices.DeleteFunc(active, func(m config.Mapping) bool {
 			_, ok := results[m.GitHubUser]
@@ -205,7 +201,7 @@ func Run(ctx context.Context, opts Options) error {
 				if synced.IsZero() {
 					synced = now
 				}
-				limit := cfg.MaxStaleFor(name, gh, settings)
+				limit := cfg.MaxStaleFor(name, gh, settings, now)
 				ml.Error("Failed to fetch keys", "last_synced", config.FormatExpiry(synced), "err", r.err)
 				if limit.Stale(synced, now) {
 					ml.Error("Cached keys are older than max_stale and are no longer served",
@@ -234,7 +230,7 @@ func Run(ctx context.Context, opts Options) error {
 			default:
 				ml.Debug("Fetched keys", "keys", len(r.keys))
 				for _, k := range r.keys {
-					keys = append(keys, keycache.Line(keycache.Entry{Key: k, GitHubUser: gh, Synced: now, Expires: exp}))
+					keys = append(keys, keycache.Line(keycache.Entry{Key: k, GitHubUser: gh, Synced: r.at, Expires: exp}))
 				}
 			}
 		}
@@ -340,7 +336,26 @@ func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]con
 	return active, expiry
 }
 
-func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {
+// loadSettings reads the global settings, falling back to the built-in
+// defaults if the file cannot be read in full. Problems are logged when log
+// is non-nil.
+func loadSettings(path string, log *slog.Logger) config.Settings {
+	s, warnings, err := config.LoadSettings(path)
+	if err != nil {
+		if log != nil {
+			log.Warn("Cannot read settings file; using built-in defaults", "path", path, "err", err)
+		}
+		return config.Settings{}
+	}
+	if log != nil {
+		for _, w := range warnings {
+			log.Warn(w, "path", path)
+		}
+	}
+	return s
+}
+
+func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int, now func() time.Time) map[string]fetchResult {
 	var users []string
 	seen := make(map[string]bool, len(mappings))
 	for _, m := range mappings {
@@ -361,8 +376,9 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			keys, err := f.Keys(ctx, gh)
+			at := now()
 			mu.Lock()
-			results[gh] = fetchResult{keys: keys, err: err}
+			results[gh] = fetchResult{keys: keys, err: err, at: at}
 			mu.Unlock()
 		}(gh)
 	}

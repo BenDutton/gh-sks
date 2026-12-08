@@ -38,6 +38,8 @@ func TestMaxStaleString(t *testing.T) {
 	for in, want := range map[string]string{
 		"off": "off", "7d": "7d", "168h": "7d", "72h": "3d", "36h": "36h",
 		"1d12h": "36h", "90m": "1h30m", "1h": "1h", "30m": "30m", "1h0m5s": "1h0m5s",
+		"30s": "30s", "45s": "45s", "1m": "1m", "1m30s": "1m30s", "1h2m30s": "1h2m30s",
+		"1h0m10s": "1h0m10s", "1d0h0m20s": "24h0m20s", "10m": "10m", "1h10m": "1h10m",
 	} {
 		d, err := ParseMaxStale(in)
 		if err != nil {
@@ -162,7 +164,7 @@ func TestMaxStaleFor(t *testing.T) {
 		{"unmapped pair uses global", MaxStale(2 * time.Hour), "root", "nobody", MaxStale(2 * time.Hour)},
 		{"unmapped pair uses default", 0, "nobody", "alice", DefaultMaxStale},
 	} {
-		if got := f.MaxStaleFor(tc.linux, tc.github, Settings{MaxStale: tc.global}); got != tc.want {
+		if got := f.MaxStaleFor(tc.linux, tc.github, Settings{MaxStale: tc.global}, time.Time{}); got != tc.want {
 			t.Errorf("%s: MaxStaleFor(%s, %s) = %v, want %v", tc.name, tc.linux, tc.github, got, tc.want)
 		}
 	}
@@ -190,5 +192,26 @@ func TestAddUpdatesMaxStale(t *testing.T) {
 	// Re-adding without max_stale returns the pair to the inherited value.
 	if res, err := Add(path, Mapping{LinuxUser: "alice", GitHubUser: "octocat"}); err != nil || res != Updated {
 		t.Fatalf("Add clearing max_stale = %v, %v; want Updated", res, err)
+	}
+}
+
+// An expired duplicate grants nothing, so it must not loosen a live limit.
+func TestMaxStaleForIgnoresExpiredDuplicates(t *testing.T) {
+	f, err := Parse(strings.NewReader("alice octocat max_stale=1h\n" +
+		"alice octocat max_stale=off expires=2025-06-30T15:00:00Z\n" +
+		"bob defunkt max_stale=off expires=2025-06-30T15:00:00Z\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	if got := f.MaxStaleFor("alice", "octocat", Settings{}, exp.Add(-time.Second)); got != MaxStaleOff {
+		t.Errorf("before expiry = %v, want off", got)
+	}
+	if got := f.MaxStaleFor("alice", "octocat", Settings{}, exp); got != MaxStale(time.Hour) {
+		t.Errorf("at expiry = %v, want 1h", got)
+	}
+	// With only an expired line left, the pair falls back to the global value.
+	if got := f.MaxStaleFor("bob", "defunkt", Settings{MaxStale: MaxStale(2 * time.Hour)}, exp); got != MaxStale(2*time.Hour) {
+		t.Errorf("only expired line = %v, want global 2h", got)
 	}
 }

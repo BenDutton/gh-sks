@@ -83,8 +83,13 @@ func (d MaxStale) String() string {
 	if days := dur / day; days > 0 && dur%day == 0 {
 		return strconv.FormatInt(int64(days), 10) + "d"
 	}
+	// time.Duration prints zero components below the largest unit, e.g.
+	// 1h0m0s. Drop them, but never a nonzero value such as the 30s in
+	// 1h2m30s.
 	s := dur.String()
-	s = strings.TrimSuffix(s, "0s")
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
 	if strings.HasSuffix(s, "h0m") {
 		s = strings.TrimSuffix(s, "0m")
 	}
@@ -123,17 +128,18 @@ func (d MaxStale) Stale(synced, now time.Time) bool {
 	return d.Enabled() && !synced.IsZero() && !now.Before(synced.Add(d.Duration()))
 }
 
-// MaxStaleFor resolves the max_stale that applies to the pair: the mapping's
-// own value, else the global setting, else DefaultMaxStale. When the pair is
-// listed more than once the most permissive value wins, matching how
-// duplicate expirations are resolved. A pair that is not configured gets the
-// global value.
-func (f File) MaxStaleFor(linuxUser, githubUser string, s Settings) MaxStale {
+// MaxStaleFor resolves the max_stale that applies to the pair at now: the
+// mapping's own value, else the global setting, else DefaultMaxStale. When
+// the pair is listed more than once the most permissive value among its
+// unexpired lines wins, matching how duplicate expirations are resolved; an
+// expired line grants nothing, so it cannot loosen the limit. A pair with no
+// unexpired line gets the global value.
+func (f File) MaxStaleFor(linuxUser, githubUser string, s Settings, now time.Time) MaxStale {
 	global := s.MaxStale.Or(DefaultMaxStale)
 	var best MaxStale
 	want := Mapping{LinuxUser: linuxUser, GitHubUser: githubUser}
 	for _, m := range f.Mappings {
-		if !m.Equal(want) {
+		if !m.Equal(want) || m.Expired(now) {
 			continue
 		}
 		if v := m.MaxStale.Or(global); !best.Set() || v.looser(best) {

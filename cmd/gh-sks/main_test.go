@@ -357,3 +357,39 @@ func TestRemoveReportsMissingStateDirNotConfig(t *testing.T) {
 		t.Error("unrelated error recognised as missing config")
 	}
 }
+
+// A config file that fails part-way through must not have the values read
+// before the failure honoured; login falls back to the built-in default.
+func TestKeysDiscardsPartiallyReadConfig(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A line longer than bufio.Scanner's limit makes both loaders fail
+	// after they have parsed the "off" before it.
+	long := "# " + strings.Repeat("x", 70*1024) + "\n"
+	cfg := filepath.Join(dir, "users")
+	settings := filepath.Join(dir, "gh-sks.conf")
+	if err := os.WriteFile(cfg, []byte("alice octocat max_stale=off\n"+long), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings, []byte("max_stale = off\n"+long), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "alice"), []byte("ssh-ed25519 A synced=2025-06-01T00:00:00Z github:octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, SettingsFile: settings, CacheDir: cacheDir},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 0, 0, 0, 0, time.UTC) },
+	}
+	if err := a.keys([]string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("keys = %q, want nothing (29 days old, past the 7d default)", out.String())
+	}
+}

@@ -536,3 +536,58 @@ func TestRunSkipsInvalidMaxStale(t *testing.T) {
 		t.Error("no warning for malformed max_stale")
 	}
 }
+
+// fetchFunc adapts a function to Fetcher.
+type fetchFunc func(ctx context.Context, user string) ([]string, error)
+
+func (f fetchFunc) Keys(ctx context.Context, user string) ([]string, error) { return f(ctx, user) }
+
+// Each user's keys are stamped with the time their own fetch completed, not
+// the time the sync started, so a slow sync cannot age fresh keys.
+func TestRunStampsEachFetchWhenItCompletes(t *testing.T) {
+	opts, cache := setup(t, "alice octocat\n")
+	clock := testNow
+	var mu sync.Mutex
+	opts.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}
+	opts.Fetcher = fetchFunc(func(context.Context, string) ([]string, error) {
+		mu.Lock()
+		clock = clock.Add(10 * time.Minute) // a slow request
+		mu.Unlock()
+		return []string{"ssh-ed25519 A"}, nil
+	})
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(t, cache, "alice"), "ssh-ed25519 A synced=2025-06-30T15:10:00Z github:octocat\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+}
+
+// A max_stale changed while a sync is fetching must be the one the sync
+// commits with, as it already is at login.
+func TestRunReloadsSettingsBeforeCommit(t *testing.T) {
+	opts, cache := setup(t, "alice flaky\n")
+	opts.CacheLockPath = filepath.Join(filepath.Dir(opts.LockPath), "cache.lock")
+	opts.SettingsPath = filepath.Join(t.TempDir(), "gh-sks.conf")
+	if err := os.WriteFile(opts.SettingsPath, []byte("max_stale = 1d\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Two days old: past the 1d limit read at the start of the sync.
+	if _, err := cache.Write("alice", []string{"ssh-rsa FLAKY synced=2025-06-28T15:00:00Z github:flaky"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fetchFunc(func(context.Context, string) ([]string, error) {
+		if err := os.WriteFile(opts.SettingsPath, []byte("max_stale = off\n"), 0o644); err != nil {
+			t.Error(err)
+		}
+		return nil, errors.New("timeout")
+	})
+	_ = Run(context.Background(), opts)
+	if got := read(t, cache, "alice"); !strings.Contains(got, "FLAKY") {
+		t.Errorf("alice = %q, want keys kept under the new max_stale = off", got)
+	}
+}

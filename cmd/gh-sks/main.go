@@ -316,7 +316,7 @@ func (a *app) list(args []string) error {
 		fmt.Fprintln(a.stdout, "No mappings configured.")
 		return nil
 	}
-	settings, _, _ := config.LoadSettings(a.paths.SettingsFile)
+	settings := loadSettings(a.paths.SettingsFile)
 	cache := keycache.Cache{Dir: a.paths.CacheDir, UID: -1, GID: -1}
 	synced := map[string]map[string]time.Time{} // linux user -> github user -> oldest sync
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
@@ -327,7 +327,7 @@ func (a *app) list(args []string) error {
 		if m.Expired(now) {
 			exp += " (expired)"
 		}
-		limit := cfg.MaxStaleFor(m.LinuxUser, m.GitHubUser, settings)
+		limit := cfg.MaxStaleFor(m.LinuxUser, m.GitHubUser, settings, now)
 		limitText := limit.String()
 		if !m.MaxStale.Set() {
 			limitText += " (default)"
@@ -461,11 +461,27 @@ func (a *app) keys(args []string) error {
 // be read, the next level applies, down to the built-in default, so a broken
 // config never disables the check.
 func (a *app) maxStaleFunc(linuxUser string) keycache.MaxStaleFunc {
-	cfg, _ := config.Load(a.paths.ConfigFile)
-	settings, _, _ := config.LoadSettings(a.paths.SettingsFile)
-	return func(githubUser string) config.MaxStale {
-		return cfg.MaxStaleFor(linuxUser, githubUser, settings)
+	// A loader that fails part-way returns what it parsed so far; discard
+	// it so a value before the failure (such as "off") is never honoured.
+	cfg, err := config.Load(a.paths.ConfigFile)
+	if err != nil {
+		cfg = config.File{}
 	}
+	settings := loadSettings(a.paths.SettingsFile)
+	now := a.now()
+	return func(githubUser string) config.MaxStale {
+		return cfg.MaxStaleFor(linuxUser, githubUser, settings, now)
+	}
+}
+
+// loadSettings reads the global settings, or returns the built-in defaults
+// if the file cannot be read in full.
+func loadSettings(path string) config.Settings {
+	s, _, err := config.LoadSettings(path)
+	if err != nil {
+		return config.Settings{}
+	}
+	return s
 }
 
 func selfPath() (string, error) {
