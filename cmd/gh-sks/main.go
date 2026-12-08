@@ -70,7 +70,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		paths:  setup.Default,
 		stdout: stdout,
 		stderr: stderr,
-		log:    slog.New(slog.NewTextHandler(stderr, nil)),
+		log:    newLogger(stderr),
 	}
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
@@ -154,18 +154,18 @@ func (a *app) add(args []string) error {
 		return err
 	}
 	if _, err := user.Lookup(m.LinuxUser); err != nil {
-		a.log.Warn("linux user does not exist on this system", "linux_user", m.LinuxUser)
+		a.log.Warn("Linux user does not exist on this system", "linux_user", m.LinuxUser)
 	}
 	added, err := config.Add(a.paths.ConfigFile, m)
 	if err != nil {
 		return err
 	}
 	if !added {
-		a.log.Warn("mapping already exists", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
+		a.log.Warn("Mapping already exists", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
 		return nil
 	}
-	a.log.Info("added mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
-	a.log.Info("run 'sudo gh-sks sync' to apply now, or wait for the next scheduled sync")
+	a.log.Info("Added mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
+	a.log.Info("Run 'sudo gh-sks sync' to apply now, or wait for the next scheduled sync")
 	return nil
 }
 
@@ -187,8 +187,8 @@ func (a *app) remove(args []string) error {
 	if !removed {
 		return fmt.Errorf("mapping not found: %s", m)
 	}
-	a.log.Info("removed mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
-	a.log.Info("run 'sudo gh-sks sync' to revoke access now, or wait for the next scheduled sync")
+	a.log.Info("Removed mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
+	a.log.Info("Run 'sudo gh-sks sync' to revoke access now, or wait for the next scheduled sync")
 	return nil
 }
 
@@ -294,12 +294,12 @@ func (a *app) update(ctx context.Context, args []string) error {
 	}
 	target := a.paths.Binary
 	u := selfupdate.New()
-	a.log.Info("downloading latest release", "url", u.BaseURL)
+	a.log.Info("Downloading latest release", "url", u.BaseURL)
 	newVersion, err := u.Update(ctx, target)
 	if err != nil {
 		return fmt.Errorf("update failed: %w", err)
 	}
-	a.log.Info("updated binary", "from", version, "to", newVersion)
+	a.log.Info("Updated binary", "from", version, "to", newVersion)
 
 	// Let the new binary refresh units and sshd config it may have changed.
 	cmd := exec.CommandContext(ctx, target, "install")
@@ -319,6 +319,6 @@ func (a *app) uninstall(ctx context.Context, args []string) error {
 	if err := in.Uninstall(ctx); err != nil {
 		return err
 	}
-	a.log.Info("uninstall complete")
+	a.log.Info("Uninstall complete")
 	return nil
 }

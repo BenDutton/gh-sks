@@ -66,7 +66,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	if opts.DryRun {
-		log.Info("dry-run mode: no files will be modified")
+		log.Info("Dry-run mode: no files will be modified")
 	} else if opts.LockPath != "" {
 		unlock, err := acquireLock(opts.LockPath, opts.Cache.UID, opts.Cache.GID)
 		if err != nil {
@@ -83,9 +83,11 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("reading config: %w", err)
 	}
 	for _, line := range cfg.Malformed {
-		log.Warn("skipping malformed config line", "line", line)
+		log.Warn("Skipping malformed config line", "line", line)
 	}
-	log.Info("loaded mappings", "count", len(cfg.Mappings))
+	if len(cfg.Mappings) == 0 {
+		log.Info("No mappings configured", "config", opts.ConfigPath)
+	}
 
 	results := fetchAll(ctx, opts.Fetcher, cfg.Mappings, opts.Concurrency)
 
@@ -109,32 +111,41 @@ func Run(ctx context.Context, opts Options) error {
 			states[m.LinuxUser] = st
 		}
 		r := results[m.GitHubUser]
-		l := log.With("github_user", m.GitHubUser, "linux_user", m.LinuxUser)
+		l := log.With("linux_user", m.LinuxUser, "github_user", m.GitHubUser)
 		switch {
 		case errors.Is(r.err, github.ErrNotFound):
-			l.Warn("github user does not exist (HTTP 404)")
+			l.Warn("GitHub user not found (HTTP 404)")
 		case r.err != nil:
-			l.Error("failed to fetch keys; cached keys left unchanged", "err", r.err)
+			l.Error("Failed to fetch keys; keeping cached keys", "err", r.err)
 			st.failed = true
 		case len(r.keys) == 0:
-			l.Warn("github user has no public keys")
+			l.Warn("GitHub user has no public SSH keys")
 		default:
-			l.Info("retrieved keys", "count", len(r.keys))
+			l.Debug("Fetched keys", "keys", len(r.keys))
 			for _, k := range r.keys {
 				st.keys = append(st.keys, k+" github:"+m.GitHubUser)
 			}
 		}
 	}
 
+	var updated, unchanged, removed, failed int
 	for _, name := range slices.Sorted(maps.Keys(states)) {
 		st := states[name]
 		l := log.With("linux_user", name)
 		if st.failed {
-			l.Warn("skipping: at least one fetch failed this run")
+			failed++
 			continue
 		}
 		if opts.DryRun {
-			l.Info("[dry-run] would cache keys", "count", len(st.keys))
+			have, _ := opts.Cache.Read(name)
+			want := keycache.Render(st.keys)
+			if string(have) == string(want) {
+				unchanged++
+				l.Info("[dry-run] Cached keys unchanged", "keys", len(st.keys))
+			} else {
+				updated++
+				l.Info("[dry-run] Would update cached keys", "keys", len(st.keys))
+			}
 			for _, k := range st.keys {
 				fmt.Fprintf(opts.Out, "  %s\n", k)
 			}
@@ -142,12 +153,16 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		changed, err := opts.Cache.Write(name, st.keys)
 		if err != nil {
-			l.Error("failed to update cached keys", "err", err)
+			failed++
+			l.Error("Failed to update cached keys", "err", err)
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			continue
 		}
 		if changed {
-			l.Info("updated cached keys", "count", len(st.keys))
+			updated++
+			l.Info("Updated cached keys", "keys", len(st.keys))
+		} else {
+			unchanged++
 		}
 	}
 
@@ -161,25 +176,25 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		l := log.With("linux_user", name)
 		if opts.DryRun {
-			l.Info("[dry-run] would remove keys for unmapped user")
+			removed++
+			l.Info("[dry-run] Would remove cached keys for unmapped user")
 			continue
 		}
 		if err := opts.Cache.Remove(name); err != nil {
+			failed++
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			continue
 		}
-		l.Info("removed keys for unmapped user")
+		removed++
+		l.Info("Removed cached keys for unmapped user")
 	}
 
-	if err := errors.Join(errs...); err != nil {
-		return err
-	}
 	if opts.DryRun {
-		log.Info("dry-run complete; no files were modified")
+		log.Info("Dry-run complete", "would_update", updated, "unchanged", unchanged, "would_remove", removed, "failed", failed)
 	} else {
-		log.Info("sync complete")
+		log.Info("Sync complete", "updated", updated, "unchanged", unchanged, "removed", removed, "failed", failed)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {

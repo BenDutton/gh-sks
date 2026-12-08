@@ -145,7 +145,7 @@ func StripPaths(paths []string, log *slog.Logger) error {
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
-		log.Info("removed legacy managed keys", "path", path)
+		log.Info("Removed legacy managed keys", "path", path)
 	}
 	return errors.Join(errs...)
 }

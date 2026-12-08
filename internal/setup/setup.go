@@ -240,14 +240,15 @@ func (in *Installer) Install(ctx context.Context, self string) error {
 
 	// Restart (not start) so an in-flight v1 sync cannot satisfy the check
 	// without running v2 and populating its cache.
+	in.Log.Info("Running initial key sync")
 	syncErr := in.Run(ctx, "systemctl", "restart", "gh-sks.service")
 	if syncErr != nil {
-		in.Log.Warn("initial sync failed; check 'journalctl -u gh-sks'", "err", syncErr)
+		in.Log.Warn("Initial sync failed; check 'journalctl -u gh-sks'", "err", syncErr)
 	}
 	if err := in.Run(ctx, "systemctl", "enable", "--now", "gh-sks.timer"); err != nil {
 		return err
 	}
-	in.Log.Info("enabled gh-sks.timer")
+	in.Log.Info("Enabled gh-sks.timer")
 
 	sshdOK, err := in.installSSHD(ctx)
 	if err != nil {
@@ -256,16 +257,16 @@ func (in *Installer) Install(ctx context.Context, self string) error {
 
 	switch {
 	case syncErr != nil:
-		in.Log.Warn("legacy authorized_keys blocks left in place because the initial sync failed; rerun 'gh-sks install' once it succeeds")
+		in.Log.Warn("Legacy authorized_keys blocks left in place because the initial sync failed; rerun 'gh-sks install' once it succeeds")
 	case !sshdOK:
-		in.Log.Warn("legacy authorized_keys blocks left in place because sshd may not use gh-sks; fix the warnings above and rerun 'gh-sks install'")
+		in.Log.Warn("Legacy authorized_keys blocks left in place because sshd may not use gh-sks; fix the warnings above and rerun 'gh-sks install'")
 	default:
 		if err := in.stripLegacy(); err != nil {
 			return err
 		}
 		_ = os.Remove(p.LegacyLock)
 	}
-	in.Log.Info("installation complete", "config", p.ConfigFile)
+	in.Log.Info("Installation complete", "config", p.ConfigFile)
 	return nil
 }
 
@@ -280,7 +281,7 @@ func (in *Installer) ensureUser(ctx context.Context) (int, int, error) {
 		if err := in.Run(ctx, "useradd", args...); err != nil {
 			return 0, 0, fmt.Errorf("creating %s user: %w", ServiceUser, err)
 		}
-		in.Log.Info("created system user", "user", ServiceUser)
+		in.Log.Info("Created system user", "user", ServiceUser)
 		if u, err = user.Lookup(ServiceUser); err != nil {
 			return 0, 0, err
 		}
@@ -317,7 +318,7 @@ func (in *Installer) installBinary(self string) error {
 	if err := atomicfile.Write(target, data, 0o755, 0, 0, (*os.File).Chown); err != nil {
 		return err
 	}
-	in.Log.Info("installed binary", "path", target)
+	in.Log.Info("Installed binary", "path", target)
 	return nil
 }
 
@@ -327,13 +328,13 @@ func (in *Installer) ensureConfig() error {
 		return err
 	}
 	if _, err := os.Stat(p.ConfigFile); err == nil {
-		in.Log.Info("keeping existing config", "path", p.ConfigFile)
+		in.Log.Info("Keeping existing config", "path", p.ConfigFile)
 		return nil
 	}
 	if err := atomicfile.Write(p.ConfigFile, []byte(configTemplate), 0o644, -1, -1, nil); err != nil {
 		return err
 	}
-	in.Log.Info("created config", "path", p.ConfigFile)
+	in.Log.Info("Created config", "path", p.ConfigFile)
 	return nil
 }
 
@@ -351,7 +352,7 @@ func (in *Installer) installUnits(ctx context.Context) error {
 	if err := in.Run(ctx, "systemctl", "daemon-reload"); err != nil {
 		return err
 	}
-	in.Log.Info("installed systemd units")
+	in.Log.Info("Installed systemd units")
 	return nil
 }
 
@@ -421,7 +422,7 @@ func (in *Installer) installSSHD(ctx context.Context) (ok bool, err error) {
 		_ = os.Remove(p.SSHDDropIn)
 		return false, fmt.Errorf("sshd rejected the gh-sks config (drop-in removed): %w", err)
 	}
-	in.Log.Info("installed sshd drop-in", "path", p.SSHDDropIn)
+	in.Log.Info("Installed sshd drop-in", "path", p.SSHDDropIn)
 	if !in.verifyEffectiveSSHD(ctx) {
 		ok = false
 	}
@@ -451,7 +452,7 @@ func (in *Installer) verifyEffectiveSSHD(ctx context.Context) bool {
 	}
 
 	if !check("global", "-T") {
-		in.Log.Debug("global sshd -T failed; checking with Match connection context")
+		in.Log.Debug("Global sshd -T failed; checking with Match connection context")
 	}
 
 	var users []string
@@ -464,13 +465,13 @@ func (in *Installer) verifyEffectiveSSHD(ctx context.Context) bool {
 	}
 	for _, u := range users {
 		if !check("user="+u, "-T", "-C", fmt.Sprintf("user=%s,host=localhost,addr=127.0.0.1", u)) {
-			in.Log.Warn("failed to verify effective sshd config for user", "linux_user", u)
+			in.Log.Warn("Failed to verify effective sshd config for user", "linux_user", u)
 			ok = false
 		}
 	}
 	if !checked {
 		if !check("default", "-T", "-C", "user=root,host=localhost,addr=127.0.0.1") {
-			in.Log.Warn("failed to verify effective sshd config with sshd -T")
+			in.Log.Warn("Failed to verify effective sshd config with sshd -T")
 			return false
 		}
 	}
@@ -493,13 +494,13 @@ func (in *Installer) reloadSSHD(ctx context.Context) bool {
 			continue
 		}
 		if err := in.Run(ctx, "systemctl", "reload", unit); err != nil {
-			in.Log.Warn("failed to reload sshd; reload it manually", "unit", unit, "err", err)
+			in.Log.Warn("Failed to reload sshd; reload it manually", "unit", unit, "err", err)
 			return false
 		}
-		in.Log.Info("reloaded sshd", "unit", unit)
+		in.Log.Info("Reloaded sshd", "unit", unit)
 		return true
 	}
-	in.Log.Info("no running sshd service found; new connections will use the updated config")
+	in.Log.Info("No running sshd service found; new connections will use the updated config")
 	return true
 }
 
@@ -514,7 +515,7 @@ func (in *Installer) Uninstall(ctx context.Context) error {
 	}
 
 	if err := os.Remove(p.SSHDDropIn); err == nil {
-		in.Log.Info("removed sshd drop-in", "path", p.SSHDDropIn)
+		in.Log.Info("Removed sshd drop-in", "path", p.SSHDDropIn)
 		in.reloadSSHD(ctx)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		collect(err)
@@ -528,29 +529,32 @@ func (in *Installer) Uninstall(ctx context.Context) error {
 		}
 	}
 	_ = in.Run(ctx, "systemctl", "daemon-reload")
-	in.Log.Info("removed systemd units")
+	in.Log.Info("Removed systemd units")
 
 	collect(in.stripLegacy())
 	_ = os.Remove(p.LegacyLock)
 
 	for _, dir := range []string{p.StateDir, p.ConfigDir} {
+		if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			collect(err)
 		} else {
-			in.Log.Info("removed directory", "path", dir)
+			in.Log.Info("Removed directory", "path", dir)
 		}
 	}
 
 	if _, err := user.Lookup(ServiceUser); err == nil {
 		if err := in.Run(ctx, "userdel", ServiceUser); err != nil {
-			in.Log.Warn("failed to remove system user", "user", ServiceUser, "err", err)
+			in.Log.Warn("Failed to remove system user", "user", ServiceUser, "err", err)
 		} else {
-			in.Log.Info("removed system user", "user", ServiceUser)
+			in.Log.Info("Removed system user", "user", ServiceUser)
 		}
 	}
 
 	if err := os.Remove(p.Binary); err == nil {
-		in.Log.Info("removed binary", "path", p.Binary)
+		in.Log.Info("Removed binary", "path", p.Binary)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		collect(err)
 	}

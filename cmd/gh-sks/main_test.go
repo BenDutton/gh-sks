@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/BenDutton/gh-sks/internal/setup"
@@ -78,5 +80,27 @@ func TestAppListAndKeys(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Errorf("keys(nobody) = %q, want empty", out.String())
+	}
+}
+
+func TestConsoleHandler(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(&consoleHandler{mu: &sync.Mutex{}, w: &buf, level: slog.LevelInfo})
+	log.With("linux_user", "alice").Info("Updated cached keys", "keys", 2)
+	log.Error("Failed to fetch keys", "github_user", "bob", "err", errors.New("timeout"))
+	log.Debug("ignored")
+
+	want := "INFO   Updated cached keys  linux_user=alice keys=2\n" +
+		"ERROR  Failed to fetch keys  github_user=bob: timeout\n"
+	if buf.String() != want {
+		t.Errorf("got:\n%q\nwant:\n%q", buf.String(), want)
+	}
+
+	buf.Reset()
+	jlog := slog.New(&consoleHandler{mu: &sync.Mutex{}, w: &buf, level: slog.LevelInfo, journal: true})
+	jlog.Warn("Check config", "path", "/etc/ssh/sshd_config")
+	wantJ := "<4>WARN   Check config  path=/etc/ssh/sshd_config\n"
+	if buf.String() != wantJ {
+		t.Errorf("journal got:\n%q\nwant:\n%q", buf.String(), wantJ)
 	}
 }
