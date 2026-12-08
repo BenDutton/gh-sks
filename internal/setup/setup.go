@@ -187,7 +187,7 @@ func (in *Installer) runOutput(ctx context.Context, name string, args ...string)
 }
 
 // ensureOwnedDir creates dir if missing, opens it with O_DIRECTORY|O_NOFOLLOW
-// so symlinks are rejected, and applies ownership through the pinned fd.
+// so symlinks are rejected, and applies mode and ownership through the pinned fd.
 func ensureOwnedDir(dir string, uid, gid int) error {
 	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
@@ -197,6 +197,9 @@ func ensureOwnedDir(dir string, uid, gid int) error {
 		return fmt.Errorf("opening directory %s: %w", dir, err)
 	}
 	defer syscall.Close(fd)
+	if err := syscall.Fchmod(fd, 0o755); err != nil {
+		return fmt.Errorf("chmod %s: %w", dir, err)
+	}
 	if uid >= 0 && gid >= 0 {
 		if err := syscall.Fchown(fd, uid, gid); err != nil {
 			return fmt.Errorf("chown %s: %w", dir, err)
@@ -327,6 +330,9 @@ func (in *Installer) ensureConfig() error {
 	if err := os.MkdirAll(p.ConfigDir, 0o755); err != nil {
 		return err
 	}
+	if err := os.Chmod(p.ConfigDir, 0o755); err != nil {
+		return err
+	}
 	if _, err := os.Stat(p.ConfigFile); err == nil {
 		in.Log.Info("Keeping existing config", "path", p.ConfigFile)
 		return nil
@@ -356,16 +362,20 @@ func (in *Installer) installUnits(ctx context.Context) error {
 	return nil
 }
 
-// CheckBinaryPermissions verifies that path and every parent directory up to /
-// are owned by root and not group- or world-writable, as required by OpenSSH
-// for AuthorizedKeysCommand.
+// CheckBinaryPermissions verifies that the resolved path and every parent
+// directory up to / are owned by root and not group- or world-writable, as
+// required by OpenSSH for AuthorizedKeysCommand.
 func CheckBinaryPermissions(path string) []string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return []string{fmt.Sprintf("cannot resolve %s: %v", path, err)}
 	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return []string{fmt.Sprintf("cannot resolve %s: %v", abs, err)}
+	}
 	var issues []string
-	for cur := abs; ; cur = filepath.Dir(cur) {
+	for cur := resolved; ; cur = filepath.Dir(cur) {
 		fi, err := os.Stat(cur)
 		if err != nil {
 			issues = append(issues, fmt.Sprintf("cannot stat %s: %v", cur, err))

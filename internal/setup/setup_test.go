@@ -225,3 +225,38 @@ func TestInstallSSHDGatesOnEffectiveConfigAndReload(t *testing.T) {
 		t.Error("installSSHD ok = true when sshd -T reports another command, want false")
 	}
 }
+
+func TestCheckBinaryPermissionsResolvesSymlinks(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "writable")
+	if err := os.Mkdir(realDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(realDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	realBin := filepath.Join(realDir, "gh-sks")
+	if err := os.WriteFile(realBin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(root, "safe")
+	if err := os.Mkdir(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkBin := filepath.Join(linkDir, "gh-sks")
+	if err := os.Symlink(realBin, linkBin); err != nil {
+		t.Fatal(err)
+	}
+
+	issues := CheckBinaryPermissions(linkBin)
+	foundWritable := false
+	for _, issue := range issues {
+		if strings.Contains(issue, "writable") && strings.Contains(issue, "group/world-writable") {
+			foundWritable = true
+			break
+		}
+	}
+	if !foundWritable {
+		t.Errorf("CheckBinaryPermissions(%s) = %v, expected issue mentioning resolved writable parent", linkBin, issues)
+	}
+}

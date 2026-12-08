@@ -16,9 +16,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
-
-	"github.com/BenDutton/gh-sks/internal/atomicfile"
 )
 
 const (
@@ -129,23 +126,14 @@ func StripPaths(paths []string, log *slog.Logger) error {
 
 	var errs []error
 	for _, path := range slices.Compact(sorted) {
-		fi, err := os.Lstat(path)
-		if err != nil || !fi.Mode().IsRegular() {
-			continue
-		}
-		data, err := os.ReadFile(path)
-		if err != nil || !HasBlock(string(data)) {
-			continue
-		}
-		uid, gid := -1, -1
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			uid, gid = int(st.Uid), int(st.Gid)
-		}
-		if err := atomicfile.Write(path, []byte(Strip(string(data))), fi.Mode().Perm(), uid, gid, (*os.File).Chown); err != nil {
+		changed, err := stripFile(path)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
-		log.Info("Removed legacy managed keys", "path", path)
+		if changed {
+			log.Info("Removed legacy managed keys", "path", path)
+		}
 	}
 	return errors.Join(errs...)
 }

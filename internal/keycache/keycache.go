@@ -37,6 +37,9 @@ func (c Cache) path(name string) (string, error) {
 
 // Read returns the cached keys for name, or nil if there are none.
 func (c Cache) Read(name string) ([]byte, error) {
+	if err := checkDir(c.Dir); err != nil {
+		return nil, err
+	}
 	p, err := c.path(name)
 	if err != nil {
 		return nil, err
@@ -59,6 +62,9 @@ func Render(keys []string) []byte {
 // Write replaces the cached keys for name. It reports whether the content
 // changed. Writing no keys removes the entry.
 func (c Cache) Write(name string, keys []string) (bool, error) {
+	if err := checkDir(c.Dir); err != nil {
+		return false, err
+	}
 	p, err := c.path(name)
 	if err != nil {
 		return false, err
@@ -82,6 +88,9 @@ func (c Cache) Write(name string, keys []string) (bool, error) {
 
 // Remove deletes the entry for name. Missing entries are not an error.
 func (c Cache) Remove(name string) error {
+	if err := checkDir(c.Dir); err != nil {
+		return err
+	}
 	p, err := c.path(name)
 	if err != nil {
 		return err
@@ -94,6 +103,9 @@ func (c Cache) Remove(name string) error {
 
 // Users lists users with cached keys.
 func (c Cache) Users() ([]string, error) {
+	if err := checkDir(c.Dir); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(c.Dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

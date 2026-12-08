@@ -113,7 +113,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	case errors.Is(err, keysync.ErrLocked):
 		a.log.Warn(err.Error())
-		return 0
+		return 1
 	default:
 		a.log.Error(err.Error())
 		return 1
@@ -235,6 +235,27 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	dryRun := fset.Bool("dry-run", false, "")
 	if err := fset.Parse(args); err != nil || fset.NArg() != 0 {
 		return syncUsage
+	}
+	// Drop privileges to the gh-sks service account when invoked as root so
+	// manual syncs never traverse or modify the service-owned state directory
+	// with root privileges.
+	if os.Geteuid() == 0 {
+		if u, err := user.Lookup(setup.ServiceUser); err == nil {
+			uid, uErr := strconv.ParseUint(u.Uid, 10, 32)
+			gid, gErr := strconv.ParseUint(u.Gid, 10, 32)
+			if uErr == nil && gErr == nil {
+				self, err := selfPath()
+				if err != nil {
+					return err
+				}
+				cmd := exec.CommandContext(ctx, self, append([]string{"sync"}, args...)...)
+				cmd.Stdout, cmd.Stderr = a.stdout, a.stderr
+				cmd.SysProcAttr = &syscall.SysProcAttr{
+					Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)},
+				}
+				return cmd.Run()
+			}
+		}
 	}
 	return keysync.Run(ctx, keysync.Options{
 		ConfigPath: a.paths.ConfigFile,

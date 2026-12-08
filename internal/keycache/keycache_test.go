@@ -1,6 +1,7 @@
 package keycache
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -39,5 +40,27 @@ func TestCache(t *testing.T) {
 		if _, err := c.Write(bad, []string{"k"}); err == nil {
 			t.Errorf("Write(%q) succeeded, want error", bad)
 		}
+	}
+}
+
+func TestCacheRejectsSymlinkDir(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "keys")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	c := Cache{Dir: link, UID: -1, GID: -1}
+	if _, err := c.Users(); err == nil {
+		t.Error("Users() succeeded on symlink dir, want error")
+	}
+	if _, err := c.Write("alice", []string{"ssh-ed25519 A"}); err == nil {
+		t.Error("Write() succeeded on symlink dir, want error")
+	}
+	if err := c.Remove("alice"); err == nil {
+		t.Error("Remove() succeeded on symlink dir, want error")
 	}
 }

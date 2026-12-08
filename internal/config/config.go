@@ -102,6 +102,12 @@ func Add(path string, m Mapping) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return false, err
 	}
+	unlock, err := lockConfig(path)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
@@ -119,12 +125,21 @@ func Add(path string, m Mapping) (bool, error) {
 		data = append(data, '\n')
 	}
 	data = append(data, m.String()+"\n"...)
-	return true, writePreservingMode(path, data)
+	return true, writePreservingMeta(path, data)
 }
 
 // Remove deletes every line matching m from the file at path, preserving
 // comments and other lines. It returns false if no matching line was found.
 func Remove(path string, m Mapping) (bool, error) {
+	if _, err := os.Stat(path); err != nil {
+		return false, err
+	}
+	unlock, err := lockConfig(path)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false, err
@@ -147,13 +162,19 @@ func Remove(path string, m Mapping) (bool, error) {
 	if !removed {
 		return false, nil
 	}
-	return true, writePreservingMode(path, out.Bytes())
+	return true, writePreservingMeta(path, out.Bytes())
 }
 
-func writePreservingMode(path string, data []byte) error {
+func writePreservingMeta(path string, data []byte) error {
 	perm := os.FileMode(0o644)
+	uid, gid := -1, -1
+	var chown atomicfile.ChownFunc
 	if fi, err := os.Stat(path); err == nil {
 		perm = fi.Mode().Perm()
+		uid, gid = fileOwner(fi)
+		if uid >= 0 && gid >= 0 {
+			chown = (*os.File).Chown
+		}
 	}
-	return atomicfile.Write(path, data, perm, -1, -1, nil)
+	return atomicfile.Write(path, data, perm, uid, gid, chown)
 }
