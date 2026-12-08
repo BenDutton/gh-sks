@@ -591,3 +591,36 @@ func TestRunReloadsSettingsBeforeCommit(t *testing.T) {
 		t.Errorf("alice = %q, want keys kept under the new max_stale = off", got)
 	}
 }
+
+// Problems with the settings read that a sync commits under are logged,
+// once, even when the file breaks while keys are being fetched.
+func TestRunLogsSettingsProblemsOnce(t *testing.T) {
+	for _, before := range []string{"max_stale = 1d\n", "max_stale = soon\n"} {
+		opts, _ := setup(t, "alice octocat\n")
+		opts.CacheLockPath = filepath.Join(filepath.Dir(opts.LockPath), "cache.lock")
+		opts.SettingsPath = filepath.Join(t.TempDir(), "gh-sks.conf")
+		if err := os.WriteFile(opts.SettingsPath, []byte(before), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		log, records := newRecorder()
+		opts.Logger = log
+		opts.Fetcher = fetchFunc(func(context.Context, string) ([]string, error) {
+			if err := os.WriteFile(opts.SettingsPath, []byte("max_stale = soon\n"), 0o644); err != nil {
+				t.Error(err)
+			}
+			return []string{"ssh-ed25519 A"}, nil
+		})
+		if err := Run(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, r := range records() {
+			if r.Level == slog.LevelWarn && strings.Contains(r.Message, "invalid max_stale") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("settings %q then invalid: %d warnings, want 1", before, n)
+		}
+	}
+}

@@ -102,7 +102,14 @@ func Run(ctx context.Context, opts Options) error {
 	for _, line := range cfg.Malformed {
 		log.Warn("Skipping malformed config line", "line", line)
 	}
-	settings := loadSettings(opts.SettingsPath, log)
+	// When the settings are reloaded before committing, report problems
+	// from that read, which is the one applied, so each is logged once.
+	reload := !opts.DryRun && opts.CacheLockPath != ""
+	var settingsLog *slog.Logger
+	if !reload {
+		settingsLog = log
+	}
+	settings := loadSettings(opts.SettingsPath, settingsLog)
 	if len(cfg.Mappings) == 0 {
 		log.Info("No mappings configured", "config", opts.ConfigPath)
 	}
@@ -113,7 +120,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency, opts.now)
 
-	if !opts.DryRun && opts.CacheLockPath != "" {
+	if reload {
 		unlock, err := waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
 		if err != nil {
 			return err
@@ -132,7 +139,7 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		// Resolve max_stale from the same, current files.
 		cfg = latest
-		settings = loadSettings(opts.SettingsPath, nil)
+		settings = loadSettings(opts.SettingsPath, log)
 		active, expiry = activeMappings(latest.Mappings, now, nil)
 		active = slices.DeleteFunc(active, func(m config.Mapping) bool {
 			_, ok := results[m.GitHubUser]
