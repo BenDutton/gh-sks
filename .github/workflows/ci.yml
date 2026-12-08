@@ -49,8 +49,13 @@ jobs:
           printf '%s\n' \
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey github:octocat" \
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExpired github:temp expires=2000-01-01T00:00:00Z" \
+            'from="10.8.0.0/16,203.0.113.7,2001:db8::/32" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVpnKey github:contractor' \
+            'from="bastion.example.com" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDnsKey github:dns' \
             | sudo tee /var/lib/gh-sks/keys/testuser >/dev/null
           sudo chown -R gh-sks:gh-sks /var/lib/gh-sks
           got="$(sudo -u gh-sks /usr/local/bin/gh-sks keys testuser)"
-          test "$got" = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey github:octocat"
+          want="$(printf '%s\n' \
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey github:octocat" \
+            'from="10.8.0.0/16,203.0.113.7,2001:db8::/32" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVpnKey github:contractor')"
+          test "$got" = "$want"
           test -z "$(sudo -u gh-sks /usr/local/bin/gh-sks keys nonexistent)"

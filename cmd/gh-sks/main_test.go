@@ -192,9 +192,98 @@ func TestListShowsExpiry(t *testing.T) {
 	if err := a.list(nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"EXPIRES", "never", "2025-06-30T15:00:00Z (expired)", "2025-07-01T00:00:00Z\n"} {
+	for _, want := range []string{"EXPIRES", "never", "2025-06-30T15:00:00Z (expired)", "2025-07-01T00:00:00Z            any\n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("list output missing %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestAddArgsFrom(t *testing.T) {
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	a := &app{clock: func() time.Time { return now }}
+	exp := time.Date(2025, 7, 1, 0, 0, 0, 0, time.UTC)
+	for _, args := range [][]string{
+		{"deploy", "contractor", "--from", "203.0.113.7,10.8.0.0/16", "--expires", "2025-07-01T00:00:00Z"},
+		{"--from=10.8.0.0/16,203.0.113.7/32", "deploy", "contractor", "--expires=2025-07-01T00:00:00Z"},
+		{"deploy", "--expires", "2025-07-01T00:00:00Z", "contractor", "-from", "10.8.0.0/16,203.0.113.7"},
+	} {
+		m, err := a.addArgs(args)
+		if err != nil || m.String() != "deploy contractor expires=2025-07-01T00:00:00Z from=10.8.0.0/16,203.0.113.7" || !m.Expires.Equal(exp) {
+			t.Errorf("addArgs(%q) = %+v, %v", args, m, err)
+		}
+	}
+	if m, err := a.addArgs([]string{"deploy", "contractor", "--from", "2001:db8::/32"}); err != nil || m.From != "2001:db8::/32" || !m.Expires.IsZero() {
+		t.Errorf("addArgs IPv6 = %+v, %v", m, err)
+	}
+	if m, err := a.addArgs([]string{"deploy", "contractor"}); err != nil || m.From != "" {
+		t.Errorf("addArgs without from = %+v, %v", m, err)
+	}
+	for _, args := range [][]string{
+		{"deploy", "contractor", "--from"},
+		{"deploy", "contractor", "--from", ""},
+		{"deploy", "contractor", "--from="},
+		{"deploy", "contractor", "--from", "bastion.example.com"},
+		{"deploy", "contractor", "--from", "10.8.*"},
+		{"deploy", "contractor", "--from", "!10.8.0.0/16"},
+		{"deploy", "contractor", "--from", "10.8.0.1/16"},
+		{"deploy", "contractor", "--from", "10.8.0.0/16", "--from", "203.0.113.7"},
+		{"deploy", "--from", "10.8.0.0/16"},
+		{"deploy", "contractor", "---from", "10.8.0.0/16"},
+	} {
+		var ue usageError
+		if _, err := a.addArgs(args); !errors.As(err, &ue) {
+			t.Errorf("addArgs(%q) err = %v, want usage error", args, err)
+		}
+	}
+}
+
+func TestListShowsFrom(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	if err := os.WriteFile(cfg, []byte("alice octocat\ndeploy contractor expires=2025-07-01T00:00:00Z from=10.8.0.0/16,203.0.113.7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC) },
+	}
+	if err := a.list(nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"FROM", "never                 any\n", "2025-07-01T00:00:00Z  10.8.0.0/16,203.0.113.7\n"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("list output missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestKeysPrintsFromOption(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cached := "ssh-ed25519 PERM github:octocat\n" +
+		`from="10.8.0.0/16,203.0.113.7" ssh-ed25519 VPN github:contractor expires=2025-07-01T00:00:00Z` + "\n" +
+		`from="2001:db8::/32" ssh-ed25519 V6 github:ops` + "\n"
+	if err := os.WriteFile(filepath.Join(cacheDir, "deploy"), []byte(cached), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: filepath.Join(dir, "missing"), CacheDir: cacheDir},
+		stdout: &out,
+		stderr: &errBuf,
+		log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC) },
+	}
+	if err := a.keys([]string{"deploy"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != cached {
+		t.Errorf("keys = %q, want %q", out.String(), cached)
 	}
 }

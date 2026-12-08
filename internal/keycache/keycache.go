@@ -19,52 +19,92 @@ import (
 // ownerPrefix tags each cached key with the GitHub user it came from.
 const ownerPrefix = "github:"
 
-// Line formats a cached key line: "<key> github:<user> [expires=<RFC 3339>]".
-// The trailing fields form the key's comment, so sshd ignores them.
-func Line(key, githubUser string, expires time.Time) string {
-	s := key + " " + ownerPrefix + githubUser
-	if !expires.IsZero() {
-		s += " " + config.ExpiresPrefix + config.FormatExpiry(expires)
+// fromOption is the OpenSSH key option that limits a key to source addresses.
+const fromOption = "from="
+
+// Entry is one cached key and the grant that authorizes it.
+type Entry struct {
+	Key        string    // the bare public key, e.g. "ssh-ed25519 AAAA..."
+	GitHubUser string    // the GitHub user the key came from
+	Expires    time.Time // zero when the grant does not expire
+	From       string    // canonical source address list; empty for any address
+}
+
+// String formats e as a cached key line:
+// "[from="<addresses>"] <key> github:<user> [expires=<RFC 3339>]".
+//
+// The source restriction is written as a leading OpenSSH key option, so
+// sshd enforces it on the line exactly as cached, including by older
+// gh-sks versions that serve the cache without understanding it. The
+// trailing fields form the key's comment, so sshd ignores them.
+func (e Entry) String() string {
+	s := e.Key + " " + ownerPrefix + e.GitHubUser
+	if e.From != "" {
+		s = fromOption + `"` + e.From + `" ` + s
+	}
+	if !e.Expires.IsZero() {
+		s += " " + config.ExpiresPrefix + config.FormatExpiry(e.Expires)
 	}
 	return s
 }
 
-// ParseLine splits a cached key line produced by Line. ok is false when the
-// line carries no owner tag. err is non-nil when it carries an expiration
-// that cannot be parsed.
-func ParseLine(line string) (key, githubUser string, expires time.Time, ok bool, err error) {
+// Line formats a cached key line without a source address restriction.
+func Line(key, githubUser string, expires time.Time) string {
+	return Entry{Key: key, GitHubUser: githubUser, Expires: expires}.String()
+}
+
+// ParseLine splits a cached key line produced by Entry.String. ok is false
+// when the line carries no owner tag. err is non-nil when it carries an
+// expiration or source address restriction that cannot be parsed.
+func ParseLine(line string) (e Entry, ok bool, err error) {
 	fields := strings.Fields(line)
-	n := len(fields)
+	start, n := 0, len(fields)
 	if n > 0 {
+		if v, found := strings.CutPrefix(fields[0], fromOption); found {
+			inner, opened := strings.CutPrefix(v, `"`)
+			inner, closed := strings.CutSuffix(inner, `"`)
+			if !opened || !closed {
+				return Entry{}, false, fmt.Errorf("malformed from= option %q", fields[0])
+			}
+			if e.From, err = config.ParseFrom(inner); err != nil {
+				return Entry{}, false, err
+			}
+			start = 1
+		}
+	}
+	if n > start {
 		if v, found := strings.CutPrefix(fields[n-1], config.ExpiresPrefix); found {
-			if expires, err = config.ParseExpiry(v); err != nil {
-				return "", "", time.Time{}, false, err
+			if e.Expires, err = config.ParseExpiry(v); err != nil {
+				return Entry{}, false, err
 			}
 			n--
 		}
 	}
-	if n < 3 {
-		return "", "", expires, false, nil
+	if n-start < 3 {
+		return e, false, nil
 	}
 	user, found := strings.CutPrefix(fields[n-1], ownerPrefix)
 	if !found || user == "" {
-		return "", "", expires, false, nil
+		return e, false, nil
 	}
-	return strings.Join(fields[:n-1], " "), strings.ToLower(user), expires, true, nil
+	e.Key = strings.Join(fields[start:n-1], " ")
+	e.GitHubUser = strings.ToLower(user)
+	return e, true, nil
 }
 
 // Active returns the lines of cached data that still authorize logins at
-// now. Lines whose expiration has passed, or cannot be parsed, are dropped,
-// so expiry is enforced at login without contacting GitHub or waiting for
-// the next sync.
+// now. Lines whose expiration has passed, or whose expiration or source
+// address restriction cannot be parsed, are dropped, so expiry is enforced
+// at login without contacting GitHub or waiting for the next sync and a
+// damaged restriction never turns into unrestricted access.
 func Active(data []byte, now time.Time) []byte {
 	var out []byte
 	for _, line := range strings.SplitAfter(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		_, _, expires, _, err := ParseLine(line)
-		if err != nil || (!expires.IsZero() && !now.Before(expires)) {
+		e, _, err := ParseLine(line)
+		if err != nil || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
 			continue
 		}
 		out = append(out, line...)

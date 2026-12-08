@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -265,4 +266,91 @@ func (c countingFetcher) Keys(ctx context.Context, user string) ([]string, error
 	c.n[user]++
 	c.mu.Unlock()
 	return c.fakeFetcher.Keys(ctx, user)
+}
+
+func TestRunSourceRestrictions(t *testing.T) {
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	opts, cache := setup(t, "alice octocat from=10.8.0.0/16,203.0.113.7\n"+
+		"alice defunkt\n"+ // unrestricted mapping for the same Linux user
+		"bob octocat from=2001:db8::/32 expires=2025-07-01T00:00:00Z\n"+
+		"carol octocat from=10.8.0.0/16\n"+
+		"carol shared\n"+ // shares octocat's key, unrestricted: conflict
+		"dave temp from=10.8.0.0/16 expires=2025-07-01T00:00:00Z\n"+
+		"dave temp from=10.8.0.0/16 expires=2025-08-01T00:00:00Z\n"+ // same restriction: latest expiry wins
+		"erin temp from=10.8.0.0/16\n"+
+		"erin temp from=10.9.0.0/16\n"+ // same pair, different restriction: conflict
+		"frank octocat from=10.8.0.0/16\n"+
+		"frank twin from=10.8.0.0/16\n"+ // same key, same restriction: fine
+		"grace octocat from=10.8.0.0/16 expires=2025-06-30T15:00:00Z\n"+ // expired, so no conflict
+		"grace shared\n"+
+		"heidi defunkt from=bastion.example.com\n") // invalid: skipped
+	opts.Now = func() time.Time { return now }
+	var logs strings.Builder
+	opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	opts.Fetcher = fakeFetcher{
+		"octocat": []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto"},
+		"shared":  []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto comment", "ssh-rsa OWN"},
+		"twin":    []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto"},
+		"defunkt": []string{"ssh-rsa DEF"},
+		"temp":    []string{"ssh-ed25519 TEMP"},
+	}
+
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	for user, want := range map[string]string{
+		"alice": `from="10.8.0.0/16,203.0.113.7" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:octocat` + "\n" +
+			"ssh-rsa DEF github:defunkt\n",
+		"bob": `from="2001:db8::/32" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:octocat expires=2025-07-01T00:00:00Z` + "\n",
+		// The shared key is dropped entirely; shared's other key stays.
+		"carol": "ssh-rsa OWN github:shared\n",
+		"dave":  `from="10.8.0.0/16" ssh-ed25519 TEMP github:temp expires=2025-08-01T00:00:00Z` + "\n",
+		"erin":  "",
+		"frank": `from="10.8.0.0/16" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:octocat` + "\n" +
+			`from="10.8.0.0/16" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:twin` + "\n",
+		"grace": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto comment github:shared\nssh-rsa OWN github:shared\n",
+		"heidi": "",
+	} {
+		if got := read(t, cache, user); got != want {
+			t.Errorf("%s = %q, want %q", user, got, want)
+		}
+	}
+	for _, want := range []string{
+		"Not serving key granted with different source address restrictions",
+		"linux_user=carol",
+		`github_users=octocat,shared`,
+		`from="10.8.0.0/16 | any"`,
+		"linux_user=erin",
+		"key=\"ssh-ed25519 SHA256:",
+		"bastion.example.com",
+		"hostnames are not supported",
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs missing %q:\n%s", want, logs.String())
+		}
+	}
+}
+
+func TestRunSourceRestrictionAppliesDuringOutage(t *testing.T) {
+	// alice's restriction changed since the last sync and GitHub is down.
+	opts, cache := setup(t, "alice flaky from=203.0.113.7\nbob flaky\n")
+	for user, keys := range map[string][]string{
+		"alice": {`from="10.8.0.0/16" ssh-rsa FLAKY github:flaky`},
+		"bob":   {`from="10.8.0.0/16" ssh-rsa FLAKY github:flaky`},
+	} {
+		if _, err := cache.Write(user, keys); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts.Fetcher = fakeFetcher{"flaky": errors.New("github unreachable")}
+
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+	if got, want := read(t, cache, "alice"), `from="203.0.113.7" ssh-rsa FLAKY github:flaky`+"\n"; got != want {
+		t.Errorf("alice = %q, want %q (re-tagged with current restriction)", got, want)
+	}
+	if got, want := read(t, cache, "bob"), "ssh-rsa FLAKY github:flaky\n"; got != want {
+		t.Errorf("bob = %q, want %q (restriction removed)", got, want)
+	}
 }

@@ -78,16 +78,75 @@ func TestLineRoundTrip(t *testing.T) {
 		if got := Line("ssh-ed25519 AAAA", "octocat", tc.expires); got != tc.line {
 			t.Errorf("Line = %q, want %q", got, tc.line)
 		}
-		key, user, expires, ok, err := ParseLine(tc.line)
-		if err != nil || !ok || key != "ssh-ed25519 AAAA" || user != "octocat" || !expires.Equal(tc.expires) {
-			t.Errorf("ParseLine(%q) = %q, %q, %v, %v, %v", tc.line, key, user, expires, ok, err)
+		e, ok, err := ParseLine(tc.line)
+		if err != nil || !ok || e.Key != "ssh-ed25519 AAAA" || e.GitHubUser != "octocat" || !e.Expires.Equal(tc.expires) || e.From != "" {
+			t.Errorf("ParseLine(%q) = %+v, %v, %v", tc.line, e, ok, err)
 		}
 	}
-	if _, _, _, ok, err := ParseLine("ssh-ed25519 AAAA"); ok || err != nil {
+	if _, ok, err := ParseLine("ssh-ed25519 AAAA"); ok || err != nil {
 		t.Errorf("ParseLine(untagged) ok=%v err=%v", ok, err)
 	}
-	if _, _, _, _, err := ParseLine("ssh-ed25519 AAAA github:x expires=junk"); err == nil {
+	if _, _, err := ParseLine("ssh-ed25519 AAAA github:x expires=junk"); err == nil {
 		t.Error("ParseLine accepted malformed expiration")
+	}
+}
+
+func TestEntryWithFromRoundTrip(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		entry Entry
+		line  string
+	}{
+		{
+			Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", From: "10.8.0.0/16,203.0.113.7"},
+			`from="10.8.0.0/16,203.0.113.7" ssh-ed25519 AAAA github:octocat`,
+		},
+		{
+			Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", Expires: exp, From: "2001:db8::/32"},
+			`from="2001:db8::/32" ssh-ed25519 AAAA github:octocat expires=2025-06-30T15:00:00Z`,
+		},
+	} {
+		if got := tc.entry.String(); got != tc.line {
+			t.Errorf("String = %q, want %q", got, tc.line)
+		}
+		e, ok, err := ParseLine(tc.line)
+		if err != nil || !ok || e.Key != tc.entry.Key || e.GitHubUser != tc.entry.GitHubUser || !e.Expires.Equal(tc.entry.Expires) || e.From != tc.entry.From {
+			t.Errorf("ParseLine(%q) = %+v, %v, %v", tc.line, e, ok, err)
+		}
+	}
+	for _, bad := range []string{
+		`from="host.example.com" ssh-ed25519 AAAA github:x`,
+		`from="10.0.0.1/8" ssh-ed25519 AAAA github:x`,
+		`from=10.0.0.0/8 ssh-ed25519 AAAA github:x`,
+		`from="10.0.0.0/8 ssh-ed25519 AAAA github:x`,
+		`from="" ssh-ed25519 AAAA github:x`,
+		`from="*" ssh-ed25519 AAAA github:x`,
+	} {
+		if _, _, err := ParseLine(bad); err == nil {
+			t.Errorf("ParseLine(%q) accepted malformed from= option", bad)
+		}
+	}
+	// A restricted line without an owner tag is still recognized as invalid
+	// or untagged, never as a different key.
+	if e, ok, err := ParseLine(`from="10.0.0.0/8" ssh-ed25519 AAAA`); ok || err != nil || e.From != "10.0.0.0/8" {
+		t.Errorf("ParseLine(untagged restricted) = %+v, %v, %v", e, ok, err)
+	}
+}
+
+func TestActiveKeepsFromAndDropsDamagedOnes(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	data := []byte(`from="10.8.0.0/16" ssh-ed25519 VPN github:alice` + "\n" +
+		`from="10.8.0.0/16" ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z` + "\n" +
+		`from="bastion.example.com" ssh-ed25519 DNS github:carol` + "\n" +
+		`from="10.8.0.0/16 ssh-ed25519 BROKEN github:dave` + "\n")
+	want := `from="10.8.0.0/16" ssh-ed25519 VPN github:alice` + "\n" +
+		`from="10.8.0.0/16" ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z` + "\n"
+	if got := string(Active(data, exp.Add(-time.Second))); got != want {
+		t.Errorf("Active(before) = %q, want %q", got, want)
+	}
+	want = `from="10.8.0.0/16" ssh-ed25519 VPN github:alice` + "\n"
+	if got := string(Active(data, exp)); got != want {
+		t.Errorf("Active(at expiry) = %q, want %q", got, want)
 	}
 }
 
