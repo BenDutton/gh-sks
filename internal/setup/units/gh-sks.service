@@ -1,0 +1,34 @@
+[Unit]
+Description=GitHub SSH Key Sync (gh-sks)
+Documentation=https://github.com/BenDutton/gh-sks
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=gh-sks
+Group=gh-sks
+ExecStart=/usr/local/bin/gh-sks sync
+StateDirectory=gh-sks
+StateDirectoryMode=0755
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

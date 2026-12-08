@@ -1,0 +1,82 @@
+// Package github fetches users' public SSH keys from github.com/<user>.keys.
+package github
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// DefaultBaseURL is the host serving /<user>.keys.
+const DefaultBaseURL = "https://github.com"
+
+// ErrNotFound means GitHub confirmed the user does not exist (HTTP 404).
+// Any other error returned by Keys should be treated as transient.
+var ErrNotFound = errors.New("github user not found")
+
+const maxBodyBytes = 1 << 20
+
+// Client fetches public keys.
+type Client struct {
+	BaseURL   string
+	HTTP      *http.Client
+	UserAgent string
+}
+
+// New returns a Client with sensible defaults.
+func New(userAgent string) *Client {
+	return &Client{
+		BaseURL:   DefaultBaseURL,
+		HTTP:      &http.Client{Timeout: 10 * time.Second},
+		UserAgent: userAgent,
+	}
+}
+
+// URL returns the keys URL for user.
+func (c *Client) URL(user string) string {
+	return strings.TrimRight(c.BaseURL, "/") + "/" + url.PathEscape(user) + ".keys"
+}
+
+// Keys returns the user's public keys. An empty, nil-error result means
+// GitHub confirmed the user has no keys.
+func (c *Client) Keys(ctx context.Context, user string) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL(user), nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return nil, ErrNotFound
+	default:
+		return nil, fmt.Errorf("unexpected HTTP status %s", resp.Status)
+	}
+
+	var keys []string
+	sc := bufio.NewScanner(io.LimitReader(resp.Body, maxBodyBytes))
+	sc.Buffer(make([]byte, 64*1024), maxBodyBytes)
+	for sc.Scan() {
+		if k := strings.TrimSpace(sc.Text()); k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
