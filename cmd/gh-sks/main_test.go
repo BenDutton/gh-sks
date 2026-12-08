@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -196,5 +197,27 @@ func TestListShowsExpiry(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("list output missing %q:\n%s", want, out.String())
 		}
+	}
+}
+
+// 'remove' must only claim the config is missing when it is; a missing
+// state directory (and so cache lock) must be reported as itself.
+func TestRemoveReportsMissingStateDirNotConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "github_authorized_users")
+	if err := os.WriteFile(cfg, []byte("alice octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(dir, "missing-state", "cache.lock")
+	_, lockErr := os.Open(lock)
+	if isNotExistAt(fmt.Errorf("opening lock file: %w", lockErr), cfg) {
+		t.Error("missing lock dir reported as missing config")
+	}
+	_, cfgErr := os.Stat(filepath.Join(dir, "missing"))
+	if !isNotExistAt(cfgErr, filepath.Join(dir, "missing")) {
+		t.Error("missing config not recognised")
+	}
+	if isNotExistAt(errors.New("other"), cfg) {
+		t.Error("unrelated error recognised as missing config")
 	}
 }

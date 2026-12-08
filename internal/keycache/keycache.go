@@ -5,6 +5,7 @@ package keycache
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -15,6 +16,10 @@ import (
 	"github.com/BenDutton/gh-sks/internal/atomicfile"
 	"github.com/BenDutton/gh-sks/internal/config"
 )
+
+// ErrNotRegular means a cache entry is a symlink or other non-regular file.
+// Such entries are never read through; Write replaces them.
+var ErrNotRegular = errors.New("not a regular file")
 
 // ownerPrefix tags each cached key with the GitHub user it came from.
 const ownerPrefix = "github:"
@@ -105,11 +110,15 @@ func (c Cache) Read(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(p)
+	f, err := openEntry(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
-	return b, err
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // Render formats keys as authorized_keys content.
@@ -132,10 +141,13 @@ func (c Cache) Write(name string, keys []string) (bool, error) {
 	}
 	want := Render(keys)
 	have, err := c.Read(name)
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrNotRegular):
+		// Replace or remove the bogus entry below. Neither the rename nor
+		// the unlink follows it.
+	case err != nil:
 		return false, err
-	}
-	if string(have) == string(want) {
+	case string(have) == string(want):
 		return false, nil
 	}
 	if len(want) == 0 {
