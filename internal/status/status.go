@@ -128,15 +128,15 @@ func Check(ctx context.Context, opts Options) *Report {
 	}
 
 	r := &Report{Now: opts.Now(), StateFile: opts.Paths.StateFile}
-	mappings := r.checkConfig(opts)
 
-	// Sync rewrites the caches and then the state file while holding the
-	// sync lock exclusively. Hold it shared while reading both so they
-	// describe the same run.
-	release, consistent := sharedSyncLock(ctx, opts.Paths.LockFile, opts.LockWait)
+	// Sync and 'gh-sks remove' change the config, caches and state file
+	// while holding these locks exclusively. Hold them shared while reading
+	// all three so they describe one consistent point in time.
+	release, consistent := sharedLocks(ctx, opts.LockWait, opts.Paths.LockFile, opts.Paths.CacheLock)
 	if !consistent {
-		r.unchecked("A sync was still running after %s; cached key counts were not compared with the last fetch", opts.LockWait)
+		r.unchecked("A sync or removal was still running after %s; cached key counts were not compared with the last fetch", opts.LockWait)
 	}
+	mappings := r.checkConfig(opts)
 	st := r.checkState(opts)
 	r.checkMappings(opts, mappings, st, consistent)
 	release()

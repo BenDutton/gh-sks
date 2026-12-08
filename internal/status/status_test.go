@@ -522,7 +522,7 @@ func TestStatusSkipsKeyComparisonDuringLongSync(t *testing.T) {
 	if !r.Healthy() {
 		t.Errorf("mid-sync snapshot reported as problems: %q", r.Problems)
 	}
-	if len(r.Unchecked) != 1 || !strings.Contains(r.Unchecked[0], "A sync was still running") {
+	if len(r.Unchecked) != 1 || !strings.Contains(r.Unchecked[0], "A sync or removal was still running") {
 		t.Errorf("Unchecked = %q, want a sync-in-progress note", r.Unchecked)
 	}
 	if m := findMapping(t, r, "octocat"); m.Status != "ok" || m.CachedKeys != 1 {
@@ -540,4 +540,50 @@ func TestStatusWithoutLockFile(t *testing.T) {
 		t.Error("status created the sync lock file")
 	}
 	assertProblem(t, r, "only 1 of 2 key(s)")
+}
+
+// 'gh-sks remove' holds only the cache lock while it edits the config and
+// deletes cached keys; status must wait for it too.
+func TestStatusWaitsForRemove(t *testing.T) {
+	f := partialFixture(t)
+	f.opts.Paths.CacheLock = filepath.Join(t.TempDir(), "cache.lock")
+	f.opts.LockWait = 5 * time.Second
+	release := holdSyncLock(t, f.opts.Paths.CacheLock)
+	time.AfterFunc(200*time.Millisecond, func() {
+		// The removal drops the mapping and its cached keys, then unlocks.
+		write(t, f.opts.Paths.ConfigFile, "")
+		_ = os.Remove(filepath.Join(f.opts.Paths.CacheDir, "alice"))
+		release()
+	})
+
+	r := Check(context.Background(), f.opts)
+	if len(r.Mappings) != 0 || len(r.Unchecked) != 0 {
+		t.Errorf("mappings = %+v, unchecked = %q; want the post-removal view", r.Mappings, r.Unchecked)
+	}
+	for _, p := range r.Problems {
+		if strings.Contains(p, "cached") {
+			t.Errorf("reported a removal in progress as a cache problem: %q", p)
+		}
+	}
+}
+
+func TestSharedLocksIgnoreFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sync.lock")
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		release, ok := sharedLocks(context.Background(), time.Second, path)
+		release()
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Error("FIFO lock path treated as a running sync")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("opening a FIFO lock path blocked")
+	}
 }

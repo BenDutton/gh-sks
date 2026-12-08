@@ -27,6 +27,19 @@ jobs:
       - name: Test
         run: go test -race ./...
 
+      # Tests that switch credentials skip unless run as root. Run them from
+      # both a cgo build and a static one (as released), since Go applies
+      # setresuid/setgroups to all threads differently in each.
+      - name: Privileged tests
+        run: |
+          for cgo in 1 0; do
+            CGO_ENABLED=$cgo go test -c -o /tmp/gh-sks-main.test ./cmd/gh-sks
+            out="$(sudo /tmp/gh-sks-main.test -test.run 'AsUser' -test.v -test.count=1)"
+            echo "CGO_ENABLED=$cgo"; echo "$out"
+            grep -q -- '--- PASS: TestAsUserDropsAndRestoresRoot' <<<"$out"
+            grep -q -- '--- PASS: TestAsUserRestoresOriginalGroup' <<<"$out"
+          done
+
       - name: Build linux binaries
         run: |
           for arch in amd64 arm64; do
@@ -54,3 +67,29 @@ jobs:
           got="$(sudo -u gh-sks /usr/local/bin/gh-sks keys testuser)"
           test "$got" = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey github:octocat"
           test -z "$(sudo -u gh-sks /usr/local/bin/gh-sks keys nonexistent)"
+
+          # 'remove' revokes cached keys immediately, with no network, as the
+          # service account, and keeps other mappings' keys.
+          sudo mkdir -p /etc/gh-sks
+          printf '%s\n' "testuser octocat" "testuser defunkt" \
+            | sudo tee /etc/gh-sks/github_authorized_users >/dev/null
+          printf '%s\n' \
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:octocat" \
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDefunkt github:defunkt" \
+            | sudo tee /var/lib/gh-sks/keys/testuser >/dev/null
+          sudo chown -R gh-sks:gh-sks /var/lib/gh-sks
+          sudo unshare --net /usr/local/bin/gh-sks remove testuser octocat
+          got="$(sudo -u gh-sks /usr/local/bin/gh-sks keys testuser)"
+          test "$got" = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDefunkt github:defunkt"
+          if sudo grep -q octocat /etc/gh-sks/github_authorized_users; then exit 1; fi
+          test "$(sudo stat -c %U /var/lib/gh-sks/keys/testuser)" = gh-sks
+          test "$(sudo stat -c %U /var/lib/gh-sks/cache.lock)" = gh-sks
+
+          # A symlink planted by the service account is dropped, never
+          # read through or written to.
+          before="$(sudo sha256sum /etc/shadow)"
+          sudo -u gh-sks ln -sfn /etc/shadow /var/lib/gh-sks/keys/testuser
+          sudo /usr/local/bin/gh-sks remove testuser defunkt
+          test ! -e /var/lib/gh-sks/keys/testuser
+          test ! -L /var/lib/gh-sks/keys/testuser
+          test "$(sudo sha256sum /etc/shadow)" = "$before"
