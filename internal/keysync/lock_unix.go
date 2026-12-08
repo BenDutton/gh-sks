@@ -16,9 +16,11 @@ const lockPollInterval = 20 * time.Millisecond
 
 // openLockFile opens (creating if needed) a lock file. It is opened read-only
 // with O_NOFOLLOW so a lock file created by root stays usable by the service
-// user and cannot be redirected via a symlink.
+// user and cannot be redirected via a symlink. O_NONBLOCK keeps a FIFO
+// planted at path from blocking the open, so the regular-file check below
+// can reject it; it does not affect flock.
 func openLockFile(path string, uid, gid int) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY|syscall.O_NOFOLLOW, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("opening lock file: %w", err)
 	}
