@@ -574,9 +574,9 @@ func sshdPath() string {
 	return "/usr/sbin/sshd"
 }
 
-// reloadSSHD reloads whichever sshd unit is running. Socket-activated sshd
-// reads its config per connection and needs no reload. It returns false only
-// when an active sshd unit fails to reload.
+// reloadSSHD reloads whichever sshd unit is running. It returns true only when
+// an active sshd service was reloaded or a socket-activated sshd unit is
+// confirmed active (which reads sshd_config per connection).
 func (in *Installer) reloadSSHD(ctx context.Context) bool {
 	for _, unit := range []string{"ssh.service", "sshd.service"} {
 		if in.Run(ctx, "systemctl", "is-active", "--quiet", unit) != nil {
@@ -589,8 +589,14 @@ func (in *Installer) reloadSSHD(ctx context.Context) bool {
 		in.Log.Info("Reloaded sshd", "unit", unit)
 		return true
 	}
-	in.Log.Info("No running sshd service found; new connections will use the updated config")
-	return true
+	for _, unit := range []string{"ssh.socket", "sshd.socket"} {
+		if in.Run(ctx, "systemctl", "is-active", "--quiet", unit) == nil {
+			in.Log.Info("Socket-activated sshd active; new connections will use the updated config", "unit", unit)
+			return true
+		}
+	}
+	in.Log.Warn("No active ssh/sshd service or socket unit found; reload sshd manually")
+	return false
 }
 
 // Uninstall removes everything Install created, plus legacy managed blocks.
@@ -620,7 +626,11 @@ func (in *Installer) Uninstall(ctx context.Context) error {
 	_ = in.Run(ctx, "systemctl", "daemon-reload")
 	in.Log.Info("Removed systemd units")
 
-	collect(in.stripLegacy())
+	if err := in.stripLegacy(); err != nil {
+		collect(err)
+		in.Log.Warn("Keeping binary and config so you can retry 'gh-sks uninstall' after resolving legacy cleanup errors")
+		return errors.Join(errs...)
+	}
 
 	for _, dir := range []string{p.StateDir, p.ConfigDir} {
 		if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {

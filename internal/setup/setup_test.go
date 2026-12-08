@@ -360,10 +360,22 @@ func TestUninstallFailsSafelyWhenLegacyLockHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	binPath := filepath.Join(root, "bin", "gh-sks")
+	cfgDir := filepath.Join(root, "etc", "gh-sks")
+	if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binPath, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	in := &Installer{
 		Paths: Paths{
-			Binary:     filepath.Join(root, "bin", "gh-sks"),
-			ConfigDir:  filepath.Join(root, "etc", "gh-sks"),
+			Binary:     binPath,
+			ConfigDir:  cfgDir,
 			StateDir:   filepath.Join(root, "var", "lib", "gh-sks"),
 			SystemdDir: filepath.Join(root, "etc", "systemd", "system"),
 			SSHDDropIn: filepath.Join(root, "etc", "ssh", "sshd_config.d", "10-gh-sks.conf"),
@@ -378,5 +390,34 @@ func TestUninstallFailsSafelyWhenLegacyLockHeld(t *testing.T) {
 	}
 	if _, statErr := os.Stat(lockPath); statErr != nil {
 		t.Errorf("LegacyLock was removed while held during Uninstall: %v", statErr)
+	}
+	if _, statErr := os.Stat(binPath); statErr != nil {
+		t.Errorf("Binary was removed despite legacy cleanup failure: %v", statErr)
+	}
+	if _, statErr := os.Stat(cfgDir); statErr != nil {
+		t.Errorf("ConfigDir was removed despite legacy cleanup failure: %v", statErr)
+	}
+}
+
+func TestReloadSSHD(t *testing.T) {
+	newInst := func(activeUnit string) *Installer {
+		return &Installer{
+			Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Run: func(_ context.Context, _ string, args ...string) error {
+				if len(args) >= 3 && args[0] == "is-active" && args[2] == activeUnit {
+					return nil
+				}
+				if len(args) >= 2 && args[0] == "reload" && args[1] == activeUnit {
+					return nil
+				}
+				return errors.New("inactive")
+			},
+		}
+	}
+	if !newInst("ssh.socket").reloadSSHD(context.Background()) {
+		t.Error("reloadSSHD = false when ssh.socket is active, want true")
+	}
+	if newInst("").reloadSSHD(context.Background()) {
+		t.Error("reloadSSHD = true when no sshd service or socket unit is active, want false")
 	}
 }
