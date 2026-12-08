@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -183,6 +184,42 @@ func TestAcquireLockRejectsSymlink(t *testing.T) {
 	if unlock, err := acquireLock(link, -1, -1); err == nil {
 		unlock()
 		t.Fatal("acquireLock succeeded on symlink, want error")
+	}
+}
+
+// A FIFO planted at the lock path must be rejected, not block the open
+// (which would also bypass waitLock's context deadline).
+func TestLocksRejectFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.lock")
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	go func() {
+		unlock, err := acquireLock(path, -1, -1)
+		if err == nil {
+			unlock()
+		}
+		done <- err
+	}()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		unlock, err := waitLock(ctx, path, -1, -1)
+		if err == nil {
+			unlock()
+		}
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("lock on FIFO succeeded, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("opening a FIFO lock path blocked")
+		}
 	}
 }
 
