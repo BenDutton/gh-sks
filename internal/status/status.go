@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/user"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -45,6 +46,9 @@ type Options struct {
 	// CheckBinary reports permission problems that would make sshd refuse
 	// the AuthorizedKeysCommand.
 	CheckBinary func(path string) []string
+	// Uptime returns time elapsed on CLOCK_MONOTONIC, which systemd uses
+	// for the timer's OnBootSec/OnUnitActiveSec deadlines.
+	Uptime func() (time.Duration, error)
 }
 
 // Mapping is the status of one configured mapping.
@@ -104,8 +108,13 @@ func Check(ctx context.Context, opts Options) *Report {
 			return err == nil
 		}
 	}
+	if opts.Uptime == nil {
+		opts.Uptime = monotonicNow
+	}
 	if opts.CheckBinary == nil {
-		opts.CheckBinary = setup.CheckBinaryPermissions
+		opts.CheckBinary = func(path string) []string {
+			return append(setup.CheckBinaryPermissions(path), executableIssues(path)...)
+		}
 	}
 
 	r := &Report{Now: opts.Now(), StateFile: opts.Paths.StateFile}
@@ -254,7 +263,11 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 		if stale && u.Result != syncstate.ResultNotFound {
 			ms.Status += " (stale)"
 			if u.Result == syncstate.ResultOK || u.Result == syncstate.ResultNoKeys {
-				r.problem("%s: keys last fetched %s", label, ago(r.Now, *u.LastSuccess))
+				if u.LastSuccess == nil {
+					r.problem("%s: sync state has no successful fetch time; run 'sudo gh-sks sync'", label)
+				} else {
+					r.problem("%s: keys last fetched %s", label, ago(r.Now, *u.LastSuccess))
+				}
 			}
 		}
 		r.Mappings = append(r.Mappings, ms)
@@ -262,7 +275,7 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 }
 
 func (r *Report) checkTimer(ctx context.Context, opts Options) {
-	props, err := systemdShow(ctx, opts, "gh-sks.timer", "LoadState", "UnitFileState", "ActiveState", "LastTriggerUSec", "NextElapseUSecRealtime")
+	props, err := systemdShow(ctx, opts, "gh-sks.timer", "LoadState", "UnitFileState", "ActiveState", "LastTriggerUSec", "NextElapseUSecRealtime", "NextElapseUSecMonotonic")
 	if err != nil {
 		r.unchecked("Timer: cannot query systemd: %v", err)
 		return
@@ -282,8 +295,8 @@ func (r *Report) checkTimer(ctx context.Context, opts Options) {
 	if v := props["LastTriggerUSec"]; v != "" && v != "n/a" {
 		r.Timer = append(r.Timer, "Last triggered: "+v)
 	}
-	if v := props["NextElapseUSecRealtime"]; v != "" && v != "n/a" {
-		r.Timer = append(r.Timer, "Next run: "+v)
+	if next := nextRun(props, r.Now, opts.Uptime); next != "" {
+		r.Timer = append(r.Timer, "Next run: "+next)
 	}
 
 	svc, err := systemdShow(ctx, opts, "gh-sks.service", "Result")
@@ -470,5 +483,86 @@ func ago(now, t time.Time) string {
 		return fmt.Sprintf("%dh%dm ago", int(d/time.Hour), int(d%time.Hour/time.Minute))
 	default:
 		return fmt.Sprintf("%dd ago", int(d/(24*time.Hour)))
+	}
+}
+
+// executableIssues reports an installed binary that sshd could not run.
+// CheckBinaryPermissions covers ownership and write bits but not this.
+func executableIssues(path string) []string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil // reported by CheckBinaryPermissions
+	}
+	if !fi.Mode().IsRegular() {
+		return []string{fmt.Sprintf("%s is not a regular file; run 'sudo gh-sks install'", path)}
+	}
+	if fi.Mode().Perm()&0o111 == 0 {
+		return []string{fmt.Sprintf("%s is not executable (mode %04o), so sshd cannot run it; run 'sudo chmod 0755 %s'", path, fi.Mode().Perm(), path)}
+	}
+	return nil
+}
+
+// nextRun returns when the timer fires next. The installed timer only uses
+// monotonic deadlines (OnBootSec, OnUnitActiveSec), which systemd reports as
+// time since boot, so those are converted to wall-clock time.
+func nextRun(props map[string]string, now time.Time, uptime func() (time.Duration, error)) string {
+	if v := props["NextElapseUSecRealtime"]; v != "" && v != "n/a" && v != "0" {
+		return v
+	}
+	deadline, ok := parseTimespan(props["NextElapseUSecMonotonic"])
+	if !ok || deadline == 0 {
+		return ""
+	}
+	up, err := uptime()
+	if err != nil {
+		return ""
+	}
+	at := now.Add(deadline - up)
+	if at.Before(now) {
+		return "due now"
+	}
+	return at.Local().Format("2006-01-02 15:04:05 MST") + " (in " + until(now, at) + ")"
+}
+
+var timespanUnits = map[string]time.Duration{
+	"us": time.Microsecond, "ms": time.Millisecond, "s": time.Second,
+	"min": time.Minute, "h": time.Hour, "d": 24 * time.Hour,
+	"w": 7 * 24 * time.Hour, "month": 2629800 * time.Second, "y": 31557600 * time.Second,
+}
+
+// parseTimespan parses systemd's timespan format, e.g. "1h 2min 3.5s".
+func parseTimespan(s string) (time.Duration, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "n/a" || s == "infinity" {
+		return 0, false
+	}
+	if s == "0" {
+		return 0, true
+	}
+	var total time.Duration
+	for _, tok := range strings.Fields(s) {
+		i := strings.IndexFunc(tok, func(r rune) bool { return (r < '0' || r > '9') && r != '.' })
+		if i <= 0 {
+			return 0, false
+		}
+		n, err := strconv.ParseFloat(tok[:i], 64)
+		unit, ok := timespanUnits[tok[i:]]
+		if err != nil || !ok {
+			return 0, false
+		}
+		total += time.Duration(n * float64(unit))
+	}
+	return total, true
+}
+
+func until(now, t time.Time) string {
+	d := t.Sub(now)
+	switch {
+	case d < time.Minute:
+		return "under a minute"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	default:
+		return fmt.Sprintf("%dh%dm", int(d/time.Hour), int(d%time.Hour/time.Minute))
 	}
 }

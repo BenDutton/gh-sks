@@ -50,6 +50,7 @@ type Options struct {
 type fetchResult struct {
 	keys []string
 	err  error
+	at   time.Time // when this request completed
 }
 
 // Run performs one sync. The config is the source of truth: mappings missing
@@ -119,9 +120,9 @@ func run(ctx context.Context, opts Options, log *slog.Logger, st *syncstate.Stat
 		log.Info("No mappings configured", "config", opts.ConfigPath)
 	}
 
-	results := fetchAll(ctx, opts.Fetcher, cfg.Mappings, opts.Concurrency)
+	results := fetchAll(ctx, opts.Fetcher, cfg.Mappings, opts.Concurrency, opts.Now)
 	if st != nil {
-		record(st, results, opts.Now().UTC())
+		record(st, results)
 	}
 
 	var errs []error
@@ -259,7 +260,7 @@ func run(ctx context.Context, opts Options, log *slog.Logger, st *syncstate.Stat
 	return errors.Join(errs...)
 }
 
-func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {
+func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int, now func() time.Time) map[string]fetchResult {
 	var users []string
 	seen := make(map[string]bool, len(mappings))
 	for _, m := range mappings {
@@ -280,8 +281,9 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			keys, err := f.Keys(ctx, gh)
+			at := now().UTC()
 			mu.Lock()
-			results[gh] = fetchResult{keys: keys, err: err}
+			results[gh] = fetchResult{keys: keys, err: err, at: at}
 			mu.Unlock()
 		}(gh)
 	}
@@ -289,20 +291,21 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 	return results
 }
 
-// record stores fetch outcomes and forgets GitHub users no longer configured.
-func record(st *syncstate.State, results map[string]fetchResult, now time.Time) {
+// record stores fetch outcomes, each dated when its own request completed,
+// and forgets GitHub users no longer configured.
+func record(st *syncstate.State, results map[string]fetchResult) {
 	keep := make(map[string]bool, len(results))
 	for gh, r := range results {
 		keep[gh] = true
 		switch {
 		case errors.Is(r.err, github.ErrNotFound):
-			st.Record(gh, now, syncstate.ResultNotFound, 0, nil)
+			st.Record(gh, r.at, syncstate.ResultNotFound, 0, nil)
 		case r.err != nil:
-			st.Record(gh, now, syncstate.ResultError, 0, r.err)
+			st.Record(gh, r.at, syncstate.ResultError, 0, r.err)
 		case len(r.keys) == 0:
-			st.Record(gh, now, syncstate.ResultNoKeys, 0, nil)
+			st.Record(gh, r.at, syncstate.ResultNoKeys, 0, nil)
 		default:
-			st.Record(gh, now, syncstate.ResultOK, len(r.keys), nil)
+			st.Record(gh, r.at, syncstate.ResultOK, len(r.keys), nil)
 		}
 	}
 	st.Retain(keep)

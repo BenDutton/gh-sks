@@ -46,7 +46,7 @@ func newFixture(t *testing.T, config string) *fixture {
 
 	good := "authorizedkeyscommand /usr/local/bin/gh-sks keys %u\nauthorizedkeyscommanduser gh-sks\n"
 	f := &fixture{
-		timer:   "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nLastTriggerUSec=Mon 2026-06-01 11:50:00 UTC\nNextElapseUSecRealtime=Mon 2026-06-01 12:05:00 UTC\n",
+		timer:   "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nLastTriggerUSec=Mon 2026-06-01 11:50:00 UTC\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=2d 3h 10min 0.5s\n",
 		service: "Result=success\n",
 		sshdT:   map[string]string{"alice": good, "bob": good, "root": good},
 	}
@@ -57,6 +57,7 @@ func newFixture(t *testing.T, config string) *fixture {
 		Now:         func() time.Time { return now },
 		UserExists:  func(string) bool { return true },
 		CheckBinary: func(string) []string { return nil },
+		Uptime:      func() (time.Duration, error) { return 51 * time.Hour, nil },
 		RunOutput: func(_ context.Context, name string, args ...string) ([]byte, error) {
 			if f.sysErr != nil {
 				return nil, f.sysErr
@@ -155,7 +156,7 @@ func TestHealthy(t *testing.T) {
 		t.Fatalf("problems = %q, unchecked = %q", r.Problems, r.Unchecked)
 	}
 	out := render(t, r)
-	for _, want := range []string{"5m ago", "Next run: Mon 2026-06-01 12:05:00 UTC", "Effective config uses gh-sks for: alice, bob", "No problems found."} {
+	for _, want := range []string{"5m ago", "(in 10m)", "Effective config uses gh-sks for: alice, bob", "No problems found."} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}
@@ -301,5 +302,96 @@ func TestAgo(t *testing.T) {
 		if got := ago(now, now.Add(-d)); got != want {
 			t.Errorf("ago(%v) = %q, want %q", d, got, want)
 		}
+	}
+}
+
+func TestNextRun(t *testing.T) {
+	up := func() (time.Duration, error) { return 51 * time.Hour, nil }
+	for _, tc := range []struct {
+		props map[string]string
+		want  string
+	}{
+		{map[string]string{"NextElapseUSecRealtime": "Mon 2026-06-01 13:00:00 UTC"}, "Mon 2026-06-01 13:00:00 UTC"},
+		{map[string]string{"NextElapseUSecRealtime": "", "NextElapseUSecMonotonic": "2d 3h 10min 0.5s"}, "(in 10m)"},
+		{map[string]string{"NextElapseUSecMonotonic": "2d 2h"}, "due now"},
+		{map[string]string{"NextElapseUSecMonotonic": "0"}, ""},
+		{map[string]string{"NextElapseUSecMonotonic": "infinity"}, ""},
+	} {
+		got := nextRun(tc.props, now, up)
+		if (tc.want == "" && got != "") || !strings.Contains(got, tc.want) {
+			t.Errorf("nextRun(%v) = %q, want %q", tc.props, got, tc.want)
+		}
+	}
+	noClock := func() (time.Duration, error) { return 0, errors.New("no clock") }
+	if got := nextRun(map[string]string{"NextElapseUSecMonotonic": "1h"}, now, noClock); got != "" {
+		t.Errorf("nextRun without clock = %q, want empty", got)
+	}
+}
+
+func TestParseTimespan(t *testing.T) {
+	for in, want := range map[string]time.Duration{
+		"15min 45.161274s": 15*time.Minute + 45161274*time.Microsecond,
+		"1w 2d 3h":         9*24*time.Hour + 3*time.Hour,
+		"500ms":            500 * time.Millisecond,
+	} {
+		if got, ok := parseTimespan(in); !ok || got != want {
+			t.Errorf("parseTimespan(%q) = %v, %v; want %v", in, got, ok, want)
+		}
+	}
+	for _, in := range []string{"", "n/a", "infinity", "5 parsecs", "s"} {
+		if _, ok := parseTimespan(in); ok {
+			t.Errorf("parseTimespan(%q) ok, want failure", in)
+		}
+	}
+}
+
+func TestMonotonicNow(t *testing.T) {
+	a, err := monotonicNow()
+	if err != nil {
+		t.Skip(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if b, _ := monotonicNow(); a <= 0 || b <= a {
+		t.Errorf("monotonicNow not increasing: %v then %v", a, b)
+	}
+}
+
+// A hand-edited or truncated state file must produce a diagnostic, not a panic.
+func TestOKStateWithoutLastSuccess(t *testing.T) {
+	f := newFixture(t, "alice octocat\nalice empty\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{
+		"octocat": {Result: syncstate.ResultOK, LastAttempt: *at(time.Minute), Keys: 1},
+		"empty":   {Result: syncstate.ResultNoKeys, LastAttempt: *at(time.Minute)},
+	}))
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: sync state has no successful fetch time")
+	assertProblem(t, r, "alice <- empty: sync state has no successful fetch time")
+	if out := render(t, r); !strings.Contains(out, "ok (stale)") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestExecutableIssues(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "gh-sks")
+	write(t, bin, "#!/bin/sh\n")
+	if err := os.Chmod(bin, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := executableIssues(bin); len(got) != 1 || !strings.Contains(got[0], "not executable (mode 0644)") {
+		t.Errorf("0644 binary: %q", got)
+	}
+	if err := os.Chmod(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := executableIssues(bin); len(got) != 0 {
+		t.Errorf("0755 binary: %q", got)
+	}
+	if got := executableIssues(dir); len(got) != 1 || !strings.Contains(got[0], "not a regular file") {
+		t.Errorf("directory: %q", got)
+	}
+	if got := executableIssues(filepath.Join(dir, "missing")); len(got) != 0 {
+		t.Errorf("missing binary should be left to CheckBinaryPermissions: %q", got)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -255,5 +256,52 @@ func TestRunRecordsFetchHistory(t *testing.T) {
 	}
 	if st.LastSuccessfulRun == nil || !st.LastSuccessfulRun.Equal(now) {
 		t.Errorf("LastSuccessfulRun = %v, want %v", st.LastSuccessfulRun, now)
+	}
+}
+
+// clockFetcher advances a fake clock on every request so each GitHub user's
+// fetch completes at a distinct time.
+type clockFetcher struct {
+	mu   sync.Mutex
+	now  time.Time
+	done map[string]time.Time
+}
+
+func (c *clockFetcher) Keys(_ context.Context, user string) ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(10 * time.Minute)
+	c.done[user] = c.now
+	return []string{"ssh-ed25519 " + user}, nil
+}
+
+func (c *clockFetcher) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func TestRunDatesEachFetchWhenItCompletes(t *testing.T) {
+	opts, _ := setup(t, "alice octocat\nalice defunkt\nbob torvalds\n")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	opts.Concurrency = 1
+	clock := &clockFetcher{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), done: map[string]time.Time{}}
+	opts.Fetcher = clock
+	opts.Now = clock.Now
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	st, err := syncstate.Load(opts.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clock.done) != 3 {
+		t.Fatalf("fetched %d users, want 3", len(clock.done))
+	}
+	for gh, want := range clock.done {
+		u := st.Users[gh]
+		if u == nil || !u.LastAttempt.Equal(want) || u.LastSuccess == nil || !u.LastSuccess.Equal(want) {
+			t.Errorf("%s = %+v, want fetched at %v", gh, u, want)
+		}
 	}
 }
