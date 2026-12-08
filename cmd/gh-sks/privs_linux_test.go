@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 )
@@ -41,5 +42,43 @@ func TestAsUserDropsAndRestoresRoot(t *testing.T) {
 	}
 	if _, err := os.ReadFile(rootOnly); err != nil {
 		t.Errorf("after: reading root-only file: %v", err)
+	}
+}
+
+// asUser must restore the caller's own effective gid and groups, not a
+// hard-coded root group (e.g. when run as 'sudo -g somegroup').
+func TestAsUserRestoresOriginalGroup(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root")
+	}
+	origGID := os.Getegid()
+	origGroups, err := syscall.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const callerGID = 4242
+	callerGroups := []int{4243, 4244}
+	if err := syscall.Setgroups(callerGroups); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Setresgid(-1, callerGID, -1); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Setresgid(-1, origGID, -1)
+		_ = syscall.Setgroups(origGroups)
+	})
+
+	if err := asUser(65534, 65534, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() != 0 {
+		t.Errorf("euid = %d, want 0", os.Geteuid())
+	}
+	if got := os.Getegid(); got != callerGID {
+		t.Errorf("egid = %d, want caller's %d", got, callerGID)
+	}
+	if got, _ := syscall.Getgroups(); !slices.Equal(got, callerGroups) {
+		t.Errorf("groups = %v, want caller's %v", got, callerGroups)
 	}
 }

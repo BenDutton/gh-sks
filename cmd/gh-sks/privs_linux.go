@@ -9,12 +9,14 @@ import (
 )
 
 // asUser runs fn with the effective uid/gid of uid/gid and no supplementary
-// groups, then restores root. The real and saved IDs stay root so the switch
-// is reversible. On Linux, Go applies these calls to every thread.
+// groups, then restores the caller's original effective uid, gid and groups.
+// The real and saved IDs are left alone (root) so the switch is reversible.
+// On Linux, Go applies these calls to every thread.
 //
-// If root cannot be restored the process exits, since continuing with
-// unknown credentials would be unsafe.
+// If the original credentials cannot be restored the process panics, since
+// continuing with unknown credentials would be unsafe.
 func asUser(uid, gid int, fn func() error) (err error) {
+	euid, egid := syscall.Geteuid(), syscall.Getegid()
 	groups, err := syscall.Getgroups()
 	if err != nil {
 		return fmt.Errorf("reading supplementary groups: %w", err)
@@ -32,16 +34,17 @@ func asUser(uid, gid int, fn func() error) (err error) {
 		return fmt.Errorf("switching to gid %d: %w", gid, err)
 	}
 	if err := syscall.Setresuid(-1, uid, -1); err != nil {
-		if rerr := syscall.Setresgid(-1, 0, -1); rerr != nil {
+		if rerr := syscall.Setresgid(-1, egid, -1); rerr != nil {
 			panic(fmt.Sprintf("gh-sks: restoring gid: %v", rerr))
 		}
 		restoreGroups()
 		return fmt.Errorf("switching to uid %d: %w", uid, err)
 	}
 	defer func() {
-		rerr := errors.Join(syscall.Setresuid(-1, 0, -1), syscall.Setresgid(-1, 0, -1))
+		// Regain the original euid (root) first: only it may change the gid.
+		rerr := errors.Join(syscall.Setresuid(-1, euid, -1), syscall.Setresgid(-1, egid, -1))
 		if rerr != nil {
-			panic(fmt.Sprintf("gh-sks: restoring root credentials: %v", rerr))
+			panic(fmt.Sprintf("gh-sks: restoring original credentials: %v", rerr))
 		}
 		restoreGroups()
 	}()

@@ -37,6 +37,7 @@ jobs:
             out="$(sudo /tmp/gh-sks-main.test -test.run 'AsUser' -test.v -test.count=1)"
             echo "CGO_ENABLED=$cgo"; echo "$out"
             grep -q -- '--- PASS: TestAsUserDropsAndRestoresRoot' <<<"$out"
+            grep -q -- '--- PASS: TestAsUserRestoresOriginalGroup' <<<"$out"
           done
 
       - name: Build linux binaries
