@@ -3,6 +3,7 @@ package attribution
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -195,11 +196,13 @@ func TestParseAccepted(t *testing.T) {
 	}
 }
 
-const sampleJournal = `{"__REALTIME_TIMESTAMP":"1796738531000000","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Connection from 203.0.113.7 port 51234 on 10.0.0.1 port 22"}
-{"__REALTIME_TIMESTAMP":"1796738531500000","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"}
-{"__REALTIME_TIMESTAMP":"1796738600000000","SYSLOG_IDENTIFIER":"sshd-session","MESSAGE":[65,99,99,101,112,116,101,100,32,112,117,98,108,105,99,107,101,121,32,102,111,114,32,114,111,111,116,32,102,114,111,109,32,49,46,50,46,51,46,52,32,112,111,114,116,32,50,50,32,115,115,104,50,58,32,69,68,50,53,53,49,57,32,83,72,65,50,53,54,58,120,255]}
+const sampleJournal = `{"__REALTIME_TIMESTAMP":"1796738531000000","SYSLOG_IDENTIFIER":"sshd","_UID":"0","MESSAGE":"Connection from 203.0.113.7 port 51234 on 10.0.0.1 port 22"}
+{"__REALTIME_TIMESTAMP":"1796738531500000","SYSLOG_IDENTIFIER":"sshd","_UID":"0","MESSAGE":"Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"}
+{"__REALTIME_TIMESTAMP":"1796738600000000","SYSLOG_IDENTIFIER":"sshd-session","_UID":"0","MESSAGE":[65,99,99,101,112,116,101,100,32,112,117,98,108,105,99,107,101,121,32,102,111,114,32,114,111,111,116,32,102,114,111,109,32,49,46,50,46,51,46,52,32,112,111,114,116,32,50,50,32,115,115,104,50,58,32,69,68,50,53,53,49,57,32,83,72,65,50,53,54,58,120,255]}
 
-{"__REALTIME_TIMESTAMP":"1796738700000000","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Accepted password for ubuntu from 198.51.100.2 port 40000 ssh2"}
+{"__REALTIME_TIMESTAMP":"1796738650000000","SYSLOG_IDENTIFIER":"sshd","_UID":"1000","MESSAGE":"Accepted publickey for root from 6.6.6.6 port 1 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"}
+{"__REALTIME_TIMESTAMP":"1796738660000000","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Accepted publickey for root from 6.6.6.7 port 1 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"}
+{"__REALTIME_TIMESTAMP":"1796738700000000","SYSLOG_IDENTIFIER":"sshd","_UID":"0","MESSAGE":"Accepted password for ubuntu from 198.51.100.2 port 40000 ssh2"}
 `
 
 func TestParseJournal(t *testing.T) {
@@ -208,7 +211,7 @@ func TestParseJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(got) != 2 {
-		t.Fatalf("ParseJournal = %+v, want 2 logins", got)
+		t.Fatalf("ParseJournal = %+v, want 2 logins (entries not logged by root must be ignored)", got)
 	}
 	if got[0].LinuxUser != "deploy" || got[0].Fingerprint != fpA || got[0].Time.Format(time.RFC3339) != "2026-12-08T14:02:11Z" {
 		t.Errorf("login 0 = %+v", got[0])
@@ -225,9 +228,12 @@ func TestReadLogins(t *testing.T) {
 	ctx := context.Background()
 	var gotArgs []string
 	run := func(stdout, stderr string, err error) RunFunc {
-		return func(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+		return func(_ context.Context, w io.Writer, name string, args ...string) ([]byte, error) {
 			gotArgs = append([]string{name}, args...)
-			return []byte(stdout), []byte(stderr), err
+			if _, werr := io.WriteString(w, stdout); werr != nil {
+				return []byte(stderr), werr
+			}
+			return []byte(stderr), err
 		}
 	}
 
@@ -236,7 +242,7 @@ func TestReadLogins(t *testing.T) {
 		t.Fatalf("ReadLogins = %+v, %v", logins, err)
 	}
 	if gotArgs[0] != "journalctl" || !slices.Contains(gotArgs, "--since=-1h") ||
-		!slices.Contains(gotArgs, "--identifier=sshd") || !slices.Contains(gotArgs, "--identifier=sshd-session") {
+		!slices.Contains(gotArgs, "--identifier=sshd") || !slices.Contains(gotArgs, "--identifier=sshd-session") || !slices.Contains(gotArgs, "_UID=0") {
 		t.Errorf("journalctl args = %q", gotArgs)
 	}
 
@@ -253,6 +259,10 @@ func TestReadLogins(t *testing.T) {
 	}
 	if got, err := ParseJournal(strings.NewReader("-- No entries --\n")); err != nil || got != nil {
 		t.Errorf("ParseJournal(no entries) = %+v, %v", got, err)
+	}
+	// A parse error stops reading and is reported.
+	if _, err := ReadLogins(ctx, run("{bad\n"+strings.Repeat(sampleJournal, 1000), "", nil), "today"); err == nil || !strings.Contains(err.Error(), "parsing journal entry") {
+		t.Errorf("malformed output: err = %v", err)
 	}
 	if _, err := ReadLogins(ctx, run("", "", &exec.Error{Name: "journalctl", Err: exec.ErrNotFound}), "today"); !errors.Is(err, ErrNoJournalctl) {
 		t.Errorf("missing journalctl: err = %v", err)

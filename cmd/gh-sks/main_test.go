@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -227,14 +228,15 @@ func TestWhoAndLogins(t *testing.T) {
 		stderr: &errBuf,
 		log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
 		clock:  func() time.Time { return time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC) },
-		journal: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		journal: func(_ context.Context, w io.Writer, _ string, args ...string) ([]byte, error) {
 			journalArgs = args
 			msg := func(ts, m string) string {
-				return `{"__REALTIME_TIMESTAMP":"` + ts + `","MESSAGE":"` + m + `"}` + "\n"
+				return `{"__REALTIME_TIMESTAMP":"` + ts + `","_UID":"0","MESSAGE":"` + m + `"}` + "\n"
 			}
-			return []byte(msg("1796738531000000", "Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 "+fpA) +
-				msg("1796738600000000", "Accepted publickey for deploy from 203.0.113.8 port 1 ssh2: ED25519 "+fpB) +
-				msg("1796738700000000", "Accepted publickey for ubuntu from 203.0.113.9 port 2 ssh2: RSA SHA256:"+strings.Repeat("A", 43))), nil, nil
+			_, err := io.WriteString(w, msg("1796738531000000", "Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 "+fpA)+
+				msg("1796738600000000", "Accepted publickey for deploy from 203.0.113.8 port 1 ssh2: ED25519 "+fpB)+
+				msg("1796738700000000", "Accepted publickey for ubuntu from 203.0.113.9 port 2 ssh2: RSA SHA256:"+strings.Repeat("A", 43)))
+			return nil, err
 		},
 	}
 

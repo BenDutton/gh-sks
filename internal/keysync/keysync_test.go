@@ -344,3 +344,27 @@ func TestRunRecordsFingerprintHistory(t *testing.T) {
 		t.Errorf("history after revocation = %q, %v", b2, err)
 	}
 }
+
+// The first sync with history enabled records the keys cached before it, so
+// a key it rotates out (for example right after an upgrade) is not lost.
+func TestRunSeedsHistoryFromExistingCache(t *testing.T) {
+	const oldKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const oldFP = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	const newKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMTaIf3m6OsSAxJqb3Exg/6zLci6OdqZnt2KTsd4Qd/E"
+	opts, cache := setup(t, "deploy contractor\n")
+	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	if _, err := cache.Write("deploy", []string{keycache.Line(oldKey, "contractor", time.Time{})}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"contractor": []string{newKey}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, cache, "deploy"); strings.Contains(got, oldKey) {
+		t.Fatalf("old key still cached: %q", got)
+	}
+	b, err := os.ReadFile(opts.HistoryPath)
+	if err != nil || !strings.Contains(string(b), oldFP+" deploy contractor ") {
+		t.Errorf("history = %q, %v; want the rotated-out key", b, err)
+	}
+}

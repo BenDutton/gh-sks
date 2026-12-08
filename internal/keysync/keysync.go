@@ -135,6 +135,17 @@ func Run(ctx context.Context, opts Options) error {
 		})
 	}
 
+	// On the first sync with history enabled (such as right after an
+	// upgrade), record the keys already cached before this sync replaces
+	// them, so logins with keys it rotates out can still be attributed.
+	if !opts.DryRun && opts.HistoryPath != "" {
+		if _, err := os.Lstat(opts.HistoryPath); errors.Is(err, fs.ErrNotExist) {
+			if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, now); err != nil {
+				log.Warn("Failed to record fingerprint history", "path", opts.HistoryPath, "err", err)
+			}
+		}
+	}
+
 	userMappings := map[string][]string{}
 	fetched := map[string]bool{}
 	for _, m := range active {
