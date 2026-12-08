@@ -266,7 +266,7 @@ func (a *app) remove(ctx context.Context, args []string) error {
 			"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "err", re.Err)
 		return fmt.Errorf("fix the error above and run 'sudo gh-sks sync', or delete %s to revoke access",
 			filepath.Join(a.paths.CacheDir, m.LinuxUser))
-	case errors.Is(err, fs.ErrNotExist):
+	case isNotExistAt(err, a.paths.ConfigFile):
 		return fmt.Errorf("config file not found: %s", a.paths.ConfigFile)
 	case err != nil:
 		return err
@@ -275,6 +275,14 @@ func (a *app) remove(ctx context.Context, args []string) error {
 	}
 	a.log.Info("Removed mapping and revoked its cached keys", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
 	return nil
+}
+
+// isNotExistAt reports whether err says that path itself does not exist,
+// as opposed to some other file, such as a lock in a missing state
+// directory, whose error should be shown as is.
+func isNotExistAt(err error, path string) bool {
+	var pe *fs.PathError
+	return errors.As(err, &pe) && pe.Path == path && errors.Is(pe.Err, fs.ErrNotExist)
 }
 
 // removeLockTimeout bounds how long 'remove' waits for a sync to finish
