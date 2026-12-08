@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -52,14 +53,35 @@ func (m Mapping) Expired(now time.Time) bool {
 // 2025-06-30T17:00:00+02:00. A UTC offset is required so the instant does
 // not depend on the server's time zone. Fractional seconds are rejected.
 func ParseExpiry(s string) (time.Time, error) {
+	invalid := fmt.Errorf("invalid expiration %q: want an RFC 3339 timestamp such as 2025-06-30T17:00:00Z", s)
+	// time.Parse is lenient: it accepts fractional seconds even when the
+	// layout has none and normalizes out-of-range offsets such as +02:60.
+	// Check the exact syntax and offset range first so a typo is rejected
+	// rather than turned into a different cutoff.
+	sub := expiryRE.FindStringSubmatch(s)
+	if sub == nil {
+		return time.Time{}, invalid
+	}
+	if sub[1] != "" {
+		if h, _ := strconv.Atoi(sub[1]); h > 23 {
+			return time.Time{}, invalid
+		}
+		if m, _ := strconv.Atoi(sub[2]); m > 59 {
+			return time.Time{}, invalid
+		}
+	}
 	t, err := time.Parse(time.RFC3339, s)
 	// The zero time means "never expires" throughout gh-sks, so an explicit
 	// 0001-01-01T00:00:00Z must not be accepted as a real expiration.
 	if err != nil || t.Nanosecond() != 0 || t.IsZero() {
-		return time.Time{}, fmt.Errorf("invalid expiration %q: want an RFC 3339 timestamp such as 2025-06-30T17:00:00Z", s)
+		return time.Time{}, invalid
 	}
 	return t.UTC(), nil
 }
+
+// expiryRE matches YYYY-MM-DDTHH:MM:SS followed by Z or ±HH:MM, capturing
+// the offset hours and minutes.
+var expiryRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-](\d{2}):(\d{2}))$`)
 
 // FormatExpiry formats t as stored in the mapping file and key cache.
 func FormatExpiry(t time.Time) string { return t.UTC().Format(time.RFC3339) }

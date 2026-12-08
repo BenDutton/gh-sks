@@ -115,13 +115,16 @@ func TestAddConcurrent(t *testing.T) {
 
 func TestParseExpiry(t *testing.T) {
 	want := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
-	for _, in := range []string{"2025-06-30T15:00:00Z", "2025-06-30T17:00:00+02:00"} {
+	for _, in := range []string{"2025-06-30T15:00:00Z", "2025-06-30T17:00:00+02:00", "2025-06-30T10:00:00-05:00", "2025-07-01T14:59:00+23:59"} {
 		got, err := ParseExpiry(in)
 		if err != nil || !got.Equal(want) || got.Location() != time.UTC {
 			t.Errorf("ParseExpiry(%q) = %v, %v; want %v UTC", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"", "2025-06-30", "2025-06-30T15:00:00", "2025-06-30 15:00:00Z", "2025-06-30T15:00:00.5Z", "1719759600", "tomorrow", "0001-01-01T00:00:00Z", "0001-01-01T01:00:00+01:00"} {
+	for _, bad := range []string{"", "2025-06-30", "2025-06-30T15:00:00", "2025-06-30 15:00:00Z", "2025-06-30T15:00:00.5Z", "1719759600", "tomorrow", "0001-01-01T00:00:00Z", "0001-01-01T01:00:00+01:00",
+		"2027-01-01T00:00:00+02:60", "2027-01-01T00:00:00+24:00", "2027-01-01T00:00:00.000Z",
+		"2027-01-01T00:00:00.0000000001Z", "2027-01-01T00:00:00+0200", "2027-01-01T00:00:60Z",
+		"2027-02-30T00:00:00Z", "2027-01-01T24:00:00Z", " 2027-01-01T00:00:00Z"} {
 		if _, err := ParseExpiry(bad); err == nil {
 			t.Errorf("ParseExpiry(%q) succeeded, want error", bad)
 		}
