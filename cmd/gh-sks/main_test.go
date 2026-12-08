@@ -155,12 +155,12 @@ func TestAddArgs(t *testing.T) {
 		{"ubuntu", "octocat", "--expires=2025-07-01T02:00:00+02:00"},
 		{"--expires", "2025-07-01T00:00:00Z", "ubuntu", "octocat"},
 	} {
-		m, err := a.addArgs(args)
+		m, _, err := a.addArgs(args)
 		if err != nil || m.LinuxUser != "ubuntu" || m.GitHubUser != "octocat" || !m.Expires.Equal(exp) {
 			t.Errorf("addArgs(%q) = %+v, %v", args, m, err)
 		}
 	}
-	if m, err := a.addArgs([]string{"ubuntu", "octocat"}); err != nil || !m.Expires.IsZero() {
+	if m, _, err := a.addArgs([]string{"ubuntu", "octocat"}); err != nil || !m.Expires.IsZero() {
 		t.Errorf("addArgs without expiry = %+v, %v", m, err)
 	}
 	for _, args := range [][]string{
@@ -172,7 +172,7 @@ func TestAddArgs(t *testing.T) {
 		{"ubuntu", "--expires", "2025-07-01T00:00:00Z"},
 	} {
 		var ue usageError
-		if _, err := a.addArgs(args); !errors.As(err, &ue) {
+		if _, _, err := a.addArgs(args); !errors.As(err, &ue) {
 			t.Errorf("addArgs(%q) err = %v, want usage error", args, err)
 		}
 	}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,8 +61,15 @@ func TestAddRepins(t *testing.T) {
 		t.Fatalf("Add same = %v, %v", res, err)
 	}
 	m.ID = 2
-	if res, err := Add(path, m); err != nil || res != Updated {
-		t.Fatalf("Add repin = %v, %v", res, err)
+	var pce *PinChangedError
+	if _, err := Add(path, m); !errors.As(err, &pce) || pce.PinnedID != 1 {
+		t.Fatalf("Add to a new account = %v, want PinChangedError", err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "alice octocat id=1\n" {
+		t.Fatalf("file after refused Add = %q", b)
+	}
+	if res, err := Repin(path, m); err != nil || res != Updated {
+		t.Fatalf("Repin = %v, %v", res, err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "alice octocat id=2\n" {
 		t.Errorf("file = %q", b)

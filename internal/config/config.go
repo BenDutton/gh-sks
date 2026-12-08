@@ -103,6 +103,22 @@ func ParseID(s string) (int64, error) {
 	return id, nil
 }
 
+// AddCommand returns the "gh-sks add" command that grants githubUser access
+// to linuxUser with the given expiration, so suggested fixes never turn a
+// temporary grant into a permanent one. repin adds --repin, which lets the
+// command move an existing pin to a different account.
+func AddCommand(linuxUser, githubUser string, expires time.Time, repin bool) string {
+	s := "sudo gh-sks add "
+	if repin {
+		s += "--repin "
+	}
+	s += linuxUser + " " + githubUser
+	if !expires.IsZero() {
+		s += " --expires " + FormatExpiry(expires)
+	}
+	return s
+}
+
 // Pinned reports whether m is pinned to a GitHub user ID.
 func (m Mapping) Pinned() bool { return m.ID != 0 }
 
@@ -215,11 +231,33 @@ const (
 	Updated
 )
 
+// PinChangedError means a pair is already pinned to a different GitHub
+// account than the one being added, and moving the pin was not allowed.
+type PinChangedError struct {
+	Mapping  Mapping // as requested, with the new account's ID
+	PinnedID int64   // the account the existing mapping is pinned to
+}
+
+func (e *PinChangedError) Error() string {
+	return fmt.Sprintf("GitHub user %s now belongs to account %d, but the mapping for %s is pinned to account %d",
+		e.Mapping.GitHubUser, e.Mapping.ID, e.Mapping.LinuxUser, e.PinnedID)
+}
+
 // Add appends m to the file at path, creating it if needed. If the pair is
 // already mapped, its lines are rewritten with m's ID and expiration
-// instead, so re-adding a pair re-pins it and extends, shortens or clears its
-// expiration.
+// instead, so re-adding a pair pins it and extends, shortens or clears its
+// expiration. If the pair is already pinned to a different account, Add
+// changes nothing and returns a *PinChangedError; use Repin to move it.
 func Add(path string, m Mapping) (AddResult, error) {
+	return add(path, m, false)
+}
+
+// Repin is Add that may also move an existing pin to m's account.
+func Repin(path string, m Mapping) (AddResult, error) {
+	return add(path, m, true)
+}
+
+func add(path string, m Mapping, repin bool) (AddResult, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return Unchanged, err
 	}
@@ -240,6 +278,9 @@ func Add(path string, m Mapping) (AddResult, error) {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {
 			found = true
+			if !repin && existing.Pinned() && m.Pinned() && existing.ID != m.ID {
+				return Unchanged, &PinChangedError{Mapping: m, PinnedID: existing.ID}
+			}
 			if existing.ID != m.ID || !existing.Expires.Equal(m.Expires) {
 				changed = true
 				line = m.String()

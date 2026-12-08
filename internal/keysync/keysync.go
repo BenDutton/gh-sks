@@ -125,20 +125,47 @@ func Run(ctx context.Context, opts Options) error {
 
 	var errs []error
 
-	// Confirm which account holds each pinned username.
-	pins := map[string][]int64{}
+	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency)
+
+	// Confirm which account holds each pinned username. Newly fetched keys
+	// that differ from those last accepted for the pinned account always
+	// need a fresh check, so a replacement account's keys are never
+	// accepted on the strength of an older result.
+	want := map[string]idWant{}
+	cachedLines := map[string]map[string][]cachedKey{}
 	for _, m := range active {
-		switch id := pinID[pair{m.LinuxUser, m.GitHubUser}]; {
-		case id == 0:
+		id := pinID[pair{m.LinuxUser, m.GitHubUser}]
+		if id == 0 {
 			log.Warn("Mapping is not pinned to a GitHub user ID; run 'sudo gh-sks pin --all' to pin it",
 				"linux_user", m.LinuxUser, "github_user", m.GitHubUser)
-		case id > 0 && !slices.Contains(pins[m.GitHubUser], id):
-			pins[m.GitHubUser] = append(pins[m.GitHubUser], id)
 		}
+		if id <= 0 {
+			continue
+		}
+		w := want[m.GitHubUser]
+		if !slices.Contains(w.pins, id) {
+			w.pins = append(w.pins, id)
+		}
+		if r := results[m.GitHubUser]; r.err == nil && len(r.keys) > 0 {
+			w.verify = true
+			lines, ok := cachedLines[m.LinuxUser]
+			if !ok {
+				data, err := opts.Cache.Read(m.LinuxUser)
+				if err != nil {
+					data = nil // unknown: force a check
+				}
+				lines = parseCachedKeys(data)
+				cachedLines[m.LinuxUser] = lines
+			}
+			if !sameKeys(r.keys, acceptedKeys(lines, m.GitHubUser, id)) {
+				w.force = true
+			}
+		}
+		want[m.GitHubUser] = w
 	}
 	idState := loadIDState(opts.IDStatePath, log)
 	before := maps.Clone(idState)
-	ids, renamed := checkIDs(ctx, opts.IDChecker, pins, idState, now, opts.IDCheckInterval, log)
+	ids, renamed := checkIDs(ctx, opts.IDChecker, want, idState, now, opts.IDCheckInterval, log)
 	if !opts.DryRun && opts.IDStatePath != "" && !maps.EqualFunc(before, idState, sameRecord) {
 		if err := saveIDState(opts.IDStatePath, idState, opts.Cache.UID, opts.Cache.GID); err != nil {
 			errs = append(errs, fmt.Errorf("saving GitHub user ID state: %w", err))
@@ -150,8 +177,6 @@ func Run(ctx context.Context, opts Options) error {
 			errs = append(errs, fmt.Errorf("github %s: checking user id: %w", gh, err))
 		}
 	}
-
-	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency)
 
 	if !opts.DryRun && opts.CacheLockPath != "" {
 		unlock, err := waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
@@ -198,33 +223,40 @@ func Run(ctx context.Context, opts Options) error {
 		id := pinID[p]
 		ml := log.With("linux_user", m.LinuxUser, "github_user", m.GitHubUser)
 		st, checked := ids[m.GitHubUser]
+		known := checked && st.err == nil // a successful check within the interval
+		repin := config.AddCommand(m.LinuxUser, m.GitHubUser, expiry[p], true)
 		switch {
 		case id == 0:
 		case id < 0:
-			ml.Error("Mapping is listed with conflicting GitHub user IDs; not syncing its keys. Remove the extra lines or re-run 'sudo gh-sks add'")
+			ml.Error("Mapping is listed with conflicting GitHub user IDs; not syncing its keys. To pin it to the account that holds the name now, run the fix",
+				"fix", repin)
 			errs = append(errs, fmt.Errorf("%s %s: conflicting github user ids", m.LinuxUser, m.GitHubUser))
+			r = fetchResult{err: errIDMismatch}
+		case known && !st.rec.NotFound && st.rec.ID != id:
+			// Reported even when the keys endpoint says 404: the API has
+			// identified the account that holds the name now.
+			ml.Error("GitHub username now belongs to a different account; not syncing its keys. If the new account should have access, run the fix",
+				"pinned_id", id, "current_id", st.rec.ID, "fix", repin)
+			errs = append(errs, fmt.Errorf("%s %s: github username belongs to id %d, pinned to %d", m.LinuxUser, m.GitHubUser, st.rec.ID, id))
 			r = fetchResult{err: errIDMismatch}
 		case errors.Is(r.err, github.ErrNotFound):
 			// GitHub confirmed the name is gone; nothing to keep.
+		case known && st.rec.NotFound:
+			r = fetchResult{err: github.ErrNotFound}
+		case r.err != nil || len(r.keys) == 0:
+			// No new keys to accept; cached keys are filtered by ID below.
 		case !checked:
 			// Pinned after this run checked IDs; the next sync checks it.
-			r = fetchResult{err: errors.New("github user id not checked yet")}
+			err := errors.New("github user id not checked yet; the next sync checks it")
+			errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
+			r = fetchResult{err: err}
 		case st.err != nil:
 			r = fetchResult{err: fmt.Errorf("checking user id: %w", st.err)}
-		case st.rec.NotFound:
-			r = fetchResult{err: github.ErrNotFound}
-		case st.rec.ID != id:
-			ml.Error("GitHub username now belongs to a different account; not syncing its keys. If this is expected, re-run 'sudo gh-sks add' to pin the new account",
-				"pinned_id", id, "current_id", st.rec.ID)
-			errs = append(errs, fmt.Errorf("%s %s: github username belongs to id %d, pinned to %d", m.LinuxUser, m.GitHubUser, st.rec.ID, id))
-			r = fetchResult{err: errIDMismatch}
 		}
 		if id > 0 {
 			if login := renamed[id]; login != "" {
-				fix := fmt.Sprintf("sudo gh-sks remove %s %s && sudo gh-sks add %s %s", m.LinuxUser, m.GitHubUser, m.LinuxUser, strings.ToLower(login))
-				if exp := expiry[p]; !exp.IsZero() {
-					fix += " --expires " + config.FormatExpiry(exp)
-				}
+				fix := fmt.Sprintf("sudo gh-sks remove %s %s && %s", m.LinuxUser, m.GitHubUser,
+					config.AddCommand(m.LinuxUser, strings.ToLower(login), expiry[p], false))
 				ml.Warn("Pinned GitHub account was renamed; update the mapping to restore its access",
 					"github_id", id, "new_github_user", login, "fix", fix)
 			}
@@ -245,7 +277,7 @@ func Run(ctx context.Context, opts Options) error {
 			}
 		}
 
-		var cachedByUser map[string][]string
+		var cachedByUser map[string][]cachedKey
 		var have []byte
 		if hadFailure {
 			var err error
@@ -263,6 +295,7 @@ func Run(ctx context.Context, opts Options) error {
 		for _, gh := range ghUsers {
 			r := effective[pair{name, gh}]
 			exp := expiry[pair{name, gh}]
+			id := max(pinID[pair{name, gh}], 0)
 			ml := l.With("github_user", gh)
 			switch {
 			case errors.Is(r.err, errIDMismatch):
@@ -272,16 +305,20 @@ func Run(ctx context.Context, opts Options) error {
 			case r.err != nil:
 				ml.Error("Failed to fetch or verify keys; keeping cached keys", "err", r.err)
 				// Re-tag preserved keys with the current expiration so a
-				// changed expiry takes effect even while GitHub is down.
+				// changed expiry takes effect even while GitHub is down. A
+				// pinned mapping keeps only keys accepted for its account
+				// (or before it was pinned), never a re-pinned account's.
 				for _, k := range cachedByUser[gh] {
-					keys = append(keys, keycache.Line(k, gh, exp))
+					if id == 0 || k.id == 0 || k.id == id {
+						keys = append(keys, keycache.LineID(k.key, gh, k.id, exp))
+					}
 				}
 			case len(r.keys) == 0:
 				ml.Warn("GitHub user has no public SSH keys")
 			default:
 				ml.Debug("Fetched keys", "keys", len(r.keys))
 				for _, k := range r.keys {
-					keys = append(keys, keycache.Line(k, gh, exp))
+					keys = append(keys, keycache.LineID(k, gh, id, exp))
 				}
 			}
 		}
@@ -430,17 +467,43 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 	return results
 }
 
-// parseCachedKeys returns the bare keys in cached data grouped by the GitHub
+// cachedKey is a key from the cache and the account ID it was accepted
+// from, or 0 if it was accepted before its mapping was pinned.
+type cachedKey struct {
+	key string
+	id  int64
+}
+
+// parseCachedKeys returns the keys in cached data grouped by the GitHub
 // user they came from. Lines with an unparseable expiration are dropped.
-func parseCachedKeys(data []byte) map[string][]string {
-	byUser := map[string][]string{}
+func parseCachedKeys(data []byte) map[string][]cachedKey {
+	byUser := map[string][]cachedKey{}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if key, user, _, ok, err := keycache.ParseLine(line); ok && err == nil {
-			byUser[user] = append(byUser[user], key)
+		if key, user, id, _, ok, err := keycache.ParseLineID(line); ok && err == nil {
+			byUser[user] = append(byUser[user], cachedKey{key, id})
 		}
 	}
 	return byUser
+}
+
+// acceptedKeys returns the cached keys of githubUser accepted for account id.
+func acceptedKeys(byUser map[string][]cachedKey, githubUser string, id int64) []string {
+	var keys []string
+	for _, k := range byUser[githubUser] {
+		if k.id == id {
+			keys = append(keys, k.key)
+		}
+	}
+	return keys
+}
+
+// sameKeys reports whether a and b hold the same set of keys.
+func sameKeys(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(slices.Compact(a), slices.Compact(b))
 }

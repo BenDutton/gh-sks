@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -30,7 +31,7 @@ func (f *fakeIDs) LookupUser(_ context.Context, name, etag string) (github.UserL
 	f.calls = append(f.calls, name+" "+etag)
 	switch v := f.users[name].(type) {
 	case int64:
-		tag := `"` + name + `"`
+		tag := fmt.Sprintf(`"%s-%d"`, name, v)
 		if etag == tag {
 			return github.UserLookup{ETag: etag, NotModified: true}, nil
 		}
@@ -64,7 +65,7 @@ func TestRunPinnedMatch(t *testing.T) {
 	if err := Run(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := read(t, opts.Cache, "alice"), "ssh-ed25519 A github:octocat\n"; got != want {
+	if got, want := read(t, opts.Cache, "alice"), "ssh-ed25519 A github:octocat id=1\n"; got != want {
 		t.Errorf("alice = %q, want %q", got, want)
 	}
 	if strings.Contains(logs.String(), "not pinned") {
@@ -86,32 +87,194 @@ func TestRunPinnedMismatchDropsKeys(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "belongs to id 666, pinned to 1") {
 		t.Errorf("Run err = %v, want mismatch error", err)
 	}
-	if got, want := read(t, opts.Cache, "alice"), "ssh-rsa D github:defunkt\n"; got != want {
+	if got, want := read(t, opts.Cache, "alice"), "ssh-rsa D github:defunkt id=2\n"; got != want {
 		t.Errorf("alice = %q, want %q", got, want)
 	}
 	// bob's unpinned mapping is not checked, as before.
 	if got, want := read(t, opts.Cache, "bob"), "ssh-ed25519 ATTACKER github:octocat\n"; got != want {
 		t.Errorf("bob = %q, want %q", got, want)
 	}
-	for _, want := range []string{"pinned_id=1", "current_id=666", "not pinned"} {
+	for _, want := range []string{"pinned_id=1", "current_id=666", "not pinned", "sudo gh-sks add --repin alice octocat"} {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("logs missing %q:\n%s", want, logs)
 		}
 	}
 
-	// The mismatch is remembered: a later sync within the interval makes no
-	// API call and still refuses the keys.
-	ids := &fakeIDs{users: map[string]any{"octocat": int64(1), "defunkt": int64(2)}}
+	// Keys never accepted for the pinned account are re-checked every sync
+	// and refused while the name belongs to someone else. defunkt's keys
+	// are unchanged, so it needs no request.
+	ids := &fakeIDs{users: map[string]any{"octocat": int64(666), "defunkt": int64(2)}}
 	opts.IDChecker = ids
 	if err := Run(context.Background(), opts); err == nil {
 		t.Error("second Run = nil, want mismatch error")
 	}
-	if len(ids.calls) != 0 {
-		t.Errorf("API calls within interval = %q", ids.calls)
+	if len(ids.calls) != 1 || !strings.HasPrefix(ids.calls[0], "octocat ") {
+		t.Errorf("API calls = %q, want one re-check of octocat", ids.calls)
 	}
 	if got := read(t, opts.Cache, "alice"); strings.Contains(got, "octocat") {
 		t.Errorf("alice = %q, want no octocat keys", got)
 	}
+}
+
+func TestRunChangedKeysForceFreshCheck(t *testing.T) {
+	// The name changes hands while a successful check is still within the
+	// interval. The new owner's keys differ from those accepted before, so
+	// they must not be accepted on the strength of the cached result.
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	opts, logs := pinnedSetup(t, "alice octocat id=1 expires=2999-01-01T00:00:00Z\n")
+	defer func() {
+		if t.Failed() {
+			t.Log(logs)
+		}
+	}()
+	opts.Now = func() time.Time { return now }
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 VICTIM"}}
+	ids := &fakeIDs{users: map[string]any{"octocat": int64(1)}}
+	opts.IDChecker = ids
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(15 * time.Minute)
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids.calls) != 1 {
+		t.Fatalf("calls = %q, want no re-check while keys are unchanged", ids.calls)
+	}
+
+	now = now.Add(15 * time.Minute)
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 ATTACKER"}}
+	ids.users["octocat"] = int64(666)
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want mismatch error")
+	}
+	if len(ids.calls) != 2 {
+		t.Errorf("calls = %q, want a forced re-check", ids.calls)
+	}
+	if got := read(t, opts.Cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want takeover keys refused", got)
+	}
+
+	// While the check fails, changed keys are not accepted either, and the
+	// verified keys stay.
+	if _, err := opts.Cache.Write("alice", []string{"ssh-ed25519 VICTIM github:octocat id=1"}); err != nil {
+		t.Fatal(err)
+	}
+	ids.users["octocat"] = github.ErrRateLimited
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want rate limit error")
+	}
+	if got, want := read(t, opts.Cache, "alice"), "ssh-ed25519 VICTIM github:octocat id=1 expires=2999-01-01T00:00:00Z\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+}
+
+func TestRunRepinDropsOldAccountKeys(t *testing.T) {
+	// Re-pinned from account 1 to 2; the key fetch fails. Keys accepted for
+	// account 1 must not survive as an outage fallback; keys accepted before
+	// pinning and keys for account 2 are kept.
+	opts, _ := pinnedSetup(t, "alice octocat id=2\n")
+	if _, err := opts.Cache.Write("alice", []string{
+		"ssh-ed25519 OLDACCOUNT github:octocat id=1",
+		"ssh-ed25519 NEWACCOUNT github:octocat id=2",
+		"ssh-ed25519 PREPIN github:octocat",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"octocat": errors.New("timeout")}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(2)}}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want fetch error")
+	}
+	want := "ssh-ed25519 NEWACCOUNT github:octocat id=2\nssh-ed25519 PREPIN github:octocat\n"
+	if got := read(t, opts.Cache, "alice"); got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+}
+
+func TestRunMismatchReportedDespiteKeys404(t *testing.T) {
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	opts, _ := pinnedSetup(t, "alice octocat id=1\n")
+	opts.Now = func() time.Time { return now }
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 ATTACKER"}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(666)}}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want mismatch error")
+	}
+	// The new owner removes their keys; the keys endpoint now says 404.
+	now = now.Add(15 * time.Minute)
+	opts.Fetcher = fakeFetcher{}
+	if err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "pinned to 1") {
+		t.Errorf("Run err = %v, want mismatch still reported", err)
+	}
+}
+
+func TestRunTransportFailureStopsRequests(t *testing.T) {
+	opts, _ := pinnedSetup(t, "a u1 id=1\nb u2 id=2\n")
+	opts.Fetcher = fakeFetcher{"u1": []string{"k1"}, "u2": []string{"k2"}}
+	ids := &fakeIDs{users: map[string]any{"u1": errors.New("i/o timeout"), "u2": int64(2)}}
+	opts.IDChecker = ids
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want error")
+	}
+	if len(ids.calls) != 1 {
+		t.Errorf("calls = %q, want requests to stop after a transport failure", ids.calls)
+	}
+}
+
+func TestRunChecksOldestFirst(t *testing.T) {
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	opts, _ := pinnedSetup(t, "a aaa id=1\nb bbb id=2\nc ccc id=3\n")
+	opts.Now = func() time.Time { return now }
+	state := map[string]idRecord{
+		"aaa": {ID: 1, Checked: now.Add(-90 * time.Minute)},
+		"bbb": {ID: 2, Checked: now.Add(-3 * time.Hour)},
+	}
+	if err := saveIDState(opts.IDStatePath, state, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"aaa": []string{"k1"}, "bbb": []string{"k2"}, "ccc": []string{"k3"}}
+	ids := &fakeIDs{users: map[string]any{"aaa": int64(1), "bbb": int64(2), "ccc": int64(3)}}
+	opts.IDChecker = ids
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for _, c := range ids.calls {
+		order = append(order, strings.Fields(c)[0])
+	}
+	if strings.Join(order, ",") != "ccc,bbb,aaa" {
+		t.Errorf("order = %v, want never-checked, then oldest", order)
+	}
+}
+
+func TestRunPinnedMidSyncReportsFailure(t *testing.T) {
+	opts, _ := pinnedSetup(t, "alice octocat\n")
+	opts.CacheLockPath = filepath.Join(filepath.Dir(opts.ConfigPath), "cache.lock")
+	// Pin the mapping while its keys are being fetched.
+	opts.Fetcher = configChangingFetcher{fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}, func() {
+		if err := os.WriteFile(opts.ConfigPath, []byte("alice octocat id=1\n"), 0o644); err != nil {
+			t.Error(err)
+		}
+	}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(1)}}
+	if err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "not checked yet") {
+		t.Errorf("Run err = %v, want unchecked pin reported", err)
+	}
+	if got := read(t, opts.Cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want no unverified keys", got)
+	}
+}
+
+type configChangingFetcher struct {
+	fakeFetcher
+	hook func()
+}
+
+func (h configChangingFetcher) Keys(ctx context.Context, user string) ([]string, error) {
+	h.hook()
+	return h.fakeFetcher.Keys(ctx, user)
 }
 
 func TestRunPinnedNotFound(t *testing.T) {
@@ -195,7 +358,7 @@ func TestRunIDCheckInterval(t *testing.T) {
 	}
 	now = now.Add(time.Minute)
 	run()
-	if len(ids.calls) != 2 || ids.calls[1] != `octocat "octocat"` {
+	if len(ids.calls) != 2 || ids.calls[1] != `octocat "octocat-1"` {
 		t.Fatalf("calls = %q, want a conditional re-check", ids.calls)
 	}
 	// After the interval, a failed re-check does not reuse the old result.
@@ -205,7 +368,7 @@ func TestRunIDCheckInterval(t *testing.T) {
 	if err := Run(context.Background(), opts); err == nil {
 		t.Fatal("Run = nil, want rate limit error")
 	}
-	if got, want := read(t, opts.Cache, "alice"), "ssh-ed25519 A github:octocat\n"; got != want {
+	if got, want := read(t, opts.Cache, "alice"), "ssh-ed25519 A github:octocat id=1\n"; got != want {
 		t.Errorf("alice = %q, want cached %q kept and new key refused", got, want)
 	}
 }

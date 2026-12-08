@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,35 +28,62 @@ const ownerPrefix = "github:"
 // Line formats a cached key line: "<key> github:<user> [expires=<RFC 3339>]".
 // The trailing fields form the key's comment, so sshd ignores them.
 func Line(key, githubUser string, expires time.Time) string {
+	return LineID(key, githubUser, 0, expires)
+}
+
+// LineID is Line for a key accepted from the GitHub account with the given
+// ID: "<key> github:<user> [id=<n>] [expires=<RFC 3339>]". An id of 0
+// records no account.
+func LineID(key, githubUser string, id int64, expires time.Time) string {
 	s := key + " " + ownerPrefix + githubUser
+	if id != 0 {
+		s += " " + config.IDPrefix + strconv.FormatInt(id, 10)
+	}
 	if !expires.IsZero() {
 		s += " " + config.ExpiresPrefix + config.FormatExpiry(expires)
 	}
 	return s
 }
 
-// ParseLine splits a cached key line produced by Line. ok is false when the
-// line carries no owner tag. err is non-nil when it carries an expiration
-// that cannot be parsed.
+// ParseLine splits a cached key line produced by Line or LineID. ok is
+// false when the line carries no owner tag. err is non-nil when it carries
+// an expiration that cannot be parsed.
 func ParseLine(line string) (key, githubUser string, expires time.Time, ok bool, err error) {
+	key, githubUser, _, expires, ok, err = ParseLineID(line)
+	return key, githubUser, expires, ok, err
+}
+
+// ParseLineID is ParseLine that also returns the account ID the key was
+// accepted from, or 0 if the line records none.
+func ParseLineID(line string) (key, githubUser string, id int64, expires time.Time, ok bool, err error) {
 	fields := strings.Fields(line)
 	n := len(fields)
 	if n > 0 {
 		if v, found := strings.CutPrefix(fields[n-1], config.ExpiresPrefix); found {
 			if expires, err = config.ParseExpiry(v); err != nil {
-				return "", "", time.Time{}, false, err
+				return "", "", 0, time.Time{}, false, err
+			}
+			n--
+		}
+	}
+	if n > 0 {
+		if v, found := strings.CutPrefix(fields[n-1], config.IDPrefix); found {
+			if id, err = config.ParseID(v); err != nil {
+				// An unparseable ID makes the line untrustworthy as a
+				// record of its account, but it still names its expiry.
+				return "", "", 0, expires, false, nil
 			}
 			n--
 		}
 	}
 	if n < 3 {
-		return "", "", expires, false, nil
+		return "", "", 0, expires, false, nil
 	}
 	user, found := strings.CutPrefix(fields[n-1], ownerPrefix)
 	if !found || user == "" {
-		return "", "", expires, false, nil
+		return "", "", 0, expires, false, nil
 	}
-	return strings.Join(fields[:n-1], " "), strings.ToLower(user), expires, true, nil
+	return strings.Join(fields[:n-1], " "), strings.ToLower(user), id, expires, true, nil
 }
 
 // Active returns the lines of cached data that still authorize logins at

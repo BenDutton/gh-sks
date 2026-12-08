@@ -140,6 +140,28 @@ func TestLineRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLineIDRoundTrip(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	line := LineID("ssh-ed25519 AAAA", "octocat", 583231, exp)
+	if want := "ssh-ed25519 AAAA github:octocat id=583231 expires=2025-06-30T15:00:00Z"; line != want {
+		t.Errorf("LineID = %q, want %q", line, want)
+	}
+	key, user, id, expires, ok, err := ParseLineID(line)
+	if err != nil || !ok || key != "ssh-ed25519 AAAA" || user != "octocat" || id != 583231 || !expires.Equal(exp) {
+		t.Errorf("ParseLineID = %q, %q, %d, %v, %v, %v", key, user, id, expires, ok, err)
+	}
+	if _, _, id, _, ok, err := ParseLineID("ssh-ed25519 AAAA github:octocat"); id != 0 || !ok || err != nil {
+		t.Errorf("ParseLineID(no id) = %d, %v, %v", id, ok, err)
+	}
+	if _, _, _, _, ok, _ := ParseLineID("ssh-ed25519 AAAA github:octocat id=01"); ok {
+		t.Error("ParseLineID accepted a malformed id")
+	}
+	// The expiry still applies at login whatever the tags hold.
+	if got := Active([]byte(line+"\n"), exp); len(got) != 0 {
+		t.Errorf("Active at expiry = %q, want empty", got)
+	}
+}
+
 func TestActive(t *testing.T) {
 	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
 	data := []byte("ssh-ed25519 PERM github:alice\n" +

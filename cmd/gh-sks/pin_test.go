@@ -56,6 +56,26 @@ func TestAddPinsID(t *testing.T) {
 	}
 }
 
+func TestAddRefusesSilentRepin(t *testing.T) {
+	// The name changed hands since the mapping was pinned. Re-running add
+	// to extend the expiration must not grant the new account access.
+	cfg := "root octocat id=1 expires=2999-01-01T00:00:00Z\n"
+	a, path, _ := pinApp(t, cfg, fakeLookup{"octocat": int64(666)})
+	err := a.add(context.Background(), []string{"root", "octocat", "--expires", "2999-06-01T00:00:00Z"})
+	if err == nil || !strings.Contains(err.Error(), "sudo gh-sks add --repin root octocat --expires 2999-06-01T00:00:00Z") {
+		t.Errorf("add = %v, want refusal naming the --repin command", err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != cfg {
+		t.Errorf("config changed: %q", b)
+	}
+	if err := a.add(context.Background(), []string{"--repin", "root", "octocat"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "root octocat id=666\n" {
+		t.Errorf("config after --repin = %q", b)
+	}
+}
+
 func TestAddFailsWithoutID(t *testing.T) {
 	for name, err := range map[string]error{
 		"limited": github.ErrRateLimited,

@@ -38,10 +38,12 @@ const usage = `Usage: gh-sks <command> [arguments]
 Let GitHub users log in over SSH using the public keys on their GitHub account.
 
 Commands:
-  add <linux_user> <github_user> [--expires <time>]
+  add [--repin] <linux_user> <github_user> [--expires <time>]
                                       Allow a GitHub user to log in as a Linux user,
                                       optionally until an RFC 3339 time such as
-                                      2025-06-30T17:00:00Z
+                                      2025-06-30T17:00:00Z. --repin moves an
+                                      existing pin to the account that holds
+                                      the name now
   remove <linux_user> <github_user>   Remove a mapping
   pin <linux_user> <github_user> | --all
                                       Pin existing mappings to their GitHub user ID
@@ -192,31 +194,38 @@ func mappingArgs(cmd string, args []string) (config.Mapping, error) {
 	return m, nil
 }
 
-const addUsage = usageError("usage: gh-sks add <linux_user> <github_user> [--expires <RFC 3339 time>]")
+const addUsage = usageError("usage: gh-sks add [--repin] <linux_user> <github_user> [--expires <RFC 3339 time>]")
 
-// addArgs parses add's arguments. --expires may appear before or after the
-// positional arguments, as "--expires X" or "--expires=X".
-func (a *app) addArgs(args []string) (config.Mapping, error) {
+// addArgs parses add's arguments. Flags may appear before or after the
+// positional arguments; --expires as "--expires X" or "--expires=X".
+func (a *app) addArgs(args []string) (m config.Mapping, repin bool, err error) {
 	var pos []string
 	var expires string
 	haveExpires := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--repin" || arg == "-repin" {
+			if repin {
+				return config.Mapping{}, false, addUsage
+			}
+			repin = true
+			continue
+		}
 		name, val, hasVal := strings.Cut(arg, "=")
 		if name != "--expires" && name != "-expires" {
 			if strings.HasPrefix(arg, "-") {
-				return config.Mapping{}, addUsage
+				return config.Mapping{}, false, addUsage
 			}
 			pos = append(pos, arg)
 			continue
 		}
 		if haveExpires {
-			return config.Mapping{}, addUsage
+			return config.Mapping{}, false, addUsage
 		}
 		haveExpires = true
 		if !hasVal {
 			if i+1 >= len(args) {
-				return config.Mapping{}, addUsage
+				return config.Mapping{}, false, addUsage
 			}
 			i++
 			val = args[i]
@@ -224,25 +233,25 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 		expires = val
 	}
 	if len(pos) != 2 {
-		return config.Mapping{}, addUsage
+		return config.Mapping{}, false, addUsage
 	}
-	m, err := config.NewMapping(pos[0], pos[1])
+	m, err = config.NewMapping(pos[0], pos[1])
 	if err != nil {
-		return config.Mapping{}, usageError(err.Error())
+		return config.Mapping{}, false, usageError(err.Error())
 	}
 	if haveExpires {
 		if m.Expires, err = config.ParseExpiry(expires); err != nil {
-			return config.Mapping{}, usageError(err.Error())
+			return config.Mapping{}, false, usageError(err.Error())
 		}
 		if m.Expired(a.now()) {
-			return config.Mapping{}, usageError(fmt.Sprintf("expiration %s is not in the future", config.FormatExpiry(m.Expires)))
+			return config.Mapping{}, false, usageError(fmt.Sprintf("expiration %s is not in the future", config.FormatExpiry(m.Expires)))
 		}
 	}
-	return m, nil
+	return m, repin, nil
 }
 
 func (a *app) add(ctx context.Context, args []string) error {
-	m, err := a.addArgs(args)
+	m, repin, err := a.addArgs(args)
 	if err != nil {
 		return err
 	}
@@ -258,7 +267,18 @@ func (a *app) add(ctx context.Context, args []string) error {
 	if m.ID, err = a.githubID(ctx, m.GitHubUser); err != nil {
 		return err
 	}
-	res, err := config.Add(a.paths.ConfigFile, m)
+	addFn := config.Add
+	if repin {
+		addFn = config.Repin
+	}
+	res, err := addFn(a.paths.ConfigFile, m)
+	var pce *config.PinChangedError
+	if errors.As(err, &pce) {
+		// The name changed hands. Granting the new account access must be a
+		// deliberate choice, not a side effect of changing an expiration.
+		return fmt.Errorf("%w; nothing was changed. If the new account should have access, run: %s",
+			err, config.AddCommand(m.LinuxUser, m.GitHubUser, m.Expires, true))
+	}
 	if err != nil {
 		return err
 	}
@@ -359,14 +379,15 @@ func (a *app) pin(ctx context.Context, args []string) error {
 
 	ids := map[string]int64{}
 	var errs []error
-	found, alreadyPinned := false, 0
+	found := false
+	var alreadyPinned []config.Mapping
 	for _, m := range cfg.Mappings {
 		if only != nil && !m.Equal(*only) {
 			continue
 		}
 		found = true
 		if m.Pinned() {
-			alreadyPinned++
+			alreadyPinned = append(alreadyPinned, m)
 			continue
 		}
 		if _, done := ids[m.GitHubUser]; done {
@@ -407,8 +428,12 @@ func (a *app) pin(ctx context.Context, args []string) error {
 		a.log.Info("Pinned mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser, "github_id", m.ID)
 	}
 	switch {
-	case n == 0 && len(errs) == 0 && alreadyPinned > 0:
-		a.log.Info("Already pinned; run 'sudo gh-sks add' to pin a mapping to a different account")
+	case n == 0 && len(errs) == 0 && only != nil && len(alreadyPinned) > 0:
+		m := alreadyPinned[0]
+		a.log.Info("Already pinned; to pin it to the account that holds the name now, run the fix",
+			"github_id", m.ID, "fix", config.AddCommand(m.LinuxUser, m.GitHubUser, m.Expires, true))
+	case n == 0 && len(errs) == 0 && len(alreadyPinned) > 0:
+		a.log.Info("All mappings are already pinned. To pin one to the account that holds the name now, run 'sudo gh-sks add --repin <linux_user> <github_user>', with --expires to keep an expiration")
 	case n == 0 && len(errs) == 0:
 		a.log.Info("No mappings to pin")
 	}
