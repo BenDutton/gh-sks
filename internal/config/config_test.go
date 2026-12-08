@@ -316,3 +316,46 @@ func TestAddUpdatesFrom(t *testing.T) {
 		t.Fatalf("Remove restricted = %v, %v", removed, err)
 	}
 }
+
+func TestParseFromLimitsEntries(t *testing.T) {
+	ips := make([]string, MaxFromEntries+1)
+	for i := range ips {
+		ips[i] = fmt.Sprintf("10.0.%d.%d", i/256, i%256)
+	}
+	if _, err := ParseFrom(strings.Join(ips, ",")); err == nil {
+		t.Errorf("ParseFrom accepted %d entries", len(ips))
+	}
+	// The largest accepted list, written as a mapping line, must load back.
+	for i := range ips {
+		ips[i] = fmt.Sprintf("2001:db8:%x:%x::/64", i, i)
+	}
+	from, err := ParseFrom(strings.Join(ips[:MaxFromEntries], ","))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "users")
+	m := Mapping{LinuxUser: "alice", GitHubUser: "octocat", Expires: time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC), From: from}
+	if _, err := Add(path, m); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Load(path)
+	if err != nil || len(f.Mappings) != 1 || f.Mappings[0] != m {
+		t.Errorf("Load = %+v, %v", f, err)
+	}
+}
+
+func TestParseOverlongLines(t *testing.T) {
+	// A line that fits the reader but exceeds MaxFromEntries is skipped as
+	// malformed; the rest of the file still loads.
+	in := "alice octocat from=" + strings.TrimSuffix(strings.Repeat("10.0.0.0/8,", 8192), ",") + "\nbob defunkt\n"
+	f, err := Parse(strings.NewReader(in))
+	if err != nil || len(f.Mappings) != 1 || len(f.Malformed) != 1 {
+		t.Errorf("Parse = %d mappings, %d malformed, %v", len(f.Mappings), len(f.Malformed), err)
+	}
+	// One beyond the reader limit fails the read rather than silently
+	// dropping the lines after it.
+	in = "alice octocat from=" + strings.Repeat("10.0.0.0/8,", maxLine/11+1) + "\nbob defunkt\n"
+	if _, err := Parse(strings.NewReader(in)); err == nil {
+		t.Error("Parse accepted a line beyond the reader limit")
+	}
+}

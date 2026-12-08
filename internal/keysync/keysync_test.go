@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -186,6 +187,42 @@ func TestAcquireLockRejectsSymlink(t *testing.T) {
 	}
 }
 
+// A FIFO planted at the lock path must be rejected, not block the open
+// (which would also bypass waitLock's context deadline).
+func TestLocksRejectFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.lock")
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	go func() {
+		unlock, err := acquireLock(path, -1, -1)
+		if err == nil {
+			unlock()
+		}
+		done <- err
+	}()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		unlock, err := waitLock(ctx, path, -1, -1)
+		if err == nil {
+			unlock()
+		}
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("lock on FIFO succeeded, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("opening a FIFO lock path blocked")
+		}
+	}
+}
+
 func TestRunExpiringMappings(t *testing.T) {
 	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
 	opts, cache := setup(t, "alice octocat expires=2025-06-30T15:00:00Z\n"+ // expires exactly now
@@ -302,10 +339,13 @@ func TestRunSourceRestrictions(t *testing.T) {
 		"alice": `from="10.8.0.0/16,203.0.113.7" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:octocat` + "\n" +
 			"ssh-rsa DEF github:defunkt\n",
 		"bob": `from="2001:db8::/32" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:octocat expires=2025-07-01T00:00:00Z` + "\n",
-		// The shared key is dropped entirely; shared's other key stays.
-		"carol": "ssh-rsa OWN github:shared\n",
-		"dave":  `from="10.8.0.0/16" ssh-ed25519 TEMP github:temp expires=2025-08-01T00:00:00Z` + "\n",
-		"erin":  "",
+		// The shared key is withheld entirely; shared's other key stays.
+		"carol": `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:octocat` + "\n" +
+			"#gh-sks-withheld ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto comment github:shared\n" +
+			"ssh-rsa OWN github:shared\n",
+		"dave": `from="10.8.0.0/16" ssh-ed25519 TEMP github:temp expires=2025-08-01T00:00:00Z` + "\n",
+		"erin": `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 TEMP github:temp` + "\n" +
+			`#gh-sks-withheld from="10.9.0.0/16" ssh-ed25519 TEMP github:temp` + "\n",
 		"frank": `from="10.8.0.0/16" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:octocat` + "\n" +
 			`from="10.8.0.0/16" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto github:twin` + "\n",
 		"grace": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto comment github:shared\nssh-rsa OWN github:shared\n",
@@ -313,6 +353,12 @@ func TestRunSourceRestrictions(t *testing.T) {
 	} {
 		if got := read(t, cache, user); got != want {
 			t.Errorf("%s = %q, want %q", user, got, want)
+		}
+	}
+	// Withheld lines never reach sshd.
+	for user, want := range map[string]string{"carol": "ssh-rsa OWN github:shared\n", "erin": ""} {
+		if got := string(keycache.Active([]byte(read(t, cache, user)), now)); got != want {
+			t.Errorf("Active(%s) = %q, want %q", user, got, want)
 		}
 	}
 	for _, want := range []string{
@@ -352,5 +398,45 @@ func TestRunSourceRestrictionAppliesDuringOutage(t *testing.T) {
 	}
 	if got, want := read(t, cache, "bob"), "ssh-rsa FLAKY github:flaky\n"; got != want {
 		t.Errorf("bob = %q, want %q (restriction removed)", got, want)
+	}
+}
+
+// A key withheld for conflicting restrictions must stay withheld when a
+// later sync cannot reach GitHub for the restricted owner but fetches the
+// unrestricted one, rather than being served unrestricted again.
+func TestRunConflictSurvivesOutage(t *testing.T) {
+	opts, cache := setup(t, "carol octocat from=10.8.0.0/16\ncarol shared\n")
+	const k = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto"
+	opts.Fetcher = fakeFetcher{"octocat": []string{k}, "shared": []string{k, "ssh-rsa OWN"}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	first := read(t, cache, "carol")
+
+	opts.Fetcher = fakeFetcher{"octocat": errors.New("timeout"), "shared": []string{k, "ssh-rsa OWN"}}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+	got := read(t, cache, "carol")
+	if got != first {
+		t.Errorf("carol after outage = %q, want unchanged %q", got, first)
+	}
+	if served := string(keycache.Active([]byte(got), time.Now())); served != "ssh-rsa OWN github:shared\n" {
+		t.Errorf("served = %q, want only the unconflicted key", served)
+	}
+
+	// Once the restrictions agree, the key is served again even while the
+	// restricted owner is still unreachable.
+	if err := os.WriteFile(opts.ConfigPath, []byte("carol octocat from=10.8.0.0/16\ncarol shared from=10.8.0.0/16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+	want := `from="10.8.0.0/16" ` + k + " github:octocat\n" +
+		`from="10.8.0.0/16" ` + k + " github:shared\n" +
+		`from="10.8.0.0/16" ssh-rsa OWN github:shared` + "\n"
+	if got := read(t, cache, "carol"); got != want {
+		t.Errorf("carol after agreement = %q, want %q", got, want)
 	}
 }

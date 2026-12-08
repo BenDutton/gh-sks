@@ -148,7 +148,7 @@ deploy ci from=10.8.0.0/16,203.0.113.7</code></pre>
 
           <div class="card">
             <h3 class="card-title">Remove Mapping</h3>
-            <p>Revoke a GitHub user's SSH access. Takes effect on the next sync.</p>
+            <p>Revoke a GitHub user's SSH access. Takes effect immediately, even if GitHub is unreachable. Existing SSH sessions stay open.</p>
             <div class="cmd-block">
               <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">remove</span> <span class="cmd-arg">&lt;linux_user&gt; &lt;github_user&gt;</span></code></pre>
               <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks remove <linux_user> <github_user>"></button>

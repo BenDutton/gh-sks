@@ -99,6 +99,21 @@ var expiryRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]
 // FormatExpiry formats t as stored in the mapping file and key cache.
 func FormatExpiry(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
+// MaxFromEntries caps a source address list so a mapping line stays far
+// below the line length the mapping file reader accepts.
+const MaxFromEntries = 256
+
+// maxLine is the longest mapping file line the reader accepts. A line within
+// MaxFromEntries is at most about 11 KB; the margin lets an over-long
+// hand-edited line be reported as malformed instead of failing the read.
+const maxLine = 1 << 20
+
+func newScanner(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(nil, maxLine)
+	return sc
+}
+
 // ParseFrom parses a comma-separated list of IPv4/IPv6 addresses and CIDR
 // ranges, such as 10.8.0.0/16,203.0.113.7, and returns it in canonical form:
 // each entry normalized, single-address ranges (/32, /128) written as plain
@@ -113,8 +128,12 @@ func ParseFrom(s string) (string, error) {
 	if s == "" {
 		return "", errors.New("empty source address list: want IPv4/IPv6 addresses or CIDR ranges such as 10.8.0.0/16,203.0.113.7")
 	}
+	entries := strings.Split(s, ",")
+	if len(entries) > MaxFromEntries {
+		return "", fmt.Errorf("too many source addresses (%d): at most %d are allowed; use wider CIDR ranges", len(entries), MaxFromEntries)
+	}
 	var prefixes []netip.Prefix
-	for _, entry := range strings.Split(s, ",") {
+	for _, entry := range entries {
 		p, err := parseFromEntry(entry)
 		if err != nil {
 			return "", err
@@ -248,7 +267,7 @@ func parseLine(line string) (m Mapping, skip bool, err error) {
 // Parse reads mappings from r.
 func Parse(r io.Reader) (File, error) {
 	var f File
-	sc := bufio.NewScanner(r)
+	sc := newScanner(r)
 	for sc.Scan() {
 		line := sc.Text()
 		m, skip, err := parseLine(line)
@@ -306,7 +325,7 @@ func Add(path string, m Mapping) (AddResult, error) {
 	}
 	var out bytes.Buffer
 	found, changed := false, false
-	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc := newScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {
@@ -354,7 +373,7 @@ func Remove(path string, m Mapping) (bool, error) {
 	}
 	var out bytes.Buffer
 	removed := false
-	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc := newScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {

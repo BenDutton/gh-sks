@@ -5,6 +5,7 @@ package keycache
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -16,11 +17,22 @@ import (
 	"github.com/BenDutton/gh-sks/internal/config"
 )
 
+// ErrNotRegular means a cache entry is a symlink or other non-regular file.
+// Such entries are never read through; Write replaces them.
+var ErrNotRegular = errors.New("not a regular file")
+
 // ownerPrefix tags each cached key with the GitHub user it came from.
 const ownerPrefix = "github:"
 
 // fromOption is the OpenSSH key option that limits a key to source addresses.
 const fromOption = "from="
+
+// withheldPrefix starts the line of a key that sync withholds because one
+// Linux user is granted it under conflicting source address restrictions.
+// The line is an authorized_keys comment, so sshd never accepts the key,
+// and 'gh-sks keys' drops it; sync reads it back to keep detecting the
+// conflict while GitHub is unreachable.
+const withheldPrefix = "#gh-sks-withheld "
 
 // Entry is one cached key and the grant that authorizes it.
 type Entry struct {
@@ -28,10 +40,12 @@ type Entry struct {
 	GitHubUser string    // the GitHub user the key came from
 	Expires    time.Time // zero when the grant does not expire
 	From       string    // canonical source address list; empty for any address
+	Withheld   bool      // stored as a comment line that never authorizes a login
 }
 
 // String formats e as a cached key line:
-// "[from="<addresses>"] <key> github:<user> [expires=<RFC 3339>]".
+// "[from="<addresses>"] <key> github:<user> [expires=<RFC 3339>]",
+// prefixed with "#gh-sks-withheld " when e is withheld.
 //
 // The source restriction is written as a leading OpenSSH key option, so
 // sshd enforces it on the line exactly as cached, including by older
@@ -45,6 +59,9 @@ func (e Entry) String() string {
 	if !e.Expires.IsZero() {
 		s += " " + config.ExpiresPrefix + config.FormatExpiry(e.Expires)
 	}
+	if e.Withheld {
+		s = withheldPrefix + s
+	}
 	return s
 }
 
@@ -57,6 +74,9 @@ func Line(key, githubUser string, expires time.Time) string {
 // when the line carries no owner tag. err is non-nil when it carries an
 // expiration or source address restriction that cannot be parsed.
 func ParseLine(line string) (e Entry, ok bool, err error) {
+	if rest, found := strings.CutPrefix(strings.TrimLeft(line, " \t"), withheldPrefix); found {
+		line, e.Withheld = rest, true
+	}
 	fields := strings.Fields(line)
 	start, n := 0, len(fields)
 	if n > 0 {
@@ -96,7 +116,8 @@ func ParseLine(line string) (e Entry, ok bool, err error) {
 // now. Lines whose expiration has passed, or whose expiration or source
 // address restriction cannot be parsed, are dropped, so expiry is enforced
 // at login without contacting GitHub or waiting for the next sync and a
-// damaged restriction never turns into unrestricted access.
+// damaged restriction never turns into unrestricted access. Withheld lines
+// are dropped too.
 func Active(data []byte, now time.Time) []byte {
 	var out []byte
 	for _, line := range strings.SplitAfter(string(data), "\n") {
@@ -104,7 +125,7 @@ func Active(data []byte, now time.Time) []byte {
 			continue
 		}
 		e, _, err := ParseLine(line)
-		if err != nil || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
+		if err != nil || e.Withheld || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
 			continue
 		}
 		out = append(out, line...)
@@ -145,11 +166,15 @@ func (c Cache) Read(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(p)
+	f, err := openEntry(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
-	return b, err
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // Render formats keys as authorized_keys content.
@@ -172,10 +197,13 @@ func (c Cache) Write(name string, keys []string) (bool, error) {
 	}
 	want := Render(keys)
 	have, err := c.Read(name)
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrNotRegular):
+		// Replace or remove the bogus entry below. Neither the rename nor
+		// the unlink follows it.
+	case err != nil:
 		return false, err
-	}
-	if string(have) == string(want) {
+	case string(have) == string(want):
 		return false, nil
 	}
 	if len(want) == 0 {

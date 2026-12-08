@@ -34,15 +34,20 @@ type Fetcher interface {
 
 // Options configures a sync run.
 type Options struct {
-	ConfigPath  string
-	Cache       keycache.Cache
-	LockPath    string // ignored in dry-run mode
-	DryRun      bool
-	Fetcher     Fetcher
-	Logger      *slog.Logger
-	Out         io.Writer // dry-run key listings
-	Concurrency int
-	Now         func() time.Time // defaults to time.Now
+	ConfigPath string
+	Cache      keycache.Cache
+	LockPath   string // ignored in dry-run mode
+	// CacheLockPath, when set, serialises cache writes with Remove. The
+	// sync holds it only while committing, after keys have been fetched,
+	// and re-reads the config under it so a mapping removed mid-sync is
+	// never written back. Ignored in dry-run mode.
+	CacheLockPath string
+	DryRun        bool
+	Fetcher       Fetcher
+	Logger        *slog.Logger
+	Out           io.Writer // dry-run key listings
+	Concurrency   int
+	Now           func() time.Time // defaults to time.Now
 }
 
 func (o Options) now() time.Time {
@@ -98,43 +103,47 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	// Drop expired grants before fetching so they never reach the cache.
-	// When a pair is listed more than once with the same source address
-	// restriction, the latest expiration wins and a non-expiring line wins
-	// over any expiring one. Lines with different restrictions stay separate
-	// grants; dropConflicts below keeps them from widening each other.
 	now := opts.now()
-	type grant struct{ linux, gh, from string }
-	expiry := map[grant]time.Time{}
-	var active []config.Mapping
-	for _, m := range cfg.Mappings {
-		if m.Expired(now) {
-			log.Info("Skipping expired mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expired", config.FormatExpiry(m.Expires))
-			continue
-		}
-		g := grant{m.LinuxUser, m.GitHubUser, m.From}
-		cur, dup := expiry[g]
-		switch {
-		case !dup:
-			active = append(active, m)
-			expiry[g] = m.Expires
-		case cur.IsZero():
-		case m.Expires.IsZero() || m.Expires.After(cur):
-			expiry[g] = m.Expires
-		}
-	}
+	active, expiry := activeMappings(cfg.Mappings, now, log)
 
 	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency)
 
-	var errs []error
-	for _, gh := range slices.Sorted(maps.Keys(results)) {
-		if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
-			errs = append(errs, fmt.Errorf("github %s: %w", gh, err))
+	if !opts.DryRun && opts.CacheLockPath != "" {
+		unlock, err := waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
+		if err != nil {
+			return err
 		}
+		defer unlock()
+		// The config may have changed while keys were being fetched. Commit
+		// only what it says now, so a concurrent 'gh-sks remove' cannot be
+		// undone and a changed expiration is honoured. Pairs whose GitHub
+		// user was not fetched by this run are picked up by the next sync.
+		latest, err := config.Load(opts.ConfigPath)
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("config file not found: %s", opts.ConfigPath)
+		}
+		if err != nil {
+			return fmt.Errorf("reading config: %w", err)
+		}
+		active, expiry = activeMappings(latest.Mappings, now, nil)
+		active = slices.DeleteFunc(active, func(m config.Mapping) bool {
+			_, ok := results[m.GitHubUser]
+			return !ok
+		})
 	}
 
 	userMappings := map[string][]config.Mapping{}
+	fetched := map[string]bool{}
 	for _, m := range active {
+		fetched[m.GitHubUser] = true
 		userMappings[m.LinuxUser] = append(userMappings[m.LinuxUser], m)
+	}
+
+	var errs []error
+	for _, gh := range slices.Sorted(maps.Keys(fetched)) {
+		if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("github %s: %w", gh, err))
+		}
 	}
 
 	var updated, unchanged, removed, failed int
@@ -181,7 +190,8 @@ func Run(ctx context.Context, opts Options) error {
 				ml.Error("Failed to fetch keys; keeping cached keys", "err", r.err)
 				// Re-tag preserved keys with the current expiration and
 				// source restriction so a change takes effect even while
-				// GitHub is down.
+				// GitHub is down. This includes keys withheld for a
+				// conflict, so a conflict stays detected during an outage.
 				src = cachedByUser[gh]
 			case len(r.keys) == 0:
 				ml.Warn("GitHub user has no public SSH keys")
@@ -193,8 +203,9 @@ func Run(ctx context.Context, opts Options) error {
 				entries = append(entries, keycache.Entry{Key: k, GitHubUser: gh, Expires: exp, From: m.From})
 			}
 		}
+		markConflicts(entries, l)
 		keys := make([]string, 0, len(entries))
-		for _, e := range dropConflicts(entries, l) {
+		for _, e := range entries {
 			keys = append(keys, e.String())
 		}
 
@@ -269,6 +280,40 @@ func Run(ctx context.Context, opts Options) error {
 	return errors.Join(errs...)
 }
 
+// grant identifies a mapping by its pair and source address restriction.
+type grant struct{ linux, gh, from string }
+
+// activeMappings drops expired grants and repeated grants, returning each
+// remaining grant once with its effective expiration. When a pair is listed
+// more than once with the same source address restriction, the latest
+// expiration wins and a non-expiring line wins over any expiring one. Lines
+// with different restrictions stay separate grants; markConflicts keeps
+// them from widening each other. Skipped grants are logged when log is
+// non-nil.
+func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]config.Mapping, map[grant]time.Time) {
+	expiry := map[grant]time.Time{}
+	var active []config.Mapping
+	for _, m := range ms {
+		if m.Expired(now) {
+			if log != nil {
+				log.Info("Skipping expired mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expired", config.FormatExpiry(m.Expires))
+			}
+			continue
+		}
+		g := grant{m.LinuxUser, m.GitHubUser, m.From}
+		cur, dup := expiry[g]
+		switch {
+		case !dup:
+			active = append(active, m)
+			expiry[g] = m.Expires
+		case cur.IsZero():
+		case m.Expires.IsZero() || m.Expires.After(cur):
+			expiry[g] = m.Expires
+		}
+	}
+	return active, expiry
+}
+
 func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {
 	var users []string
 	seen := make(map[string]bool, len(mappings))
@@ -300,8 +345,9 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 }
 
 // parseCachedKeys returns the bare keys in cached data grouped by the GitHub
-// user they came from, without their expiration or source restriction. Lines
-// with an unparseable expiration or restriction are dropped.
+// user they came from, without their expiration or source restriction.
+// Keys withheld for a conflict are included. Lines with an unparseable
+// expiration or restriction are dropped.
 func parseCachedKeys(data []byte) map[string][]string {
 	byUser := map[string][]string{}
 	for _, line := range strings.Split(string(data), "\n") {
@@ -315,13 +361,15 @@ func parseCachedKeys(data []byte) map[string][]string {
 	return byUser
 }
 
-// dropConflicts removes every entry for a key that one Linux user would be
-// granted under different source address restrictions, including no
+// markConflicts withholds every entry for a key that one Linux user would
+// be granted under different source address restrictions, including no
 // restriction at all. sshd accepts a key if any of its lines permits the
 // connection, so serving such a key would let the least restrictive grant
-// silently widen the others. Dropping it fails closed and logs a warning
-// so the admin can make the restrictions agree.
-func dropConflicts(entries []keycache.Entry, l *slog.Logger) []keycache.Entry {
+// silently widen the others. Withheld entries stay in the cache as comment
+// lines that sshd and 'gh-sks keys' ignore, so the conflict is still known
+// when a later sync cannot reach GitHub for one of the owners. A warning
+// lets the admin make the restrictions agree.
+func markConflicts(entries []keycache.Entry, l *slog.Logger) {
 	type seen struct {
 		from     []string
 		ghUsers  []string
@@ -360,13 +408,9 @@ func dropConflicts(entries []keycache.Entry, l *slog.Logger) []keycache.Entry {
 		l.Warn("Not serving key granted with different source address restrictions; make the from= values of these mappings agree",
 			"key", fingerprint(id), "github_users", strings.Join(s.ghUsers, ","), "from", strings.Join(from, " | "))
 	}
-	out := entries[:0:0]
-	for _, e := range entries {
-		if !byKey[keyID(e.Key)].conflict {
-			out = append(out, e)
-		}
+	for i := range entries {
+		entries[i].Withheld = byKey[keyID(entries[i].Key)].conflict
 	}
-	return out
 }
 
 // keyID identifies a public key by its type and base64 blob, ignoring any
