@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"os/user"
@@ -129,16 +130,20 @@ func Check(ctx context.Context, opts Options) *Report {
 
 	r := &Report{Now: opts.Now(), StateFile: opts.Paths.StateFile}
 
-	// Sync and 'gh-sks remove' change the config, caches and state file
-	// while holding these locks exclusively. Hold them shared while reading
-	// all three so they describe one consistent point in time.
-	release, consistent := sharedLocks(ctx, opts.LockWait, opts.Paths.LockFile, opts.Paths.CacheLock)
+	// Sync commits caches and saves its state file, and 'gh-sks remove'
+	// edits the config and caches, while holding the cache lock exclusively.
+	// Hold it shared while reading all three so they describe one point in
+	// time. Writers wait for this lock, so a status run only delays them;
+	// status never touches the sync lock, which sync takes non-blocking to
+	// detect another sync.
+	release, consistent := sharedLocks(ctx, opts.LockWait, opts.Paths.CacheLock)
 	if !consistent {
 		r.unchecked("A sync or removal was still running after %s; cached key counts were not compared with the last fetch", opts.LockWait)
 	}
 	mappings := r.checkConfig(opts)
 	st := r.checkState(opts)
 	r.checkMappings(opts, mappings, st, consistent)
+	r.checkUnconfiguredCache(opts, mappings, consistent)
 	release()
 
 	r.checkTimer(ctx, opts)
@@ -630,4 +635,50 @@ func activeKeysByGitHubUser(data []byte, now time.Time) map[string]int {
 		}
 	}
 	return counts
+}
+
+// checkUnconfiguredCache reports cached keys that still authorize logins but
+// belong to no configured mapping, for example after a mapping was deleted
+// from the config by hand. 'gh-sks keys' serves the cache without consulting
+// the config, so these keep working until the next sync revokes them.
+func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping, consistent bool) {
+	if !consistent {
+		return
+	}
+	cache := keycache.Cache{Dir: opts.Paths.CacheDir, UID: -1, GID: -1}
+	users, err := cache.Users()
+	if err != nil {
+		r.problem("Cannot list cached keys in %s: %v", opts.Paths.CacheDir, err)
+		return
+	}
+	configured := map[string]bool{}
+	for _, m := range mappings {
+		configured[m.LinuxUser+"\x00"+m.GitHubUser] = true
+	}
+	for _, linuxUser := range users {
+		data, err := cache.Read(linuxUser)
+		if err != nil {
+			continue // reported by checkMappings for configured users
+		}
+		counts := map[string]int{}
+		untagged := 0
+		for _, line := range strings.Split(string(keycache.Active(data, r.Now)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			_, gh, _, ok, err := keycache.ParseLine(line)
+			switch {
+			case err != nil || !ok:
+				untagged++
+			case !configured[linuxUser+"\x00"+gh]:
+				counts[gh]++
+			}
+		}
+		for _, gh := range slices.Sorted(maps.Keys(counts)) {
+			r.problem("%s <- %s: not in the config but %d cached key(s) still authorize logins; run 'sudo gh-sks sync' to revoke them", linuxUser, gh, counts[gh])
+		}
+		if untagged > 0 {
+			r.problem("%s: %d cached key(s) not added by gh-sks still authorize logins; run 'sudo gh-sks sync' to remove them", linuxUser, untagged)
+		}
+	}
 }

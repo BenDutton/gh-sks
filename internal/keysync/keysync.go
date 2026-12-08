@@ -101,23 +101,43 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		log.Warn("Ignoring unreadable sync state; fetch history starts over", "path", opts.StatePath, "err", err)
 	}
-	started := opts.Now().UTC()
-	runErr := run(ctx, opts, log, st)
-	finished := opts.Now().UTC()
-	st.LastRun = &syncstate.Run{Started: started, Finished: finished}
-	if runErr != nil {
-		st.LastRun.Errors = strings.Split(runErr.Error(), "\n")
-	} else {
-		st.LastSuccessfulRun = &finished
-	}
-	if err := syncstate.Save(opts.StatePath, st, opts.Cache.UID, opts.Cache.GID); err != nil {
-		log.Warn("Failed to record sync state; 'gh-sks status' may be out of date", "path", opts.StatePath, "err", err)
-	}
+	rec := &recorder{opts: opts, log: log, st: st, started: opts.Now().UTC()}
+	runErr := run(ctx, opts, log, rec)
+	rec.save(runErr) // no-op if run already saved under the cache lock
 	return runErr
 }
 
-// run performs the sync. When st is non-nil, fetch outcomes are recorded in it.
-func run(ctx context.Context, opts Options, log *slog.Logger, st *syncstate.State) error {
+// recorder writes the sync state file once per run. 'gh-sks status' reads
+// the state file and caches under a shared cache lock, so a run that commits
+// caches saves its state before releasing that lock; the two then always
+// describe the same run.
+type recorder struct {
+	opts    Options
+	log     *slog.Logger
+	st      *syncstate.State
+	started time.Time
+	saved   bool
+}
+
+func (r *recorder) save(runErr error) {
+	if r == nil || r.saved {
+		return
+	}
+	r.saved = true
+	finished := r.opts.Now().UTC()
+	r.st.LastRun = &syncstate.Run{Started: r.started, Finished: finished}
+	if runErr != nil {
+		r.st.LastRun.Errors = strings.Split(runErr.Error(), "\n")
+	} else {
+		r.st.LastSuccessfulRun = &finished
+	}
+	if err := syncstate.Save(r.opts.StatePath, r.st, r.opts.Cache.UID, r.opts.Cache.GID); err != nil {
+		r.log.Warn("Failed to record sync state; 'gh-sks status' may be out of date", "path", r.opts.StatePath, "err", err)
+	}
+}
+
+// run performs the sync. When rec is non-nil, fetch outcomes are recorded.
+func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (retErr error) {
 	cfg, err := config.Load(opts.ConfigPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("config file not found: %s", opts.ConfigPath)
@@ -137,8 +157,8 @@ func run(ctx context.Context, opts Options, log *slog.Logger, st *syncstate.Stat
 	active, expiry := activeMappings(cfg.Mappings, now, log)
 
 	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency, opts.Now)
-	if st != nil {
-		record(st, results)
+	if rec != nil {
+		record(rec.st, results)
 	}
 
 	if !opts.DryRun && opts.CacheLockPath != "" {
@@ -147,6 +167,9 @@ func run(ctx context.Context, opts Options, log *slog.Logger, st *syncstate.Stat
 			return err
 		}
 		defer unlock()
+		// Deferred after unlock, so it runs first: the state is saved while
+		// the cache lock is still held.
+		defer func() { rec.save(retErr) }()
 		// The config may have changed while keys were being fetched. Commit
 		// only what it says now, so a concurrent 'gh-sks remove' cannot be
 		// undone and a changed expiration is honoured. Pairs whose GitHub

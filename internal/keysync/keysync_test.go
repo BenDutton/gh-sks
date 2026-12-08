@@ -424,3 +424,47 @@ func (c countingFetcher) Keys(ctx context.Context, user string) ([]string, error
 	c.mu.Unlock()
 	return c.fakeFetcher.Keys(ctx, user)
 }
+
+// A status reader holds the cache lock shared. Sync must wait for it rather
+// than fail, and must save its state inside the same cache-lock window as
+// its cache writes so readers never see one without the other.
+func TestRunWaitsForStatusReaderAndSavesStateUnderCacheLock(t *testing.T) {
+	opts, cache := setup(t, "alice octocat\n")
+	opts.CacheLockPath = filepath.Join(t.TempDir(), "cache.lock")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}
+
+	f, err := os.OpenFile(opts.CacheLockPath, os.O_CREATE|os.O_RDONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), opts) }()
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned %v while a status reader held the cache lock", err)
+	default:
+	}
+	if _, err := os.Stat(opts.StatePath); err == nil {
+		t.Error("state saved before the cache lock was acquired")
+	}
+	if got := read(t, cache, "alice"); got != "" {
+		t.Errorf("cache written before the cache lock was acquired: %q", got)
+	}
+
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if st, err := syncstate.Load(opts.StatePath); err != nil || st.LastRun == nil {
+		t.Errorf("state after run = %+v, %v", st, err)
+	}
+}

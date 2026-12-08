@@ -465,8 +465,8 @@ func TestPartiallyMissingCachedKeys(t *testing.T) {
 	}
 }
 
-// holdSyncLock takes the sync lock exclusively the way a running sync does.
-func holdSyncLock(t *testing.T, path string) (release func()) {
+// holdLock takes a lock exclusively the way sync or remove does.
+func holdLock(t *testing.T, path string) (release func()) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY, 0o644)
 	if err != nil {
@@ -490,7 +490,7 @@ func holdSyncLock(t *testing.T, path string) (release func()) {
 // what status could see mid-way through a sync that shrinks the key set.
 func partialFixture(t *testing.T) *fixture {
 	f := newFixture(t, "alice octocat\n")
-	f.opts.Paths.LockFile = filepath.Join(t.TempDir(), "sync.lock")
+	f.opts.Paths.CacheLock = filepath.Join(t.TempDir(), "cache.lock")
 	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 2)}))
 	return f
@@ -499,7 +499,7 @@ func partialFixture(t *testing.T) *fixture {
 func TestStatusWaitsForRunningSync(t *testing.T) {
 	f := partialFixture(t)
 	f.opts.LockWait = 5 * time.Second
-	release := holdSyncLock(t, f.opts.Paths.LockFile)
+	release := holdLock(t, f.opts.Paths.CacheLock)
 	time.AfterFunc(200*time.Millisecond, release)
 
 	start := time.Now()
@@ -516,7 +516,7 @@ func TestStatusWaitsForRunningSync(t *testing.T) {
 func TestStatusSkipsKeyComparisonDuringLongSync(t *testing.T) {
 	f := partialFixture(t)
 	f.opts.LockWait = 50 * time.Millisecond
-	holdSyncLock(t, f.opts.Paths.LockFile)
+	holdLock(t, f.opts.Paths.CacheLock)
 
 	r := Check(context.Background(), f.opts)
 	if !r.Healthy() {
@@ -536,7 +536,7 @@ func TestStatusWithoutLockFile(t *testing.T) {
 	if len(r.Unchecked) != 0 {
 		t.Errorf("Unchecked = %q", r.Unchecked)
 	}
-	if _, err := os.Stat(f.opts.Paths.LockFile); err == nil {
+	if _, err := os.Stat(f.opts.Paths.CacheLock); err == nil {
 		t.Error("status created the sync lock file")
 	}
 	assertProblem(t, r, "only 1 of 2 key(s)")
@@ -546,9 +546,8 @@ func TestStatusWithoutLockFile(t *testing.T) {
 // deletes cached keys; status must wait for it too.
 func TestStatusWaitsForRemove(t *testing.T) {
 	f := partialFixture(t)
-	f.opts.Paths.CacheLock = filepath.Join(t.TempDir(), "cache.lock")
 	f.opts.LockWait = 5 * time.Second
-	release := holdSyncLock(t, f.opts.Paths.CacheLock)
+	release := holdLock(t, f.opts.Paths.CacheLock)
 	time.AfterFunc(200*time.Millisecond, func() {
 		// The removal drops the mapping and its cached keys, then unlocks.
 		write(t, f.opts.Paths.ConfigFile, "")
@@ -585,5 +584,42 @@ func TestSharedLocksIgnoreFIFO(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("opening a FIFO lock path blocked")
+	}
+}
+
+// Sync takes the sync lock non-blocking to detect another sync, so status
+// must never hold it, or a scheduled sync would fail with ErrLocked.
+func TestStatusDoesNotTouchSyncLock(t *testing.T) {
+	f := partialFixture(t)
+	f.opts.Paths.LockFile = filepath.Join(t.TempDir(), "sync.lock")
+	f.opts.LockWait = 5 * time.Second
+	holdLock(t, f.opts.Paths.LockFile)
+
+	start := time.Now()
+	r := Check(context.Background(), f.opts)
+	if waited := time.Since(start); waited > time.Second {
+		t.Errorf("status waited %v on the sync lock", waited)
+	}
+	if len(r.Unchecked) != 0 {
+		t.Errorf("Unchecked = %q", r.Unchecked)
+	}
+}
+
+func TestUnconfiguredCachedGrants(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\nssh-rsa B github:defunkt\nssh-ed25519 MANUAL someone@laptop\n")
+	f.cache(t, "carol", "ssh-ed25519 C github:ghost\nssh-ed25519 D github:ghost expires=2026-05-01T00:00:00Z\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- defunkt: not in the config but 1 cached key(s) still authorize logins; run 'sudo gh-sks sync' to revoke them")
+	assertProblem(t, r, "alice: 1 cached key(s) not added by gh-sks still authorize logins")
+	// carol's expired key is no longer served, so only one counts.
+	assertProblem(t, r, "carol <- ghost: not in the config but 1 cached key(s) still authorize logins")
+	if len(r.Problems) != 3 {
+		t.Errorf("problems = %q, want 3", r.Problems)
+	}
+	if m := findMapping(t, r, "octocat"); m.Status != "ok" || m.CachedKeys != 1 {
+		t.Errorf("configured mapping = %+v", m)
 	}
 }
