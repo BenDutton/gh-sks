@@ -27,13 +27,17 @@ jobs:
       - name: Test
         run: go test -race ./...
 
-      # Tests that switch credentials skip unless run as root.
+      # Tests that switch credentials skip unless run as root. Run them from
+      # both a cgo build and a static one (as released), since Go applies
+      # setresuid/setgroups to all threads differently in each.
       - name: Privileged tests
         run: |
-          go test -c -o /tmp/gh-sks-main.test ./cmd/gh-sks
-          out="$(sudo /tmp/gh-sks-main.test -test.run 'AsUser' -test.v -test.count=1)"
-          echo "$out"
-          grep -q -- '--- PASS: TestAsUserDropsAndRestoresRoot' <<<"$out"
+          for cgo in 1 0; do
+            CGO_ENABLED=$cgo go test -c -o /tmp/gh-sks-main.test ./cmd/gh-sks
+            out="$(sudo /tmp/gh-sks-main.test -test.run 'AsUser' -test.v -test.count=1)"
+            echo "CGO_ENABLED=$cgo"; echo "$out"
+            grep -q -- '--- PASS: TestAsUserDropsAndRestoresRoot' <<<"$out"
+          done
 
       - name: Build linux binaries
         run: |
