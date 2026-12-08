@@ -4,7 +4,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -396,18 +395,18 @@ func (a *app) check(ctx context.Context, args []string) error {
 	}
 
 	// main catches SIGINT and SIGTERM to cancel ctx, so a read blocked on a
-	// terminal or pipe must give way to it rather than wait for EOF.
-	data, err := readAll(ctx, in)
-	var res check.Result
-	if err == nil {
-		res, err = check.Run(ctx, bytes.NewReader(data), check.Options{
+	// terminal or pipe must give way to it rather than wait for EOF. The
+	// input is parsed as it is read, so the parser's line-length limit
+	// still applies to an endless stream.
+	res, err := runCancellable(ctx, func() (check.Result, error) {
+		return check.Run(ctx, in, check.Options{
 			Now:         a.now,
 			Local:       !noLocal,
 			LookupUser:  a.lookupUser,
 			LookupGroup: a.lookupGroup,
 			GroupIDs:    a.groupIDs,
 		})
-	}
+	})
 	if err != nil {
 		if !quiet {
 			fmt.Fprintf(a.stderr, "gh-sks: reading %s: %v\n", name, err)
@@ -425,23 +424,25 @@ func (a *app) check(ctx context.Context, args []string) error {
 	return nil
 }
 
-// readAll reads r to EOF, or returns ctx's error as soon as it is done. A
-// read still blocked then is abandoned; the process is about to exit.
-func readAll(ctx context.Context, r io.Reader) ([]byte, error) {
+// runCancellable runs f, or returns ctx's error as soon as it is done. If
+// f is still blocked in a read then, it is abandoned; the process is about
+// to exit.
+func runCancellable[T any](ctx context.Context, f func() (T, error)) (T, error) {
 	type result struct {
-		data []byte
-		err  error
+		v   T
+		err error
 	}
 	ch := make(chan result, 1)
 	go func() {
-		data, err := io.ReadAll(r)
-		ch <- result{data, err}
+		v, err := f()
+		ch <- result{v, err}
 	}()
 	select {
 	case res := <-ch:
-		return res.data, res.err
+		return res.v, res.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		var zero T
+		return zero, ctx.Err()
 	}
 }
 

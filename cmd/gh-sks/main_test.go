@@ -234,6 +234,9 @@ func TestCheck(t *testing.T) {
 		{args: []string{"--bogus"}, code: 2, errText: "usage: gh-sks check"},
 		{args: []string{clean, warn}, code: 2, errText: "usage: gh-sks check"},
 		{args: []string{"-q", "--bogus"}, code: 2},
+		// The parser's line limit applies to stdin too, so an endless
+		// line fails instead of being buffered whole.
+		{args: []string{"--no-local", "-"}, stdin: strings.Repeat("a", 1<<20), code: 2, errText: "token too long"},
 	}
 	for _, tc := range tests {
 		var out, errBuf bytes.Buffer

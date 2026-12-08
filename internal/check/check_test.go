@@ -194,6 +194,8 @@ func TestNSSLookups(t *testing.T) {
 	if _, err := exec.LookPath("getent"); err != nil {
 		t.Skip("getent not installed")
 	}
+	// getent must not mistake its arguments for keys in POSIX mode.
+	t.Setenv("POSIXLY_CORRECT", "1")
 	u, err := nssLookupUser(context.Background(), "root")
 	if err != nil || u.Uid != "0" {
 		t.Fatalf("nssLookupUser(root) = %+v, %v", u, err)
@@ -232,6 +234,27 @@ func TestRunStopsWhenCancelled(t *testing.T) {
 	}
 	if lookups != 1 {
 		t.Errorf("lookups = %d, want 1 (stop after cancellation)", lookups)
+	}
+}
+
+// Without getent and id, the local files still answer, but what they can't
+// confirm is reported as unverified rather than as missing or clean.
+func TestNSSFallbackWithoutTools(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	ctx := context.Background()
+	if u, err := nssLookupUser(ctx, "root"); err != nil || u.Uid != "0" {
+		t.Errorf("nssLookupUser(root) = %+v, %v", u, err)
+	}
+	var unknown user.UnknownUserError
+	if _, err := nssLookupUser(ctx, "gh-sks-no-such-user"); err == nil || errors.As(err, &unknown) {
+		t.Errorf("missing user err = %v, want an unverified error, not UnknownUserError", err)
+	}
+	var unknownGroup user.UnknownGroupError
+	if _, err := nssLookupGroup(ctx, "gh-sks-no-such-group"); err == nil || errors.As(err, &unknownGroup) {
+		t.Errorf("missing group err = %v, want an unverified error, not UnknownGroupError", err)
+	}
+	if _, err := nssGroupIDs(ctx, &user.User{Username: "root", Uid: "0", Gid: "0"}); err == nil {
+		t.Error("nssGroupIDs without id: want an error saying only local files were checked")
 	}
 }
 
