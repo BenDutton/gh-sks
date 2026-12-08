@@ -125,7 +125,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "add":
 		err = a.add(ctx, rest)
 	case "remove":
-		err = a.remove(rest)
+		err = a.remove(ctx, rest)
 	case "pin":
 		err = a.pin(ctx, rest)
 	case "list":
@@ -276,7 +276,7 @@ func (a *app) add(ctx context.Context, args []string) error {
 	return nil
 }
 
-func (a *app) remove(args []string) error {
+func (a *app) remove(ctx context.Context, args []string) error {
 	m, err := mappingArgs("remove", args)
 	if err != nil {
 		return err
@@ -284,20 +284,50 @@ func (a *app) remove(args []string) error {
 	if err := requireRoot("remove"); err != nil {
 		return err
 	}
-	removed, err := config.Remove(a.paths.ConfigFile, m)
-	if errors.Is(err, fs.ErrNotExist) {
+	ctx, cancel := context.WithTimeout(ctx, removeLockTimeout)
+	defer cancel()
+	opts := keysync.RemoveOptions{
+		ConfigPath:    a.paths.ConfigFile,
+		Cache:         a.cache(),
+		CacheLockPath: a.paths.CacheLock,
+	}
+	// The cache tree is writable by the service account, so never touch it
+	// with root credentials: a compromised service account could plant
+	// links there pointing at root-only files.
+	if opts.Cache.UID >= 0 && opts.Cache.GID >= 0 {
+		uid, gid := opts.Cache.UID, opts.Cache.GID
+		opts.AsCacheOwner = func(fn func() error) error { return asUser(uid, gid, fn) }
+	}
+	removed, err := keysync.Remove(ctx, opts, m)
+	var re *keysync.RevokeError
+	switch {
+	case errors.As(err, &re):
+		a.log.Error("Removed mapping, but its cached keys are still valid: access has NOT been revoked",
+			"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "err", re.Err)
+		return fmt.Errorf("fix the error above and run 'sudo gh-sks sync', or delete %s to revoke access",
+			filepath.Join(a.paths.CacheDir, m.LinuxUser))
+	case isNotExistAt(err, a.paths.ConfigFile):
 		return fmt.Errorf("config file not found: %s", a.paths.ConfigFile)
-	}
-	if err != nil {
+	case err != nil:
 		return err
-	}
-	if !removed {
+	case !removed:
 		return fmt.Errorf("mapping not found: %s", m)
 	}
-	a.log.Info("Removed mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
-	a.log.Info("Run 'sudo gh-sks sync' to revoke access now, or wait for the next scheduled sync")
+	a.log.Info("Removed mapping and revoked its cached keys", "linux_user", m.LinuxUser, "github_user", m.GitHubUser)
 	return nil
 }
+
+// isNotExistAt reports whether err says that path itself does not exist,
+// as opposed to some other file, such as a lock in a missing state
+// directory, whose error should be shown as is.
+func isNotExistAt(err error, path string) bool {
+	var pe *fs.PathError
+	return errors.As(err, &pe) && pe.Path == path && errors.Is(pe.Err, fs.ErrNotExist)
+}
+
+// removeLockTimeout bounds how long 'remove' waits for a sync to finish
+// writing the cache. Syncs only hold the lock for local file writes.
+const removeLockTimeout = 30 * time.Second
 
 const pinUsage = usageError("usage: gh-sks pin <linux_user> <github_user> | --all")
 
@@ -468,15 +498,16 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	}
 	client := github.New("gh-sks/" + version)
 	return keysync.Run(ctx, keysync.Options{
-		ConfigPath:  a.paths.ConfigFile,
-		Cache:       a.cache(),
-		LockPath:    a.paths.LockFile,
-		DryRun:      *dryRun,
-		Fetcher:     client,
-		IDChecker:   client,
-		IDStatePath: filepath.Join(a.paths.StateDir, "github_ids.json"),
-		Logger:      a.log,
-		Out:         a.stdout,
+		ConfigPath:    a.paths.ConfigFile,
+		Cache:         a.cache(),
+		LockPath:      a.paths.LockFile,
+		CacheLockPath: a.paths.CacheLock,
+		DryRun:        *dryRun,
+		Fetcher:       client,
+		IDChecker:     client,
+		IDStatePath:   filepath.Join(a.paths.StateDir, "github_ids.json"),
+		Logger:        a.log,
+		Out:           a.stdout,
 	})
 }
 
