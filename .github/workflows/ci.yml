@@ -46,7 +46,10 @@ jobs:
           AuthorizedKeysCommandUser gh-sks
           EOF
           sudo sshd -t
-          echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey github:octocat" | sudo tee /var/lib/gh-sks/keys/testuser >/dev/null
+          printf '%s\n' \
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey github:octocat" \
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExpired github:temp expires=2000-01-01T00:00:00Z" \
+            | sudo tee /var/lib/gh-sks/keys/testuser >/dev/null
           sudo chown -R gh-sks:gh-sks /var/lib/gh-sks
           got="$(sudo -u gh-sks /usr/local/bin/gh-sks keys testuser)"
           test "$got" = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey github:octocat"

@@ -30,6 +30,8 @@ sudo gh-sks sync
 
 ```bash
 sudo gh-sks add <linux_user> <github_user>      # grant access
+sudo gh-sks add <linux_user> <github_user> --expires 2025-06-30T17:00:00Z
+                                                # grant temporary access
 sudo gh-sks remove <linux_user> <github_user>   # revoke access
 gh-sks list                                     # list current mappings
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
@@ -52,7 +54,24 @@ You can also edit `/etc/gh-sks/github_authorized_users` directly, using one `<li
 ubuntu octocat
 ubuntu defunkt
 deploy torvalds
+deploy contractor expires=2025-06-30T17:00:00Z
 ```
+
+### Temporary access
+
+Add `--expires <time>` to `gh-sks add` (or `expires=<time>` to a line in the file) to grant access that ends on its own:
+
+- **Format:** an [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339) timestamp with a UTC offset and whole seconds, e.g. `2025-06-30T17:00:00Z` or `2025-06-30T19:00:00+02:00`. It is stored in UTC. Date-only values and times without an offset are rejected so the cutoff never depends on the server's time zone.
+- **When it applies:** the grant stops authorizing logins at the exact timestamp. `gh-sks keys` checks it against the server clock on every login attempt, so expiry doesn't wait for the next sync and works when GitHub is unreachable. The next sync also removes the expired keys from the cache.
+- **Scope:** only that `<linux_user> <github_user>` pair loses access. Other mappings for the same Linux user or the same GitHub user are unaffected.
+- **Changing it:** run `gh-sks add` again for the same pair to change the expiration, or without `--expires` to make it permanent. `gh-sks remove` deletes the pair whatever its expiration. `gh-sks list` shows each mapping's expiration.
+- **Applying changes:** `add` and `remove` only edit the config file, and logins only read the cache. A removal or a changed expiration therefore takes effect at the next successful sync, within 15 minutes by default. Until then the cached expiration still applies. Run `sudo gh-sks sync` to apply a change right away.
+- **Manual keys:** keys in `~/.ssh/authorized_keys` are not managed by gh-sks and keep working after a grant expires. Remove them yourself if needed.
+- **Open sessions:** expiry blocks new logins only. SSH sessions that are already open stay open. End them yourself if needed, e.g. `sudo loginctl terminate-user <linux_user>` or `sudo pkill -u <linux_user> sshd`.
+
+Mappings without an expiration work exactly as before.
+
+**Downgrading:** older gh-sks versions do not check expirations at login and serve the cache as-is. They skip `expires=` lines in the config as malformed, so their first successful sync removes temporary grants. Until then, cached temporary keys keep working past their expiration. Before installing an older version, remove the `expires=` lines (or the temporary mappings) and run `sudo gh-sks sync`, or clear the cache with `sudo rm -f /var/lib/gh-sks/keys/*`.
 
 ## Requirements
 
