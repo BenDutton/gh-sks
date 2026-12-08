@@ -3,6 +3,7 @@ package github
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -67,8 +68,16 @@ func (c *Client) Keys(ctx context.Context, user string) ([]string, error) {
 		return nil, fmt.Errorf("unexpected HTTP status %s", resp.Status)
 	}
 
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxBodyBytes {
+		return nil, fmt.Errorf("response for %s exceeds %d byte limit", user, maxBodyBytes)
+	}
+
 	var keys []string
-	sc := bufio.NewScanner(io.LimitReader(resp.Body, maxBodyBytes))
+	sc := bufio.NewScanner(bytes.NewReader(body))
 	sc.Buffer(make([]byte, 64*1024), maxBodyBytes)
 	for sc.Scan() {
 		k := strings.TrimSpace(sc.Text())

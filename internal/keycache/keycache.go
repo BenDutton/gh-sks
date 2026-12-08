@@ -77,7 +77,7 @@ func (c Cache) Write(name string, keys []string) (bool, error) {
 	if err := c.ensureDir(); err != nil {
 		return false, err
 	}
-	return true, atomicfile.Write(p, want, 0o644, c.UID, c.GID, os.Chown)
+	return true, atomicfile.Write(p, want, 0o644, c.UID, c.GID, (*os.File).Chown)
 }
 
 // Remove deletes the entry for name. Missing entries are not an error.

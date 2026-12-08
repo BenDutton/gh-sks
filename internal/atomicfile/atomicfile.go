@@ -6,12 +6,14 @@ import (
 	"path/filepath"
 )
 
-// ChownFunc changes file ownership. It matches os.Chown so tests can stub it.
-type ChownFunc func(path string, uid, gid int) error
+// ChownFunc changes file ownership through an open file descriptor.
+// (*os.File).Chown matches this signature so tests can stub it.
+type ChownFunc func(f *os.File, uid, gid int) error
 
 // Write atomically replaces path with data. The temp file is created in the
 // same directory so the final rename stays on one filesystem. If chown is
-// non-nil and uid/gid are >= 0, ownership is applied before the rename.
+// non-nil and uid/gid are >= 0, ownership is applied to the open temp file
+// before closing and renaming.
 func Write(path string, data []byte, perm os.FileMode, uid, gid int, chown ChownFunc) (err error) {
 	dir, base := filepath.Split(path)
 	if dir == "" {
@@ -39,7 +41,7 @@ func Write(path string, data []byte, perm os.FileMode, uid, gid int, chown Chown
 		return err
 	}
 	if chown != nil && uid >= 0 && gid >= 0 {
-		if err = chown(tmpName, uid, gid); err != nil {
+		if err = chown(tmp, uid, gid); err != nil {
 			return err
 		}
 	}

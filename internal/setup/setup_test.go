@@ -4,6 +4,7 @@ package setup
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -110,5 +111,117 @@ func TestUninstallRemovesArtifacts(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(ak); string(got) != "ssh-rsa keep\n" {
 		t.Errorf("authorized_keys = %q, want manual key preserved", got)
+	}
+}
+
+func TestEnsureOwnedDirRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "keys")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnedDir(link, -1, -1); err == nil {
+		t.Fatal("ensureOwnedDir succeeded on symlink, want error")
+	}
+}
+
+func TestEffectiveSSHDIssues(t *testing.T) {
+	bin := "/usr/local/bin/gh-sks"
+	okOut := "port 22\nauthorizedkeyscommand /usr/local/bin/gh-sks keys %u\nauthorizedkeyscommanduser gh-sks\n"
+	if got := EffectiveSSHDIssues([]byte(okOut), bin); len(got) != 0 {
+		t.Errorf("valid sshd -T reported issues: %q", got)
+	}
+	overridden := "authorizedkeyscommand /usr/bin/other %u\nauthorizedkeyscommanduser gh-sks\n"
+	if got := EffectiveSSHDIssues([]byte(overridden), bin); len(got) != 1 {
+		t.Errorf("overridden command issues = %q, want 1", got)
+	}
+	wrongUser := "authorizedkeyscommand /usr/local/bin/gh-sks keys %u\nauthorizedkeyscommanduser root\n"
+	if got := EffectiveSSHDIssues([]byte(wrongUser), bin); len(got) != 1 {
+		t.Errorf("wrong user issues = %q, want 1", got)
+	}
+}
+
+func TestInstallSSHDRestoresPreviousDropInOnFailure(t *testing.T) {
+	root := t.TempDir()
+	dropIn := filepath.Join(root, "sshd_config.d", "10-gh-sks.conf")
+	if err := os.MkdirAll(filepath.Dir(dropIn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prev := "# previous working drop-in\n"
+	if err := os.WriteFile(dropIn, []byte(prev), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in := &Installer{
+		Paths: Paths{Binary: "/usr/local/bin/gh-sks", SSHDDropIn: dropIn},
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Run: func(_ context.Context, _ string, args ...string) error {
+			if len(args) > 0 && args[0] == "-t" {
+				return errors.New("unrelated syntax error")
+			}
+			return nil
+		},
+	}
+	if _, err := in.installSSHD(context.Background()); err == nil {
+		t.Fatal("installSSHD = nil, want validation error")
+	}
+	if got, _ := os.ReadFile(dropIn); string(got) != prev {
+		t.Errorf("drop-in = %q, want previous %q restored", got, prev)
+	}
+
+	// When no previous drop-in existed, validation failure should remove it.
+	if err := os.Remove(dropIn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.installSSHD(context.Background()); err == nil {
+		t.Fatal("installSSHD = nil, want validation error")
+	}
+	if _, err := os.Stat(dropIn); !os.IsNotExist(err) {
+		t.Errorf("newly created drop-in still exists after validation failure")
+	}
+}
+
+func TestInstallSSHDGatesOnEffectiveConfigAndReload(t *testing.T) {
+	root := t.TempDir()
+	sshdCfg := filepath.Join(root, "sshd_config")
+	if err := os.WriteFile(sshdCfg, []byte("Include /etc/ssh/sshd_config.d/*.conf\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dropIn := filepath.Join(root, "sshd_config.d", "10-gh-sks.conf")
+	bin := "/usr/local/bin/gh-sks"
+
+	newInstaller := func(reloadErr error, sshdT string) *Installer {
+		return &Installer{
+			Paths: Paths{Binary: bin, SSHDConfig: sshdCfg, SSHDDropIn: dropIn},
+			Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Run: func(_ context.Context, name string, args ...string) error {
+				if name == "systemctl" && len(args) > 0 && args[0] == "reload" {
+					return reloadErr
+				}
+				return nil
+			},
+			RunOutput: func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				return []byte(sshdT), nil
+			},
+		}
+	}
+
+	ok, err := newInstaller(errors.New("reload failed"), "authorizedkeyscommand "+bin+" keys %u\nauthorizedkeyscommanduser gh-sks\n").installSSHD(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if ok {
+		t.Error("installSSHD ok = true when reload failed, want false")
+	}
+
+	ok, err = newInstaller(nil, "authorizedkeyscommand /usr/bin/other %u\nauthorizedkeyscommanduser gh-sks\n").installSSHD(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if ok {
+		t.Error("installSSHD ok = true when sshd -T reports another command, want false")
 	}
 }

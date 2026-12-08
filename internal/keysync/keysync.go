@@ -183,15 +183,20 @@ func Run(ctx context.Context, opts Options) error {
 }
 
 func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {
-	results := map[string]fetchResult{}
+	var users []string
+	seen := make(map[string]bool, len(mappings))
+	for _, m := range mappings {
+		if !seen[m.GitHubUser] {
+			seen[m.GitHubUser] = true
+			users = append(users, m.GitHubUser)
+		}
+	}
+
+	results := make(map[string]fetchResult, len(users))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, concurrency)
-	for _, m := range mappings {
-		if _, dup := results[m.GitHubUser]; dup {
-			continue
-		}
-		results[m.GitHubUser] = fetchResult{}
+	for _, gh := range users {
 		wg.Add(1)
 		go func(gh string) {
 			defer wg.Done()
@@ -201,7 +206,7 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 			mu.Lock()
 			results[gh] = fetchResult{keys: keys, err: err}
 			mu.Unlock()
-		}(m.GitHubUser)
+		}(gh)
 	}
 	wg.Wait()
 	return results

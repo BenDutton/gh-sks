@@ -19,10 +19,13 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/BenDutton/gh-sks/internal/atomicfile"
+	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/legacy"
 )
 
@@ -44,6 +47,7 @@ type Paths struct {
 	SSHDConfig  string
 	SSHDDropIn  string
 	LegacyGlobs []string
+	PasswdFile  string
 	LegacyLock  string
 }
 
@@ -59,6 +63,7 @@ var Default = Paths{
 	SSHDConfig:  "/etc/ssh/sshd_config",
 	SSHDDropIn:  "/etc/ssh/sshd_config.d/10-gh-sks.conf",
 	LegacyGlobs: legacy.DefaultGlobs,
+	PasswdFile:  "/etc/passwd",
 	LegacyLock:  "/var/lock/gh-sks.lock",
 }
 
@@ -114,28 +119,96 @@ func SSHDConfigIssues(r io.Reader) []string {
 	return issues
 }
 
-// Installer performs installation steps. Run executes external commands and
-// can be replaced in tests.
+// EffectiveSSHDIssues inspects the output of "sshd -T" and reports if the
+// effective AuthorizedKeysCommand or AuthorizedKeysCommandUser does not match
+// gh-sks (for example when an earlier drop-in or Match block overrides it).
+func EffectiveSSHDIssues(sshdT []byte, binary string) []string {
+	wantCmd := binary + " keys %u"
+	var gotCmd, gotUser string
+	sc := bufio.NewScanner(bytes.NewReader(sshdT))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		key, val, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(key) {
+		case "authorizedkeyscommand":
+			gotCmd = strings.Join(strings.Fields(val), " ")
+		case "authorizedkeyscommanduser":
+			gotUser = strings.TrimSpace(val)
+		}
+	}
+	var issues []string
+	if gotCmd != wantCmd {
+		issues = append(issues, fmt.Sprintf("effective AuthorizedKeysCommand is %q, want %q", gotCmd, wantCmd))
+	}
+	if gotUser != ServiceUser {
+		issues = append(issues, fmt.Sprintf("effective AuthorizedKeysCommandUser is %q, want %q", gotUser, ServiceUser))
+	}
+	return issues
+}
+
+// Installer performs installation steps. Run and RunOutput execute external
+// commands and can be replaced in tests.
 type Installer struct {
-	Paths Paths
-	Log   *slog.Logger
-	Run   func(ctx context.Context, name string, args ...string) error
+	Paths     Paths
+	Log       *slog.Logger
+	Run       func(ctx context.Context, name string, args ...string) error
+	RunOutput func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
 // New returns an Installer using the default layout.
 func New(log *slog.Logger) *Installer {
-	return &Installer{Paths: Default, Log: log, Run: runCommand}
+	return &Installer{Paths: Default, Log: log, Run: runCommand, RunOutput: runCommandOutput}
 }
 
 func runCommand(ctx context.Context, name string, args ...string) error {
+	_, err := runCommandOutput(ctx, name, args...)
+	return err
+}
+
+func runCommandOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
 	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
 	if err != nil {
 		if msg := bytes.TrimSpace(out); len(msg) > 0 {
-			return fmt.Errorf("%s %v: %w: %s", name, args, err, msg)
+			return out, fmt.Errorf("%s %v: %w: %s", name, args, err, msg)
 		}
-		return fmt.Errorf("%s %v: %w", name, args, err)
+		return out, fmt.Errorf("%s %v: %w", name, args, err)
+	}
+	return out, nil
+}
+
+func (in *Installer) runOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if in.RunOutput != nil {
+		return in.RunOutput(ctx, name, args...)
+	}
+	return runCommandOutput(ctx, name, args...)
+}
+
+// ensureOwnedDir creates dir if missing, opens it with O_DIRECTORY|O_NOFOLLOW
+// so symlinks are rejected, and applies ownership through the pinned fd.
+func ensureOwnedDir(dir string, uid, gid int) error {
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("opening directory %s: %w", dir, err)
+	}
+	defer syscall.Close(fd)
+	if uid >= 0 && gid >= 0 {
+		if err := syscall.Fchown(fd, uid, gid); err != nil {
+			return fmt.Errorf("chown %s: %w", dir, err)
+		}
 	}
 	return nil
+}
+
+func (in *Installer) stripLegacy() error {
+	paths := legacy.ExpandGlobs(in.Paths.LegacyGlobs)
+	paths = append(paths, legacy.PasswdAuthorizedKeys(in.Paths.PasswdFile)...)
+	return legacy.StripPaths(paths, in.Log)
 }
 
 // Install sets up (or upgrades) gh-sks. self is the path of the running
@@ -153,11 +226,11 @@ func (in *Installer) Install(ctx context.Context, self string) error {
 	if err := in.ensureConfig(); err != nil {
 		return err
 	}
+	if err := os.MkdirAll(filepath.Dir(p.StateDir), 0o755); err != nil {
+		return err
+	}
 	for _, dir := range []string{p.StateDir, p.CacheDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-		if err := os.Chown(dir, uid, gid); err != nil {
+		if err := ensureOwnedDir(dir, uid, gid); err != nil {
 			return err
 		}
 	}
@@ -165,9 +238,9 @@ func (in *Installer) Install(ctx context.Context, self string) error {
 		return err
 	}
 
-	// Populate the cache before sshd relies on it and before legacy keys are
-	// removed, so nobody loses access mid-install.
-	syncErr := in.Run(ctx, "systemctl", "start", "gh-sks.service")
+	// Restart (not start) so an in-flight v1 sync cannot satisfy the check
+	// without running v2 and populating its cache.
+	syncErr := in.Run(ctx, "systemctl", "restart", "gh-sks.service")
 	if syncErr != nil {
 		in.Log.Warn("initial sync failed; check 'journalctl -u gh-sks'", "err", syncErr)
 	}
@@ -187,7 +260,7 @@ func (in *Installer) Install(ctx context.Context, self string) error {
 	case !sshdOK:
 		in.Log.Warn("legacy authorized_keys blocks left in place because sshd may not use gh-sks; fix the warnings above and rerun 'gh-sks install'")
 	default:
-		if err := legacy.StripAll(p.LegacyGlobs, in.Log); err != nil {
+		if err := in.stripLegacy(); err != nil {
 			return err
 		}
 		_ = os.Remove(p.LegacyLock)
@@ -241,7 +314,7 @@ func (in *Installer) installBinary(self string) error {
 	if err != nil {
 		return err
 	}
-	if err := atomicfile.Write(target, data, 0o755, 0, 0, os.Chown); err != nil {
+	if err := atomicfile.Write(target, data, 0o755, 0, 0, (*os.File).Chown); err != nil {
 		return err
 	}
 	in.Log.Info("installed binary", "path", target)
@@ -311,8 +384,8 @@ func CheckBinaryPermissions(path string) []string {
 	return issues
 }
 
-// installSSHD writes the sshd drop-in. ok reports whether sshd_config looks
-// like it will actually use the drop-in.
+// installSSHD writes the sshd drop-in. ok reports whether sshd is verified to
+// use the drop-in and has been reloaded.
 func (in *Installer) installSSHD(ctx context.Context) (ok bool, err error) {
 	p := in.Paths
 	ok = true
@@ -331,16 +404,77 @@ func (in *Installer) installSSHD(ctx context.Context) (ok bool, err error) {
 	if err := os.MkdirAll(filepath.Dir(p.SSHDDropIn), 0o755); err != nil {
 		return false, err
 	}
+	prevDropIn, prevErr := os.ReadFile(p.SSHDDropIn)
+	if prevErr != nil && !errors.Is(prevErr, fs.ErrNotExist) {
+		return false, prevErr
+	}
+	hadPrev := prevErr == nil
+
 	if err := atomicfile.Write(p.SSHDDropIn, []byte(SSHDDropIn(p.Binary)), 0o644, -1, -1, nil); err != nil {
 		return false, err
 	}
 	if err := in.Run(ctx, sshdPath(), "-t"); err != nil {
+		if hadPrev {
+			_ = atomicfile.Write(p.SSHDDropIn, prevDropIn, 0o644, -1, -1, nil)
+			return false, fmt.Errorf("sshd rejected the gh-sks config (previous drop-in restored): %w", err)
+		}
 		_ = os.Remove(p.SSHDDropIn)
 		return false, fmt.Errorf("sshd rejected the gh-sks config (drop-in removed): %w", err)
 	}
 	in.Log.Info("installed sshd drop-in", "path", p.SSHDDropIn)
-	in.reloadSSHD(ctx)
+	if !in.verifyEffectiveSSHD(ctx) {
+		ok = false
+	}
+	if !in.reloadSSHD(ctx) {
+		ok = false
+	}
 	return ok, nil
+}
+
+func (in *Installer) verifyEffectiveSSHD(ctx context.Context) bool {
+	p := in.Paths
+	sshd := sshdPath()
+	ok := true
+	checked := false
+
+	check := func(label string, args ...string) bool {
+		out, err := in.runOutput(ctx, sshd, args...)
+		if err != nil {
+			return false
+		}
+		checked = true
+		for _, issue := range EffectiveSSHDIssues(out, p.Binary) {
+			in.Log.Warn(issue, "context", label)
+			ok = false
+		}
+		return true
+	}
+
+	if !check("global", "-T") {
+		in.Log.Debug("global sshd -T failed; checking with Match connection context")
+	}
+
+	var users []string
+	if cfg, err := config.Load(p.ConfigFile); err == nil {
+		for _, m := range cfg.Mappings {
+			users = append(users, m.LinuxUser)
+		}
+		slices.Sort(users)
+		users = slices.Compact(users)
+	}
+	for _, u := range users {
+		if !check("user="+u, "-T", "-C", fmt.Sprintf("user=%s,host=localhost,addr=127.0.0.1", u)) {
+			in.Log.Warn("failed to verify effective sshd config for user", "linux_user", u)
+			ok = false
+		}
+	}
+	if !checked {
+		if !check("default", "-T", "-C", "user=root,host=localhost,addr=127.0.0.1") {
+			in.Log.Warn("failed to verify effective sshd config with sshd -T")
+			return false
+		}
+	}
+	return ok
 }
 
 func sshdPath() string {
@@ -351,20 +485,22 @@ func sshdPath() string {
 }
 
 // reloadSSHD reloads whichever sshd unit is running. Socket-activated sshd
-// reads its config per connection and needs no reload.
-func (in *Installer) reloadSSHD(ctx context.Context) {
+// reads its config per connection and needs no reload. It returns false only
+// when an active sshd unit fails to reload.
+func (in *Installer) reloadSSHD(ctx context.Context) bool {
 	for _, unit := range []string{"ssh.service", "sshd.service"} {
 		if in.Run(ctx, "systemctl", "is-active", "--quiet", unit) != nil {
 			continue
 		}
 		if err := in.Run(ctx, "systemctl", "reload", unit); err != nil {
 			in.Log.Warn("failed to reload sshd; reload it manually", "unit", unit, "err", err)
-			return
+			return false
 		}
 		in.Log.Info("reloaded sshd", "unit", unit)
-		return
+		return true
 	}
 	in.Log.Info("no running sshd service found; new connections will use the updated config")
+	return true
 }
 
 // Uninstall removes everything Install created, plus legacy managed blocks.
@@ -394,7 +530,7 @@ func (in *Installer) Uninstall(ctx context.Context) error {
 	_ = in.Run(ctx, "systemctl", "daemon-reload")
 	in.Log.Info("removed systemd units")
 
-	collect(legacy.StripAll(p.LegacyGlobs, in.Log))
+	collect(in.stripLegacy())
 	_ = os.Remove(p.LegacyLock)
 
 	for _, dir := range []string{p.StateDir, p.ConfigDir} {

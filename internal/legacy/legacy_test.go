@@ -2,7 +2,11 @@
 
 package legacy
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
 
 func TestStrip(t *testing.T) {
 	tests := []struct{ name, in, want string }{
@@ -26,5 +30,20 @@ func TestStrip(t *testing.T) {
 				t.Errorf("Strip = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParsePasswdAuthorizedKeys(t *testing.T) {
+	input := strings.Join([]string{
+		"root:x:0:0:root:/root:/bin/bash",
+		"deploy:x:1001:1001::/srv/deploy:/bin/bash",
+		"gh-sks:x:999:999::/nonexistent:/usr/sbin/nologin",
+		"nobody:x:65534:65534::/:/usr/sbin/nologin",
+		"dup:x:1002:1002::/srv/deploy:/bin/bash",
+	}, "\n")
+	got := ParsePasswdAuthorizedKeys(strings.NewReader(input))
+	want := []string{"/root/.ssh/authorized_keys", "/srv/deploy/.ssh/authorized_keys"}
+	if !slices.Equal(got, want) {
+		t.Errorf("ParsePasswdAuthorizedKeys = %q, want %q", got, want)
 	}
 }

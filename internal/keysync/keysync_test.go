@@ -132,3 +132,19 @@ func TestRunLocked(t *testing.T) {
 		t.Errorf("err = %v, want ErrLocked", err)
 	}
 }
+
+func TestAcquireLockRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "sync.lock")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if unlock, err := acquireLock(link, -1, -1); err == nil {
+		unlock()
+		t.Fatal("acquireLock succeeded on symlink, want error")
+	}
+}

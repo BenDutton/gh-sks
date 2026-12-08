@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +21,11 @@ func TestKeys(t *testing.T) {
 			w.Write([]byte("<html><body>error</body></html>\n"))
 		case "/options.keys":
 			w.Write([]byte("command=\"/bin/sh\" ssh-ed25519 AAAA1\n"))
+		case "/huge.keys":
+			line := "ssh-ed25519 " + strings.Repeat("A", 1000) + "\n"
+			for n := 0; n <= maxBodyBytes; n += len(line) {
+				w.Write([]byte(line))
+			}
 		default:
 			w.WriteHeader(http.StatusTooManyRequests)
 		}
@@ -47,5 +53,8 @@ func TestKeys(t *testing.T) {
 	}
 	if _, err := c.Keys(ctx, "options"); err == nil || errors.Is(err, ErrNotFound) {
 		t.Errorf("options err = %v, want error", err)
+	}
+	if _, err := c.Keys(ctx, "huge"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("huge err = %v, want oversized error", err)
 	}
 }
