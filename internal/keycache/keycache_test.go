@@ -153,8 +153,12 @@ func TestLineIDRoundTrip(t *testing.T) {
 	if _, _, id, _, ok, err := ParseLineID("ssh-ed25519 AAAA github:octocat"); id != 0 || !ok || err != nil {
 		t.Errorf("ParseLineID(no id) = %d, %v, %v", id, ok, err)
 	}
-	if _, _, _, _, ok, _ := ParseLineID("ssh-ed25519 AAAA github:octocat id=01"); ok {
+	bad := "ssh-ed25519 AAAA github:octocat id=01"
+	if _, _, _, _, _, err := ParseLineID(bad); err == nil {
 		t.Error("ParseLineID accepted a malformed id")
+	}
+	if got := Active([]byte(bad+"\n"), exp.Add(-time.Hour)); len(got) != 0 {
+		t.Errorf("Active served a malformed-id line: %q", got)
 	}
 	// The expiry still applies at login whatever the tags hold.
 	if got := Active([]byte(line+"\n"), exp); len(got) != 0 {

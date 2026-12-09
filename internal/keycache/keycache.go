@@ -47,7 +47,7 @@ func LineID(key, githubUser string, id int64, expires time.Time) string {
 
 // ParseLine splits a cached key line produced by Line or LineID. ok is
 // false when the line carries no owner tag. err is non-nil when it carries
-// an expiration that cannot be parsed.
+// an expiration or account ID that cannot be parsed.
 func ParseLine(line string) (key, githubUser string, expires time.Time, ok bool, err error) {
 	key, githubUser, _, expires, ok, err = ParseLineID(line)
 	return key, githubUser, expires, ok, err
@@ -69,9 +69,9 @@ func ParseLineID(line string) (key, githubUser string, id int64, expires time.Ti
 	if n > 0 {
 		if v, found := strings.CutPrefix(fields[n-1], config.IDPrefix); found {
 			if id, err = config.ParseID(v); err != nil {
-				// An unparseable ID makes the line untrustworthy as a
-				// record of its account, but it still names its expiry.
-				return "", "", 0, expires, false, nil
+				// Fail closed: Active drops the line at login and a
+				// revocation removes it.
+				return "", "", 0, time.Time{}, false, err
 			}
 			n--
 		}

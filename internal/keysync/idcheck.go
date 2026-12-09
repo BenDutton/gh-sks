@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -41,6 +42,10 @@ type idRecord struct {
 	NotFound bool      `json:"not_found,omitempty"`
 	Checked  time.Time `json:"checked"`
 	ETag     string    `json:"etag,omitempty"`
+	// Pins are the IDs the username was pinned to when it was checked. A
+	// recent result that rejects the same pins is reused; a changed pin
+	// (an explicit repin) is checked again at once.
+	Pins []int64 `json:"pins,omitempty"`
 }
 
 type idStateFile struct {
@@ -94,8 +99,9 @@ func saveIDState(path string, users map[string]idRecord, uid, gid int) error {
 type idWant struct {
 	pins []int64
 	// verify means the run has newly fetched keys that depend on the check.
-	// Without it, a request is never made and only a result still within
-	// the interval is reported.
+	// Without it, the username is still checked once the last result is
+	// older than the interval, so renames and takeovers without keys are
+	// noticed.
 	verify bool
 	// force means a result within the interval is not enough: the fetched
 	// keys differ from those last accepted for the pinned account.
@@ -125,12 +131,16 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 		age := now.Sub(rec.Checked)
 		recent := have && age >= 0 && age < interval
 		agrees := have && !rec.NotFound && !slices.ContainsFunc(w.pins, func(id int64) bool { return id != rec.ID })
+		samePins := have && slices.Equal(sortedIDs(rec.Pins), sortedIDs(w.pins))
 		switch {
-		case !w.verify:
-			if recent {
-				out[name] = idStatus{rec: rec}
-			}
+		case recent && !w.verify:
+			out[name] = idStatus{rec: rec}
 		case recent && agrees && !w.force:
+			out[name] = idStatus{rec: rec}
+		case recent && !agrees && samePins:
+			// Rejecting keys needs no fresh confirmation, so a recent
+			// rejection of the same pins is reused rather than spending
+			// quota on every sync.
 			out[name] = idStatus{rec: rec}
 		default:
 			queue = append(queue, name)
@@ -151,7 +161,11 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 		return strings.Compare(a, b)
 	})
 
+	// A rate limit or a transport failure affects every request, so it ends
+	// the checks for this run. A bad response for one username does not,
+	// unless several in a row suggest the API itself is failing.
 	var stopped error
+	failures := 0
 	for _, name := range queue {
 		switch {
 		case c == nil:
@@ -171,14 +185,20 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 		case errors.Is(err, github.ErrNotFound):
 			rec = idRecord{NotFound: true, Checked: now}
 		case err != nil:
-			stopped = err
+			failures++
+			if sharedFailure(err) || failures >= maxResponseFailures {
+				stopped = err
+			}
 			out[name] = idStatus{err: err}
 			continue
 		case res.NotModified:
+			failures = 0
 			rec.Checked = now
 		default:
+			failures = 0
 			rec = idRecord{ID: res.ID, Checked: now, ETag: res.ETag}
 		}
+		rec.Pins = sortedIDs(want[name].pins)
 		state[name] = rec
 		out[name] = idStatus{rec: rec, fresh: true}
 	}
@@ -202,7 +222,7 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 				continue
 			}
 			u, err := c.UserByID(ctx, id)
-			if err != nil && !errors.Is(err, github.ErrNotFound) {
+			if err != nil && sharedFailure(err) {
 				stopped = err
 				break
 			}
@@ -212,4 +232,23 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 		}
 	}
 	return out, renamed
+}
+
+// maxResponseFailures is how many failed responses in a row end the ID
+// checks of a run even when each failure looks specific to its username.
+const maxResponseFailures = 3
+
+// sharedFailure reports whether err affects every GitHub API request, not
+// only the username it was for: a rate limit, a transport failure or a
+// cancelled run.
+func sharedFailure(err error) bool {
+	var ue *url.Error
+	return errors.Is(err, github.ErrRateLimited) || errors.As(err, &ue) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func sortedIDs(ids []int64) []int64 {
+	out := slices.Clone(ids)
+	slices.Sort(out)
+	return slices.Compact(out)
 }

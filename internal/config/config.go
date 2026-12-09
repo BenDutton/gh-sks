@@ -112,11 +112,22 @@ func AddCommand(linuxUser, githubUser string, expires time.Time, repin bool) str
 	if repin {
 		s += "--repin "
 	}
-	s += linuxUser + " " + githubUser
+	s += ShellQuote(linuxUser) + " " + githubUser
 	if !expires.IsZero() {
 		s += " --expires " + FormatExpiry(expires)
 	}
 	return s
+}
+
+// ShellQuote quotes s as one POSIX shell word, so a suggested command can be
+// pasted as is. Linux usernames may contain characters such as \ or $.
+func ShellQuote(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_.@+=%,", r))
+	}) < 0 {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // Pinned reports whether m is pinned to a GitHub user ID.

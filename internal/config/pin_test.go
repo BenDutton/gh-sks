@@ -109,3 +109,13 @@ func TestPin(t *testing.T) {
 		t.Errorf("Pin nothing = %d, %v", n, err)
 	}
 }
+
+func TestAddCommandQuotes(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 17, 0, 0, 0, time.UTC)
+	if got, want := AddCommand("deploy", "octocat", exp, true), "sudo gh-sks add --repin deploy octocat --expires 2025-06-30T17:00:00Z"; got != want {
+		t.Errorf("AddCommand = %q, want %q", got, want)
+	}
+	if got, want := AddCommand(`DOMAIN\o'brien`, "octocat", time.Time{}, false), `sudo gh-sks add 'DOMAIN\o'\''brien' octocat`; got != want {
+		t.Errorf("AddCommand = %q, want %q", got, want)
+	}
+}

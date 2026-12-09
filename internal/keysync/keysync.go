@@ -68,6 +68,9 @@ func (o Options) now() time.Time {
 type fetchResult struct {
 	keys []string
 	err  error
+	// only, when non-nil, limits the cached keys kept after a failure to
+	// these: keys GitHub still lists although the account was not verified.
+	only []string
 }
 
 // Run performs one sync. The config is the source of truth: mappings missing
@@ -122,6 +125,7 @@ func Run(ctx context.Context, opts Options) error {
 	// Drop expired grants before fetching so they never reach the cache.
 	now := opts.now()
 	active, expiry, pinID := activeMappings(cfg.Mappings, now, log)
+	fetchPin := pinID // the pins the keys were fetched and checked for
 
 	var errs []error
 
@@ -250,12 +254,20 @@ func Run(ctx context.Context, opts Options) error {
 			err := errors.New("github user id not checked yet; the next sync checks it")
 			errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
 			r = fetchResult{err: err}
+		case fetchPin[p] != id:
+			// Re-pinned while keys were being fetched: the fetch and check
+			// were for the old pin. The next sync checks the new one.
+			err := errors.New("pin changed during sync; the next sync checks it")
+			errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
+			r = fetchResult{err: err}
 		case st.err != nil:
-			r = fetchResult{err: fmt.Errorf("checking user id: %w", st.err)}
+			// Accept nothing new, but never restore a key the account
+			// itself has removed.
+			r = fetchResult{err: fmt.Errorf("checking user id: %w", st.err), only: r.keys}
 		}
 		if id > 0 {
 			if login := renamed[id]; login != "" {
-				fix := fmt.Sprintf("sudo gh-sks remove %s %s && %s", m.LinuxUser, m.GitHubUser,
+				fix := fmt.Sprintf("sudo gh-sks remove %s %s && %s", config.ShellQuote(m.LinuxUser), m.GitHubUser,
 					config.AddCommand(m.LinuxUser, strings.ToLower(login), expiry[p], false))
 				ml.Warn("Pinned GitHub account was renamed; update the mapping to restore its access",
 					"github_id", id, "new_github_user", login, "fix", fix)
@@ -309,7 +321,7 @@ func Run(ctx context.Context, opts Options) error {
 				// pinned mapping keeps only keys accepted for its account
 				// (or before it was pinned), never a re-pinned account's.
 				for _, k := range cachedByUser[gh] {
-					if id == 0 || k.id == 0 || k.id == id {
+					if (id == 0 || k.id == 0 || k.id == id) && (r.only == nil || slices.Contains(r.only, k.key)) {
 						keys = append(keys, keycache.LineID(k.key, gh, k.id, exp))
 					}
 				}
