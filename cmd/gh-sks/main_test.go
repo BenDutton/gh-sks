@@ -245,10 +245,12 @@ func TestKeysEnforcesMaxStaleOffline(t *testing.T) {
 	}
 
 	// No settings file: built-in 7d for everything without max_stale.
-	if got := served(synced.Add(time.Hour - time.Second)); got != "SHORT,GLOBAL,NEVER,UNMAPPED,LEGACY" {
+	// UNMAPPED's pair is not in the readable mapping file, so it is never
+	// served, even though it is fresh under the global limit.
+	if got := served(synced.Add(time.Hour - time.Second)); got != "SHORT,GLOBAL,NEVER,LEGACY" {
 		t.Errorf("before 1h = %s", got)
 	}
-	if got := served(synced.Add(time.Hour)); got != "GLOBAL,NEVER,UNMAPPED,LEGACY" {
+	if got := served(synced.Add(time.Hour)); got != "GLOBAL,NEVER,LEGACY" {
 		t.Errorf("at 1h = %s", got)
 	}
 	if got := served(synced.Add(7 * 24 * time.Hour)); got != "NEVER,LEGACY" {
@@ -325,7 +327,7 @@ func TestListShowsMaxStale(t *testing.T) {
 	lines := strings.Split(out.String(), "\n")
 	for i, want := range []string{
 		"MAX STALE",
-		"7d (default)  2025-06-30T12:00:00Z (served until 2025-07-07T12:00:00Z)",
+		"7d (default)  2025-06-30T12:00:00Z (max_stale cutoff 2025-07-07T12:00:00Z)",
 		"1h            2025-06-30T12:00:00Z (stale, not served)",
 		"7d (default)  unknown",
 		"off           -",
@@ -466,5 +468,43 @@ func TestCheckStdinCancelled(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("check kept waiting on stdin after cancellation")
+	}
+}
+
+// Once a stricter per-mapping limit has cut a key off, removing or breaking
+// that mapping must not let the key back in under the looser global limit.
+func TestKeysWithholdsKeysOfRemovedMappings(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "users")
+	if err := os.WriteFile(filepath.Join(cacheDir, "alice"), []byte("ssh-ed25519 A synced=2025-06-30T12:00:00Z github:octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, CacheDir: cacheDir},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 14, 0, 0, 0, time.UTC) },
+	}
+	for _, tc := range []struct{ config, want string }{
+		{"alice octocat max_stale=1h\n", ""},                 // two hours old: cut off
+		{"# mapping removed by hand\n", ""},                  // must not revert to 7d
+		{"alice octocat max_stale=soon\n", ""},               // malformed line grants nothing
+		{"alice octocat expires=2025-06-30T13:00:00Z\n", ""}, // expired grant
+		{"alice octocat\n", "ssh-ed25519 A synced=2025-06-30T12:00:00Z github:octocat\n"},
+	} {
+		if err := os.WriteFile(cfg, []byte(tc.config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := a.keys([]string{"alice"}); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != tc.want {
+			t.Errorf("config %q: keys = %q, want %q", tc.config, out.String(), tc.want)
+		}
 	}
 }

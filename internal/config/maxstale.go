@@ -28,6 +28,10 @@ const (
 	// settings file sets max_stale. It is long enough that short outages do
 	// not lock anyone out.
 	DefaultMaxStale = MaxStale(7 * 24 * time.Hour)
+	// minMaxStale is the shortest limit accepted. Sync times are recorded
+	// to the second and the timer runs every 15 minutes, so shorter limits
+	// would only cut keys off between syncs.
+	minMaxStale = MaxStale(time.Minute)
 	// maxMaxStale keeps day arithmetic far from time.Duration overflow.
 	maxMaxStale = MaxStale(36500 * 24 * time.Hour)
 )
@@ -36,13 +40,13 @@ const (
 // optional unsigned Go duration, e.g. 7d, 36h, 1d12h, 90m.
 var maxStaleRE = regexp.MustCompile(`^(?:(\d+)d)?((?:\d+(?:\.\d+)?(?:h|m|s))*)$`)
 
-// ParseMaxStale parses "off" or a positive duration such as 7d, 72h, 1d12h
-// or 90m. Values must be whole seconds.
+// ParseMaxStale parses "off" or a duration such as 7d, 72h, 1d12h or 90m.
+// Values must be whole seconds and at least one minute.
 func ParseMaxStale(s string) (MaxStale, error) {
 	if s == "off" {
 		return MaxStaleOff, nil
 	}
-	invalid := fmt.Errorf("invalid max_stale %q: want a positive duration such as 7d, 72h or 90m, or off", s)
+	invalid := fmt.Errorf("invalid max_stale %q: want a duration of at least 1m such as 7d, 72h or 90m, or off", s)
 	sub := maxStaleRE.FindStringSubmatch(s)
 	if sub == nil || (sub[1] == "" && sub[2] == "") {
 		return 0, invalid
@@ -62,7 +66,7 @@ func ParseMaxStale(s string) (MaxStale, error) {
 		}
 		d += rest
 	}
-	if d <= 0 || d > time.Duration(maxMaxStale) || d%time.Second != 0 {
+	if d < time.Duration(minMaxStale) || d > time.Duration(maxMaxStale) || d%time.Second != 0 {
 		return 0, invalid
 	}
 	return MaxStale(d), nil
@@ -126,6 +130,17 @@ func (d MaxStale) looser(o MaxStale) bool {
 // with no sync time (cached before gh-sks tracked it) are never stale.
 func (d MaxStale) Stale(synced, now time.Time) bool {
 	return d.Enabled() && !synced.IsZero() && !now.Before(synced.Add(d.Duration()))
+}
+
+// Grants reports whether the file has an unexpired line for the pair at now.
+func (f File) Grants(linuxUser, githubUser string, now time.Time) bool {
+	want := Mapping{LinuxUser: linuxUser, GitHubUser: githubUser}
+	for _, m := range f.Mappings {
+		if m.Equal(want) && !m.Expired(now) {
+			return true
+		}
+	}
+	return false
 }
 
 // MaxStaleFor resolves the max_stale that applies to the pair at now: the

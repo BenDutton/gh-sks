@@ -96,16 +96,18 @@ func ParseLine(line string) (e Entry, ok bool, err error) {
 	return e, true, nil
 }
 
-// MaxStaleFunc returns the max_stale that applies to keys a GitHub user
-// contributes to the Linux user whose cache is being read.
-type MaxStaleFunc func(githubUser string) config.MaxStale
+// Policy reports, for keys a GitHub user contributes to the Linux user whose
+// cache is being read, whether a grant for them still exists and the
+// max_stale that applies.
+type Policy func(githubUser string) (limit config.MaxStale, granted bool)
 
 // Active returns the lines of cached data that still authorize logins at
-// now. Lines whose expiration has passed, whose sync time is older than
-// maxStale allows, or which cannot be parsed are dropped, so both limits are
-// enforced at login without contacting GitHub or waiting for the next sync.
-// A nil maxStale disables the staleness check.
-func Active(data []byte, now time.Time, maxStale MaxStaleFunc) []byte {
+// now. Lines whose expiration has passed, whose grant policy no longer has,
+// whose sync time is older than policy's max_stale allows, or which cannot be
+// parsed are dropped, so these limits are enforced at login without
+// contacting GitHub or waiting for the next sync. A nil policy disables the
+// grant and staleness checks.
+func Active(data []byte, now time.Time, policy Policy) []byte {
 	var out []byte
 	for _, line := range strings.SplitAfter(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -115,8 +117,10 @@ func Active(data []byte, now time.Time, maxStale MaxStaleFunc) []byte {
 		if err != nil || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
 			continue
 		}
-		if ok && maxStale != nil && maxStale(e.GitHubUser).Stale(e.Synced, now) {
-			continue
+		if ok && policy != nil {
+			if limit, granted := policy(e.GitHubUser); !granted || limit.Stale(e.Synced, now) {
+				continue
+			}
 		}
 		out = append(out, line...)
 		if !strings.HasSuffix(line, "\n") {

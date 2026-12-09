@@ -206,7 +206,9 @@ func Run(ctx context.Context, opts Options) error {
 				// Start their clock now instead of cutting them off.
 				synced := oldestSynced(kept)
 				if synced.IsZero() {
-					synced = now
+					// Use the time of this write, after all fetches,
+					// so a slow sync does not eat into the grace.
+					synced = opts.now()
 				}
 				limit := cfg.MaxStaleFor(name, gh, settings, now)
 				ml.Error("Failed to fetch keys", "last_synced", config.FormatExpiry(synced), "err", r.err)

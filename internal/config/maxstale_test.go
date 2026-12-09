@@ -18,7 +18,8 @@ func TestParseMaxStale(t *testing.T) {
 		"90m":   MaxStale(90 * time.Minute),
 		"1h30m": MaxStale(90 * time.Minute),
 		"1.5h":  MaxStale(90 * time.Minute),
-		"45s":   MaxStale(45 * time.Second),
+		"1m":    MaxStale(time.Minute),
+		"1m30s": MaxStale(90 * time.Second),
 	} {
 		if got, err := ParseMaxStale(in); err != nil || got != want {
 			t.Errorf("ParseMaxStale(%q) = %v, %v; want %v", in, got, err, want)
@@ -27,6 +28,7 @@ func TestParseMaxStale(t *testing.T) {
 	for _, in := range []string{
 		"", "0", "0d", "0h", "-1h", "+1h", "7", "7 d", "1w", "OFF", "never",
 		"1.5d", "1d-1h", "500ms", "1.5s", "d", "h", "99999999d", "9999999999h",
+		"1s", "30s", "59s", "0m59s", // under the 1m minimum
 	} {
 		if got, err := ParseMaxStale(in); err == nil {
 			t.Errorf("ParseMaxStale(%q) = %v, want error", in, got)
@@ -38,7 +40,7 @@ func TestMaxStaleString(t *testing.T) {
 	for in, want := range map[string]string{
 		"off": "off", "7d": "7d", "168h": "7d", "72h": "3d", "36h": "36h",
 		"1d12h": "36h", "90m": "1h30m", "1h": "1h", "30m": "30m", "1h0m5s": "1h0m5s",
-		"30s": "30s", "45s": "45s", "1m": "1m", "1m30s": "1m30s", "1h2m30s": "1h2m30s",
+		"1m": "1m", "1m30s": "1m30s", "2m45s": "2m45s", "1h2m30s": "1h2m30s",
 		"1h0m10s": "1h0m10s", "1d0h0m20s": "24h0m20s", "10m": "10m", "1h10m": "1h10m",
 	} {
 		d, err := ParseMaxStale(in)

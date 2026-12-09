@@ -368,7 +368,7 @@ func (a *app) list(args []string) error {
 		case known && limit.Stale(last, now):
 			lastText = config.FormatExpiry(last) + " (stale, not served)"
 		case known && limit.Enabled():
-			lastText = config.FormatExpiry(last) + " (served until " + config.FormatExpiry(last.Add(limit.Duration())) + ")"
+			lastText = config.FormatExpiry(last) + " (max_stale cutoff " + config.FormatExpiry(last.Add(limit.Duration())) + ")"
 		case known:
 			lastText = config.FormatExpiry(last)
 		}
@@ -581,25 +581,30 @@ func (a *app) keys(args []string) error {
 	if len(data) == 0 {
 		return nil
 	}
-	_, err = a.stdout.Write(keycache.Active(data, a.now(), a.maxStaleFunc(args[0])))
+	_, err = a.stdout.Write(keycache.Active(data, a.now(), a.loginPolicy(args[0])))
 	return err
 }
 
-// maxStaleFunc resolves max_stale for keys served to linuxUser from the
-// mapping file and global settings. Neither file is required: if one cannot
-// be read, the next level applies, down to the built-in default, so a broken
-// config never disables the check.
-func (a *app) maxStaleFunc(linuxUser string) keycache.MaxStaleFunc {
+// loginPolicy decides, from the mapping file and global settings, which of
+// linuxUser's cached keys may be served. When the mapping file is readable,
+// keys whose pair it no longer grants are withheld, so removing or breaking
+// a mapping can never serve keys under a looser fallback limit. Neither file
+// is required: if the mapping file cannot be read, keys are judged by the
+// global max_stale alone, and if the settings cannot be read, by the
+// built-in default, so a broken config never disables the check.
+func (a *app) loginPolicy(linuxUser string) keycache.Policy {
 	// A loader that fails part-way returns what it parsed so far; discard
 	// it so a value before the failure (such as "off") is never honoured.
 	cfg, err := config.Load(a.paths.ConfigFile)
-	if err != nil {
+	readable := err == nil
+	if !readable {
 		cfg = config.File{}
 	}
 	settings := loadSettings(a.paths.SettingsFile)
 	now := a.now()
-	return func(githubUser string) config.MaxStale {
-		return cfg.MaxStaleFor(linuxUser, githubUser, settings, now)
+	return func(githubUser string) (config.MaxStale, bool) {
+		granted := !readable || cfg.Grants(linuxUser, githubUser, now)
+		return cfg.MaxStaleFor(linuxUser, githubUser, settings, now), granted
 	}
 }
 

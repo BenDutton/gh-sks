@@ -234,11 +234,11 @@ func TestActiveMaxStale(t *testing.T) {
 		"ssh-ed25519 OFF synced=2025-06-30T12:00:00Z github:off\n" +
 		"ssh-ed25519 OLD github:day\n" +
 		"ssh-ed25519 BADSYNC synced=junk github:day\n")
-	limits := func(gh string) config.MaxStale {
+	limits := func(gh string) (config.MaxStale, bool) {
 		if gh == "off" {
-			return config.MaxStaleOff
+			return config.MaxStaleOff, true
 		}
-		return config.MaxStale(24 * time.Hour)
+		return config.MaxStale(24 * time.Hour), true
 	}
 
 	before := string(Active(data, synced.Add(24*time.Hour-time.Second), limits))
@@ -255,5 +255,19 @@ func TestActiveMaxStale(t *testing.T) {
 		"ssh-ed25519 OLD github:day\n"
 	if at != want {
 		t.Errorf("Active(at cutoff) = %q, want %q", at, want)
+	}
+}
+
+// Keys whose grant the policy no longer has are withheld however fresh they
+// are; untagged lines cannot be attributed and are left alone.
+func TestActiveWithholdsUngranted(t *testing.T) {
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	data := []byte("ssh-ed25519 KEEP synced=2025-06-30T12:00:00Z github:kept\n" +
+		"ssh-ed25519 GONE synced=2025-06-30T12:00:00Z github:gone\n" +
+		"ssh-rsa UNTAGGED\n")
+	policy := func(gh string) (config.MaxStale, bool) { return config.MaxStaleOff, gh != "gone" }
+	want := "ssh-ed25519 KEEP synced=2025-06-30T12:00:00Z github:kept\nssh-rsa UNTAGGED\n"
+	if got := string(Active(data, now, policy)); got != want {
+		t.Errorf("Active = %q, want %q", got, want)
 	}
 }

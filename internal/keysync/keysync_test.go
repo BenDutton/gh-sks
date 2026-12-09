@@ -624,3 +624,30 @@ func TestRunLogsSettingsProblemsOnce(t *testing.T) {
 		}
 	}
 }
+
+// Keys cached before sync times were recorded start their clock when the
+// sync writes them, not when it started, so slow fetches cannot use up the
+// grace before the keys are first stamped.
+func TestRunStartsLegacyClockAfterFetching(t *testing.T) {
+	opts, cache := setup(t, "alice flaky max_stale=1m\n")
+	if _, err := cache.Write("alice", []string{"ssh-rsa FLAKY github:flaky"}); err != nil {
+		t.Fatal(err)
+	}
+	clock := testNow
+	var mu sync.Mutex
+	opts.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}
+	opts.Fetcher = fetchFunc(func(context.Context, string) ([]string, error) {
+		mu.Lock()
+		clock = clock.Add(5 * time.Minute) // a fetch that times out slowly
+		mu.Unlock()
+		return nil, errors.New("timeout")
+	})
+	_ = Run(context.Background(), opts)
+	if got, want := read(t, cache, "alice"), "ssh-rsa FLAKY synced=2025-06-30T15:05:00Z github:flaky\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+}
