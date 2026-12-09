@@ -821,3 +821,26 @@ func TestKeysPrintsFromOption(t *testing.T) {
 		t.Errorf("keys = %q, want %q", out.String(), cached)
 	}
 }
+
+// list warns when it cannot read the settings, since the service account may
+// still apply a configured limit that list cannot show.
+func TestListWarnsWhenSettingsUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	if err := os.WriteFile(cfg, []byte("alice octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, SettingsFile: dir}, // a directory cannot be read as a file
+		stdout: &out,
+		stderr: &errBuf,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC) },
+	}
+	if err := a.list(nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errBuf.String(), "built-in default") || !strings.Contains(out.String(), "7d (default)") {
+		t.Errorf("stderr = %q, stdout = %q; want a warning and the default shown", errBuf.String(), out.String())
+	}
+}

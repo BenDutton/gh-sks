@@ -1209,7 +1209,7 @@ func TestPolicyFilesUnreadableByServiceAccount(t *testing.T) {
 	}
 	// t.TempDir creates 0700 directories; let any account traverse them,
 	// so only the files' own modes are in question.
-	for d := filepath.Dir(f.opts.Paths.ConfigFile); d != os.TempDir() && d != "/"; d = filepath.Dir(d) {
+	for d := filepath.Dir(f.opts.Paths.ConfigFile); d != filepath.Clean(os.TempDir()) && d != "/"; d = filepath.Dir(d) {
 		if err := os.Chmod(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1337,5 +1337,29 @@ func TestMappingTableShowsFrom(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("status output lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+// An expired restricted grant whose pair another, unexpired line still
+// grants keeps serving the keys cached under its restriction until a sync
+// rewrites them, so status says so.
+func TestExpiredGrantKeysStillServedThroughOtherLine(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	f := newFixture(t, "alice octocat from=10.8.0.0/16 expires=2026-01-01T00:00:00Z\nalice octocat from=10.9.0.0/16\n")
+	f.cache(t, "alice", `from="10.8.0.0/16" `+key+" github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	var expired *Mapping
+	for i := range r.Mappings {
+		if r.Mappings[i].From == "10.8.0.0/16" {
+			expired = &r.Mappings[i]
+		}
+	}
+	if expired == nil || expired.Status != "expired (keys still active)" || expired.CachedKeys != 1 {
+		t.Errorf("mappings = %+v, want the expired grant's key reported as still active", r.Mappings)
+	}
+	if !slices.ContainsFunc(r.Problems, func(p string) bool { return strings.Contains(p, "grant expired") }) {
+		t.Errorf("problems = %q, want the still-active key reported", r.Problems)
 	}
 }

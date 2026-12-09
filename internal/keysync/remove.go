@@ -96,13 +96,16 @@ func (opts RemoveOptions) updateHistory(record func(string, keycache.Cache, attr
 	if opts.HistoryPath == "" {
 		return
 	}
+	// The policy files are read with the caller's own access (root for
+	// add and remove), as the service account reads them with all of its
+	// groups; only the history and cache are touched as the cache owner.
+	var policies attribution.Policies
+	if cfg, err := config.Load(opts.ConfigPath); err == nil {
+		policies = historyPolicies(cfg.Pairs(), loadSettings(opts.SettingsPath, nil))
+	}
 	err := opts.asOwner()(func() error {
 		if _, err := os.Lstat(opts.HistoryPath); err != nil {
 			return nil
-		}
-		var policies attribution.Policies
-		if cfg, err := config.Load(opts.ConfigPath); err == nil {
-			policies = historyPolicies(cfg.Pairs(), loadSettings(opts.SettingsPath, nil))
 		}
 		return record(opts.HistoryPath, opts.Cache, policies, time.Now())
 	})

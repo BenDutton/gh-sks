@@ -380,7 +380,13 @@ func (a *app) list(args []string) error {
 		return nil
 	}
 	pairs := cfg.Pairs()
-	settings := loadSettings(a.paths.SettingsFile)
+	settings, _, err := config.LoadSettings(a.paths.SettingsFile)
+	if err != nil {
+		// The service account may still read it (root:gh-sks 0640), so
+		// logins may apply another limit than shown here.
+		fmt.Fprintf(a.stderr, "gh-sks: cannot read %s, so MAX STALE shows the built-in default; run with sudo to see the configured limit: %v\n", a.paths.SettingsFile, err)
+		settings = config.Settings{}
+	}
 	cache := keycache.Cache{Dir: a.paths.CacheDir, UID: -1, GID: -1}
 	synced := map[string]map[string]time.Time{} // linux user -> github user -> oldest sync
 	// The sync state records each GitHub user's last successful fetch even
