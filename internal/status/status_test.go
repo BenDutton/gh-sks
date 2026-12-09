@@ -787,3 +787,54 @@ func TestCacheAccessForServiceAccount(t *testing.T) {
 	r = Check(context.Background(), f.opts)
 	assertProblem(t, r, "gh-sks cannot traverse "+f.opts.Paths.CacheDir+", so 'gh-sks keys' cannot read any cached keys")
 }
+
+// keycache opens the cache directory O_RDONLY, so search permission alone
+// (for example root-owned mode 0711) is not enough for 'gh-sks keys'.
+func TestCacheDirectoryNeedsRead(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	openTree(t, f.opts.Paths.CacheDir)
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+	f.opts.ServiceAccount = func() (*Account, error) { return nobody, nil }
+	if err := os.Chmod(f.opts.Paths.CacheDir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "gh-sks cannot read the cache directory "+f.opts.Paths.CacheDir+" (mode 0711)")
+}
+
+// A sync that finishes while status waits for the cache lock must not have
+// its timestamps shown as being in the future.
+func TestReportTimeTakenAfterLockWait(t *testing.T) {
+	f := partialFixture(t)
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\nssh-rsa B github:octocat\n")
+	var mu sync.Mutex
+	clock := now
+	f.opts.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	f.opts.LockWait = 5 * time.Second
+	release := holdLock(t, f.opts.Paths.CacheLock)
+	time.AfterFunc(200*time.Millisecond, func() {
+		// The sync finishes 10 minutes later, while status is waiting.
+		mu.Lock()
+		clock = now.Add(10 * time.Minute)
+		mu.Unlock()
+		finished := now.Add(9 * time.Minute)
+		f.state(t, &syncstate.State{
+			LastRun:           &syncstate.Run{Started: now, Finished: finished},
+			LastSuccessfulRun: &finished,
+			Users: map[string]*syncstate.User{"octocat": {
+				Result: syncstate.ResultOK, LastAttempt: finished, LastSuccess: &finished, Keys: 2,
+			}},
+		})
+		release()
+	})
+
+	r := Check(context.Background(), f.opts)
+	out := render(t, r)
+	if strings.Contains(out, "in the future") {
+		t.Errorf("fresh sync shown as in the future:\n%s", out)
+	}
+	if !r.Healthy() || !strings.Contains(out, "1m ago") {
+		t.Errorf("problems = %q, output:\n%s", r.Problems, out)
+	}
+}

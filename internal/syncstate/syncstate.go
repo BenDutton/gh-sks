@@ -55,6 +55,14 @@ type State struct {
 
 const currentVersion = 1
 
+// MaxSize bounds the state file. Each GitHub user's history takes a few
+// hundred bytes, so 8 MiB (tens of thousands of users) is only reached by a
+// damaged or planted file.
+const MaxSize = 8 << 20
+
+// ErrTooLarge means the state file exceeds MaxSize.
+var ErrTooLarge = errors.New("larger than 8 MiB")
+
 // Load reads the state file. A missing file yields an empty state and
 // fs.ErrNotExist so callers can tell "never synced" from a read failure.
 func Load(path string) (*State, error) {
@@ -89,6 +97,10 @@ func Save(path string, st *State, uid, gid int) error {
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
+	}
+	// Never write what Load would refuse.
+	if len(data)+1 > MaxSize {
+		return fmt.Errorf("%s: %d bytes of state: %w", path, len(data)+1, ErrTooLarge)
 	}
 	return atomicfile.Write(path, append(data, '\n'), 0o644, uid, gid, (*os.File).Chown)
 }

@@ -189,6 +189,9 @@ func Check(ctx context.Context, opts Options) *Report {
 		consistent = false
 		r.problem("Cannot take the cache lock: %v", err)
 	}
+	// A sync may have finished while we waited; take the report time after
+	// the wait so its timestamps are not shown as being in the future.
+	r.Now = opts.Now()
 	mappings := r.checkConfig(opts)
 	st := r.checkState(opts)
 	r.checkMappings(opts, mappings, st, consistent)

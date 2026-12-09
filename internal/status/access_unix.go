@@ -151,6 +151,12 @@ func (r *Report) checkCacheAccess(opts Options) {
 		r.problem("%s cannot traverse %s, so 'gh-sks keys' cannot read any cached keys and gh-sks logins fail; run 'sudo gh-sks install'", acct.Name, blocked)
 		return
 	}
+	// keycache opens the directory itself (O_RDONLY|O_DIRECTORY) before
+	// reading an entry, so the account needs read as well as search on it.
+	if fi, err := os.Stat(final); err == nil && !acct.allows(fi, permRead) {
+		r.problem("%s cannot read the cache directory %s (mode %04o), so 'gh-sks keys' and gh-sks logins fail; run 'sudo gh-sks install'", acct.Name, final, fi.Mode().Perm())
+		return
+	}
 	users, err := keycache.Cache{Dir: dir, UID: -1, GID: -1}.Users()
 	if err != nil {
 		return // reported by checkUnconfiguredCache

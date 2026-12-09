@@ -3,8 +3,11 @@
 package syncstate
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -40,5 +43,38 @@ func TestLoadRejectsFIFOAndSymlink(t *testing.T) {
 	}
 	if _, err := Load(link); err == nil {
 		t.Error("Load(symlink) = nil error, want rejection")
+	}
+}
+
+// The service account can replace the state file with a huge sparse file;
+// reading it must be refused rather than exhaust memory.
+func TestLoadRejectsOversizedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status.json")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(MaxSize + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := Load(path); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("Load(oversized) = %v, want ErrTooLarge", err)
+	}
+}
+
+func TestSaveRefusesWhatLoadWouldReject(t *testing.T) {
+	st := &State{Users: map[string]*User{}}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	long := strings.Repeat("x", 512)
+	for i := 0; i < 20000; i++ {
+		st.Record(fmt.Sprintf("user%d", i), now, ResultError, 0, errors.New(long))
+	}
+	path := filepath.Join(t.TempDir(), "status.json")
+	if err := Save(path, st, -1, -1); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("Save(oversized) = %v, want ErrTooLarge", err)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("Save wrote an oversized state file")
 	}
 }
