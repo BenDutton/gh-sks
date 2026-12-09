@@ -1,6 +1,7 @@
 package attribution
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -30,40 +31,36 @@ type Match struct {
 type Index map[string][]Match
 
 // NewIndex builds an index from the cache and, if historyPath is not empty,
-// the fingerprint history. A key in the cache always wins over a history
-// entry for the same Linux and GitHub user.
+// the fingerprint history. For a key still cached, the history supplies
+// when its current period began; its earlier periods become history
+// matches.
 func NewIndex(cache keycache.Cache, historyPath string) (Index, error) {
 	idx := Index{}
-	users, err := cache.Users()
+	cached, err := readCache(cache)
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range users {
-		data, err := cache.Read(name)
-		if err != nil {
+	var entries []HistoryEntry
+	var recorded time.Time
+	if historyPath != "" {
+		if entries, recorded, err = readHistory(historyPath); err != nil {
 			return nil, err
 		}
-		for _, e := range cachedEntries(name, data) {
-			idx.add(e.fp, Match{LinuxUser: name, GitHubUser: e.github, Expires: e.expires, Cached: true})
+	}
+	open := openEntries(entries, recorded)
+	current := map[int]bool{}
+	for _, c := range cached {
+		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Cached: true}
+		if i, ok := open[ownerKey{c.fp, c.linux, c.github}]; ok {
+			m.FirstSeen = entries[i].FirstSeen
+			current[i] = true
 		}
+		idx.add(c.fp, m)
 	}
-	if historyPath == "" {
-		return idx, nil
-	}
-	hist, err := ReadHistory(historyPath)
-	if err != nil {
-		return nil, err
-	}
-	for _, h := range hist {
-		i := slices.IndexFunc(idx[h.Fingerprint], func(m Match) bool {
-			return m.LinuxUser == h.LinuxUser && m.GitHubUser == h.GitHubUser
-		})
-		if i >= 0 {
-			// Still cached: the history only says since when.
-			idx[h.Fingerprint][i].FirstSeen = h.FirstSeen
-			continue
+	for i, h := range entries {
+		if !current[i] {
+			idx.add(h.Fingerprint, Match{LinuxUser: h.LinuxUser, GitHubUser: h.GitHubUser, FirstSeen: h.FirstSeen, LastSeen: h.LastSeen})
 		}
-		idx.add(h.Fingerprint, Match{LinuxUser: h.LinuxUser, GitHubUser: h.GitHubUser, FirstSeen: h.FirstSeen, LastSeen: h.LastSeen})
 	}
 	return idx, nil
 }
@@ -73,7 +70,8 @@ func (idx Index) add(fp string, m Match) {
 }
 
 // Lookup returns the owners of fp, which may be given with or without the
-// "SHA256:" prefix. Cached matches come before history matches.
+// "SHA256:" prefix. Cached matches come before history matches, and an
+// owner's most recent period comes first.
 func (idx Index) Lookup(fp string) []Match {
 	norm, ok := NormalizeFingerprint(fp)
 	if !ok {
@@ -88,8 +86,10 @@ func (idx Index) Lookup(fp string) []Match {
 			return 1
 		case a.LinuxUser != b.LinuxUser:
 			return strings.Compare(a.LinuxUser, b.LinuxUser)
-		default:
+		case a.GitHubUser != b.GitHubUser:
 			return strings.Compare(a.GitHubUser, b.GitHubUser)
+		default: // most recent period first
+			return b.LastSeen.Compare(a.LastSeen)
 		}
 	})
 	return out
@@ -97,40 +97,64 @@ func (idx Index) Lookup(fp string) []Match {
 
 type cachedEntry struct {
 	fp      string
+	linux   string
 	github  string
 	expires time.Time
 }
 
-// cachedEntries parses the keys in one cache file. Lines without an owner
-// tag or a parseable key are skipped.
-func cachedEntries(name string, data []byte) []cachedEntry {
-	var out []cachedEntry
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		key, gh, expires, ok, err := keycache.ParseLine(line)
-		if !ok || err != nil {
-			continue
-		}
-		fp, err := Fingerprint(key)
-		if err != nil {
-			continue
-		}
-		out = append(out, cachedEntry{fp: fp, github: gh, expires: expires})
+// readCache parses every cache entry. Entries that are not regular files
+// or are too large are skipped: they cannot be trusted and sshd would not
+// accept keys from them either.
+func readCache(cache keycache.Cache) ([]cachedEntry, error) {
+	users, err := cache.Users()
+	if err != nil {
+		return nil, err
 	}
-	return out
+	var out []cachedEntry
+	for _, name := range users {
+		data, err := cache.Read(name)
+		if errors.Is(err, keycache.ErrNotRegular) || errors.Is(err, keycache.ErrTooLarge) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			key, gh, expires, ok, err := keycache.ParseLine(line)
+			if !ok || err != nil {
+				continue
+			}
+			fp, err := Fingerprint(key)
+			if err != nil {
+				continue
+			}
+			out = append(out, cachedEntry{fp: fp, linux: name, github: gh, expires: expires})
+		}
+	}
+	return out, nil
 }
 
-// LookupAt returns the owners of fp at time t, such as a login's time.
-// Owners whose key was first cached after t are dropped, so a key that
-// moved from one GitHub account to another is attributed to the account
-// that had it then. certain is false when no owner was known to hold the
-// key at t and the result only lists removed owners whose last sighting
-// precedes t: the key may have been removed in the gap before the next sync.
-// A zero t returns every owner.
-func (idx Index) LookupAt(fp string, t time.Time) (matches []Match, certain bool) {
+// LookupAt returns who owned fp at time t, such as a login's time, for a
+// login to linuxUser. Owners mapped to linuxUser are considered first; other
+// accounts' owners only if none of them qualifies. Periods that began after
+// t are dropped, so a key that moved between GitHub accounts, or was
+// removed and added back, is attributed to whoever had it then. certain is
+// false when no period covers t and the result lists only the removed
+// owner(s) seen most recently before t: the key may have been removed in
+// the gap before the next sync. A zero t returns every owner.
+func (idx Index) LookupAt(fp, linuxUser string, t time.Time) (matches []Match, certain bool) {
 	all := idx.Lookup(fp)
+	same := slices.DeleteFunc(slices.Clone(all), func(m Match) bool { return m.LinuxUser != linuxUser })
+	if m, c := rankAt(same, t); len(m) > 0 {
+		return m, c
+	}
+	return rankAt(all, t)
+}
+
+func rankAt(all []Match, t time.Time) ([]Match, bool) {
 	if t.IsZero() {
 		return all, true
 	}
@@ -148,5 +172,14 @@ func (idx Index) LookupAt(fp string, t time.Time) (matches []Match, certain bool
 	if len(held) > 0 {
 		return held, true
 	}
+	// No period covers t: the likeliest owner is whoever was seen most
+	// recently before it, since later periods have already been excluded.
+	var latest time.Time
+	for _, m := range after {
+		if m.LastSeen.After(latest) {
+			latest = m.LastSeen
+		}
+	}
+	after = slices.DeleteFunc(after, func(m Match) bool { return !m.LastSeen.Equal(latest) })
 	return after, len(after) == 0
 }

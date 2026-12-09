@@ -351,7 +351,8 @@ func TestLookupAtFollowsOwnership(t *testing.T) {
 	t2 := time.Date(2026, 11, 10, 0, 15, 0, 0, time.UTC) // first sync that saw it as bob's
 	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "bob", time.Time{}) + "\n"})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
-	data := fpA + " deploy alice " + t0.Format(time.RFC3339) + " " + t1.Format(time.RFC3339) + "\n" +
+	data := "# recorded=" + t2.Format(time.RFC3339) + "\n" +
+		fpA + " deploy alice " + t0.Format(time.RFC3339) + " " + t1.Format(time.RFC3339) + "\n" +
 		fpA + " deploy bob " + t2.Format(time.RFC3339) + " " + t2.Format(time.RFC3339) + "\n"
 	if err := os.WriteFile(hist, []byte(data), 0o644); err != nil {
 		t.Fatal(err)
@@ -378,7 +379,7 @@ func TestLookupAtFollowsOwnership(t *testing.T) {
 		{t2.Add(time.Hour), []string{"bob"}, true},          // bob holds it now
 		{time.Time{}, []string{"bob", "alice"}, true},       // no time: every owner
 	} {
-		got, certain := idx.LookupAt(fpA, tc.at)
+		got, certain := idx.LookupAt(fpA, "deploy", tc.at)
 		if !slices.Equal(owners(got), tc.want) || certain != tc.certain {
 			t.Errorf("LookupAt(%v) = %v, %v; want %v, %v", tc.at, owners(got), certain, tc.want, tc.certain)
 		}
@@ -405,7 +406,106 @@ func TestSeedHistoryLeavesFirstSeenUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ms, certain := idx.LookupAt(fpA, now.Add(-30*24*time.Hour)); len(ms) != 1 || !certain {
+	if ms, certain := idx.LookupAt(fpA, "deploy", now.Add(-30*24*time.Hour)); len(ms) != 1 || !certain {
 		t.Errorf("LookupAt(before history) = %+v, %v", ms, certain)
+	}
+}
+
+// A key removed and later added back gets a separate period for each time it
+// was cached, so logins in the gap are not attributed to it.
+func TestHistoryKeepsSeparatePeriods(t *testing.T) {
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	c := writeCache(t, nil)
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	step := func(i int) time.Time { return base.Add(time.Duration(i) * 24 * time.Hour) }
+	setOwner := func(gh string) {
+		if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Line(keyA, gh, time.Time{})+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// alice holds the key on days 0-2, bob on days 3-5, alice again from day 6.
+	for i, owner := range []string{"alice", "alice", "alice", "bob", "bob", "bob", "alice", "alice"} {
+		setOwner(owner)
+		if err := RecordHistory(hist, c, step(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := ReadHistory(hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("history = %+v, want 3 periods", entries)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		day     float64
+		want    string
+		certain bool
+	}{
+		{1, "alice", true},
+		{2.5, "alice", false}, // after alice's last sighting, before bob's first
+		{4, "bob", true},      // alice's later period must not cover bob's
+		{5.5, "bob", false},
+		{7, "alice", true},
+	} {
+		at := base.Add(time.Duration(tc.day * float64(24*time.Hour)))
+		got, certain := idx.LookupAt(fpA, "deploy", at)
+		if len(got) != 1 || got[0].GitHubUser != tc.want || certain != tc.certain {
+			t.Errorf("day %v: LookupAt = %+v, %v; want %s, %v", tc.day, got, certain, tc.want, tc.certain)
+		}
+	}
+}
+
+// An owner on the Linux account that logged in is preferred, even if only
+// uncertain, over a certain owner on another account.
+func TestLookupAtPrefersSameAccount(t *testing.T) {
+	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(24 * time.Hour)
+	c := writeCache(t, map[string]string{"ubuntu": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	data := "# recorded=" + t1.Format(time.RFC3339) + "\n" +
+		fpA + " ubuntu octocat - " + t1.Format(time.RFC3339) + "\n" +
+		fpA + " deploy contractor - " + t0.Format(time.RFC3339) + "\n"
+	if err := os.WriteFile(hist, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, certain := idx.LookupAt(fpA, "deploy", t0.Add(time.Hour))
+	if len(got) != 1 || got[0].GitHubUser != "contractor" || certain {
+		t.Errorf("LookupAt(deploy) = %+v, %v; want contractor, uncertain", got, certain)
+	}
+	got, certain = idx.LookupAt(fpA, "root", t0.Add(time.Hour))
+	if len(got) != 1 || got[0].GitHubUser != "octocat" || !certain {
+		t.Errorf("LookupAt(other account) = %+v, %v; want octocat, certain", got, certain)
+	}
+}
+
+// Oversized or non-regular cache entries are skipped, not read.
+func TestIndexSkipsBogusCacheEntries(t *testing.T) {
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	f, err := os.Create(filepath.Join(c.Dir, "huge"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(keycache.MaxEntrySize + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := syscall.Mkfifo(filepath.Join(c.Dir, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := NewIndex(c, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 {
+		t.Errorf("Lookup = %+v", got)
 	}
 }

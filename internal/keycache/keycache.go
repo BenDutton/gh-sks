@@ -21,6 +21,14 @@ import (
 // Such entries are never read through; Write replaces them.
 var ErrNotRegular = errors.New("not a regular file")
 
+// MaxEntrySize bounds a cache entry. GitHub accounts carry a handful of
+// keys, so 4 MiB (tens of thousands of keys) is only reached by a damaged
+// or planted file.
+const MaxEntrySize = 4 << 20
+
+// ErrTooLarge means a cache entry exceeds MaxEntrySize.
+var ErrTooLarge = errors.New("larger than 4 MiB")
+
 // ownerPrefix tags each cached key with the GitHub user it came from.
 const ownerPrefix = "github:"
 
@@ -118,7 +126,20 @@ func (c Cache) Read(name string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(f)
+	// Entries live in a service-writable directory, so bound the read: a
+	// huge (possibly sparse) file must not exhaust the memory of sshd's
+	// AuthorizedKeysCommand or of an admin's 'gh-sks logins'.
+	if fi, err := f.Stat(); err == nil && fi.Size() > MaxEntrySize {
+		return nil, fmt.Errorf("cache entry %s: %w", p, ErrTooLarge)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, MaxEntrySize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxEntrySize {
+		return nil, fmt.Errorf("cache entry %s: %w", p, ErrTooLarge)
+	}
+	return b, nil
 }
 
 // Render formats keys as authorized_keys content.
@@ -142,7 +163,7 @@ func (c Cache) Write(name string, keys []string) (bool, error) {
 	want := Render(keys)
 	have, err := c.Read(name)
 	switch {
-	case errors.Is(err, ErrNotRegular):
+	case errors.Is(err, ErrNotRegular), errors.Is(err, ErrTooLarge):
 		// Replace or remove the bogus entry below. Neither the rename nor
 		// the unlink follows it.
 	case err != nil:

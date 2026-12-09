@@ -242,7 +242,7 @@ func TestWhoAndLogins(t *testing.T) {
 
 	for _, fp := range []string{fpA, strings.TrimPrefix(fpA, "SHA256:")} {
 		out.Reset()
-		if err := a.who([]string{fp}); err != nil {
+		if err := a.who(context.Background(), []string{fp}); err != nil {
 			t.Fatalf("who(%s) = %v", fp, err)
 		}
 		if got := out.String(); !strings.Contains(got, "deploy") || !strings.Contains(got, "contractor") || !strings.Contains(got, "active until 2030-01-01T00:00:00Z") {
@@ -250,7 +250,7 @@ func TestWhoAndLogins(t *testing.T) {
 		}
 	}
 	out.Reset()
-	if err := a.who([]string{fpB}); err != nil || !strings.Contains(out.String(), "removed (last synced 2026-12-08T14:00:00Z)") {
+	if err := a.who(context.Background(), []string{fpB}); err != nil || !strings.Contains(out.String(), "removed (last synced 2026-12-08T14:00:00Z)") {
 		t.Errorf("who(history) = %v, %q", err, out.String())
 	}
 

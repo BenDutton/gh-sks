@@ -109,7 +109,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "keys":
 		err = a.keys(rest)
 	case "who":
-		err = a.who(rest)
+		err = a.who(ctx, rest)
 	case "logins":
 		err = a.logins(ctx, rest)
 	case "install":

@@ -167,3 +167,28 @@ func TestActive(t *testing.T) {
 		t.Errorf("Active(nil) = %q", got)
 	}
 }
+
+func TestReadRejectsOversizedEntry(t *testing.T) {
+	c := Cache{Dir: filepath.Join(t.TempDir(), "keys"), UID: -1, GID: -1}
+	if err := os.MkdirAll(c.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(c.Dir, "alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(MaxEntrySize + 1); err != nil { // sparse
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := c.Read("alice"); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("Read(oversized) err = %v, want ErrTooLarge", err)
+	}
+	// Write replaces it rather than failing.
+	if changed, err := c.Write("alice", []string{"ssh-ed25519 A"}); err != nil || !changed {
+		t.Fatalf("Write over oversized = %v, %v", changed, err)
+	}
+	if got, err := c.Read("alice"); err != nil || string(got) != "ssh-ed25519 A\n" {
+		t.Errorf("Read after Write = %q, %v", got, err)
+	}
+}

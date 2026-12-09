@@ -27,9 +27,11 @@ const MaxHistorySize = 16 << 20
 var ErrHistoryTooLarge = errors.New("fingerprint history is larger than 16 MiB")
 
 // HistoryEntry records that a key was cached for a Linux and GitHub user
-// between FirstSeen and LastSeen. The history lets logins be attributed
-// after a key has been removed, and to the owner who had the key at the
-// time when a key has moved between GitHub accounts.
+// continuously from FirstSeen to LastSeen. A key that is removed and later
+// added again gets a separate entry for each period, so the gap is never
+// attributed to it. The history lets logins be attributed after a key has
+// been removed, and to the owner who had the key at the time when a key has
+// moved between GitHub accounts.
 type HistoryEntry struct {
 	Fingerprint string
 	LinuxUser   string
@@ -42,33 +44,47 @@ type HistoryEntry struct {
 
 const historyHeader = "# gh-sks fingerprint history: <fingerprint> <linux_user> <github_user> <first_seen|-> <last_seen>\n"
 
+// recordedPrefix marks the line holding when the history was last recorded.
+// An entry whose LastSeen equals it was still cached at that point.
+const recordedPrefix = "# recorded="
+
 // ReadHistory reads the fingerprint history. A missing file is empty.
 // Malformed lines are skipped.
 func ReadHistory(path string) ([]HistoryEntry, error) {
+	h, _, err := readHistory(path)
+	return h, err
+}
+
+func readHistory(path string) (entries []HistoryEntry, recorded time.Time, err error) {
 	// The history lives in the service-writable state directory, so open it
 	// like a cache entry: a planted symlink or FIFO must not make a reader
 	// (or a sync holding the cache lock) block on or read another file, and
 	// an oversized file must not exhaust memory.
 	f, err := keycache.OpenRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, time.Time{}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("reading fingerprint history: %w", err)
+		return nil, time.Time{}, fmt.Errorf("reading fingerprint history: %w", err)
 	}
 	defer f.Close()
 	if fi, err := f.Stat(); err == nil && fi.Size() > MaxHistorySize {
-		return nil, fmt.Errorf("%s: %w", path, ErrHistoryTooLarge)
+		return nil, time.Time{}, fmt.Errorf("%s: %w", path, ErrHistoryTooLarge)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, MaxHistorySize+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading fingerprint history: %w", err)
+		return nil, time.Time{}, fmt.Errorf("reading fingerprint history: %w", err)
 	}
 	if len(data) > MaxHistorySize {
-		return nil, fmt.Errorf("%s: %w", path, ErrHistoryTooLarge)
+		return nil, time.Time{}, fmt.Errorf("%s: %w", path, ErrHistoryTooLarge)
 	}
-	var out []HistoryEntry
 	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, recordedPrefix); ok {
+			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(v)); err == nil {
+				recorded = t.UTC()
+			}
+			continue
+		}
 		f := strings.Fields(line)
 		if len(f) != 5 || strings.HasPrefix(f[0], "#") {
 			continue
@@ -87,15 +103,32 @@ func ReadHistory(path string) ([]HistoryEntry, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, HistoryEntry{Fingerprint: fp, LinuxUser: f[1], GitHubUser: strings.ToLower(f[2]), FirstSeen: first.UTC(), LastSeen: last.UTC()})
+		entries = append(entries, HistoryEntry{Fingerprint: fp, LinuxUser: f[1], GitHubUser: strings.ToLower(f[2]), FirstSeen: first.UTC(), LastSeen: last.UTC()})
 	}
-	return out, nil
+	return entries, recorded, nil
 }
 
-// RecordHistory marks every key now in the cache as seen at now (and first
-// seen at now if it is new), drops entries not seen within
-// HistoryRetention, and rewrites the history file with the cache's
-// ownership.
+type ownerKey struct{ fp, linux, gh string }
+
+// openEntries returns, for each owner, the index of the entry that was
+// still cached when the history was last recorded.
+func openEntries(entries []HistoryEntry, recorded time.Time) map[ownerKey]int {
+	open := map[ownerKey]int{}
+	if recorded.IsZero() {
+		return open
+	}
+	for i, e := range entries {
+		if e.LastSeen.Equal(recorded) {
+			open[ownerKey{e.Fingerprint, e.LinuxUser, e.GitHubUser}] = i
+		}
+	}
+	return open
+}
+
+// RecordHistory notes that every key now in the cache was seen at now: an
+// owner that was cached at the previous recording has its period extended,
+// and any other starts a new period. Periods that ended more than
+// HistoryRetention ago are dropped.
 func RecordHistory(path string, cache keycache.Cache, now time.Time) error {
 	return recordHistory(path, cache, now, false)
 }
@@ -107,7 +140,7 @@ func SeedHistory(path string, cache keycache.Cache, now time.Time) error {
 }
 
 func recordHistory(path string, cache keycache.Cache, now time.Time, seed bool) error {
-	hist, err := ReadHistory(path)
+	entries, recorded, err := readHistory(path)
 	// A symlink, special file or oversized file planted at path is
 	// replaced, not followed: the atomic rename below swaps the directory
 	// entry itself.
@@ -115,63 +148,42 @@ func recordHistory(path string, cache keycache.Cache, now time.Time, seed bool) 
 		return err
 	}
 	now = now.UTC().Truncate(time.Second)
-	type key struct{ fp, linux, gh string }
-	type span struct{ first, last time.Time }
-	merged := map[key]span{}
-	for _, h := range hist {
-		k := key{h.Fingerprint, h.LinuxUser, h.GitHubUser}
-		cur, ok := merged[k]
-		if !ok {
-			merged[k] = span{h.FirstSeen, h.LastSeen}
-			continue
-		}
-		// An unknown (zero) first-seen time is the earliest possible one.
-		if h.FirstSeen.Before(cur.first) {
-			cur.first = h.FirstSeen
-		}
-		if h.LastSeen.After(cur.last) {
-			cur.last = h.LastSeen
-		}
-		merged[k] = cur
-	}
-	users, err := cache.Users()
+	open := openEntries(entries, recorded)
+	cached, err := readCache(cache)
 	if err != nil {
 		return err
 	}
-	for _, name := range users {
-		data, err := cache.Read(name)
-		if err != nil {
-			return err
+	for _, c := range cached {
+		k := ownerKey{c.fp, c.linux, c.github}
+		if i, ok := open[k]; ok {
+			entries[i].LastSeen = now
+			continue
 		}
-		for _, e := range cachedEntries(name, data) {
-			k := key{e.fp, name, e.github}
-			cur, ok := merged[k]
-			if !ok {
-				cur.first = now
-				if seed {
-					cur.first = time.Time{}
-				}
-			}
-			cur.last = now
-			merged[k] = cur
+		e := HistoryEntry{Fingerprint: c.fp, LinuxUser: c.linux, GitHubUser: c.github, FirstSeen: now, LastSeen: now}
+		if seed {
+			e.FirstSeen = time.Time{}
 		}
+		open[k] = len(entries)
+		entries = append(entries, e)
 	}
 
 	cutoff := now.Add(-HistoryRetention)
 	var lines []string
-	for k, sp := range merged {
-		if sp.last.Before(cutoff) {
+	for _, e := range entries {
+		if e.LastSeen.Before(cutoff) {
 			continue
 		}
 		first := "-"
-		if !sp.first.IsZero() {
-			first = sp.first.Format(time.RFC3339)
+		if !e.FirstSeen.IsZero() {
+			first = e.FirstSeen.Format(time.RFC3339)
 		}
-		lines = append(lines, fmt.Sprintf("%s %s %s %s %s", k.fp, k.linux, k.gh, first, sp.last.Format(time.RFC3339)))
+		lines = append(lines, fmt.Sprintf("%s %s %s %s %s", e.Fingerprint, e.LinuxUser, e.GitHubUser, first, e.LastSeen.Format(time.RFC3339)))
 	}
 	slices.Sort(lines)
+	lines = slices.Compact(lines)
 	var b strings.Builder
 	b.WriteString(historyHeader)
+	b.WriteString(recordedPrefix + now.Format(time.RFC3339) + "\n")
 	for _, l := range lines {
 		b.WriteString(l)
 		b.WriteByte('\n')

@@ -368,3 +368,61 @@ func TestRunSeedsHistoryFromExistingCache(t *testing.T) {
 		t.Errorf("history = %q, %v; want the rotated-out key", b, err)
 	}
 }
+
+func TestReadLock(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cache.lock")
+
+	// No lock file yet: nothing to wait for, and none is created.
+	unlock, err := ReadLock(ctx, path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ReadLock created the lock file: %v", err)
+	}
+
+	release, err := waitLock(ctx, path, -1, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadLock(ctx, path, 50*time.Millisecond); !errors.Is(err, ErrLocked) {
+		t.Errorf("ReadLock while held exclusively = %v, want ErrLocked", err)
+	}
+	release()
+
+	// Readers share the lock; a writer waits for them.
+	r1, err := ReadLock(ctx, path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := ReadLock(ctx, path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := waitLock(wctx, path, -1, -1); err == nil {
+		t.Error("writer took the lock while readers held it")
+	}
+	r1()
+	r2()
+
+	// A planted symlink or FIFO is rejected without blocking.
+	link := filepath.Join(dir, "link.lock")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadLock(ctx, link, time.Second); err == nil {
+		t.Error("ReadLock followed a symlink")
+	}
+	fifo := filepath.Join(dir, "fifo.lock")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadLock(ctx, fifo, time.Second); err == nil {
+		t.Error("ReadLock accepted a FIFO")
+	}
+}
