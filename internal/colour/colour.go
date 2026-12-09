@@ -53,11 +53,7 @@ func enabled(w io.Writer, getenv func(string) string) bool {
 		return false
 	}
 	f, ok := w.(*os.File)
-	if !ok {
-		return false
-	}
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	return ok && isTerminal(f)
 }
 
 // Paint wraps s in style s.
