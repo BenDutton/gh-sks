@@ -360,20 +360,21 @@ func Remove(path string, m Mapping) (bool, error) {
 // mapping, or 0 to leave its line alone. Lines that are already pinned are
 // never changed, and an unpinned duplicate of a pinned pair is only pinned
 // to the same account: re-pinning is an explicit "gh-sks add --repin". Pin
-// returns the number of lines it pinned.
-func Pin(path string, id func(Mapping) int64) (int, error) {
+// returns the lines it pinned and, for duplicates left unpinned because
+// their pair is pinned to a different account, one PinChangedError each.
+func Pin(path string, id func(Mapping) int64) (pinned []Mapping, conflicts []*PinChangedError, err error) {
 	if _, err := os.Stat(path); err != nil {
-		return 0, err
+		return nil, nil, err
 	}
 	unlock, err := lockConfig(path)
 	if err != nil {
-		return 0, err
+		return nil, nil, err
 	}
 	defer unlock()
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return 0, err
+		return nil, nil, err
 	}
 	// A pair already pinned on another line keeps that pin: pinning a
 	// duplicate line to a different account would need "add --repin".
@@ -387,28 +388,32 @@ func Pin(path string, id func(Mapping) int64) (int, error) {
 		}
 	}
 	var out bytes.Buffer
-	pinned := 0
 	sc = bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && !existing.Pinned() {
 			have := pins[pair{existing.LinuxUser, existing.GitHubUser}]
-			if n := id(existing); n > 0 && (len(have) == 0 || slices.Contains(have, n)) {
+			switch n := id(existing); {
+			case n <= 0:
+			case len(have) > 0 && !slices.Contains(have, n):
+				existing.ID = n
+				conflicts = append(conflicts, &PinChangedError{Mapping: existing, PinnedID: have[0]})
+			default:
 				existing.ID = n
 				line = existing.String()
-				pinned++
+				pinned = append(pinned, existing)
 			}
 		}
 		out.WriteString(line)
 		out.WriteByte('\n')
 	}
 	if err := sc.Err(); err != nil {
-		return 0, err
+		return nil, nil, err
 	}
-	if pinned == 0 {
-		return 0, nil
+	if len(pinned) == 0 {
+		return nil, conflicts, nil
 	}
-	return pinned, writePreservingMeta(path, out.Bytes())
+	return pinned, conflicts, writePreservingMeta(path, out.Bytes())
 }
 
 func writePreservingMeta(path string, data []byte) error {

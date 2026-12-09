@@ -409,17 +409,11 @@ func (a *app) pin(ctx context.Context, args []string) error {
 		return fmt.Errorf("mapping not found: %s", *only)
 	}
 
-	var pinned []config.Mapping
-	n, err := config.Pin(a.paths.ConfigFile, func(m config.Mapping) int64 {
+	pinned, conflicts, err := config.Pin(a.paths.ConfigFile, func(m config.Mapping) int64 {
 		if only != nil && !m.Equal(*only) {
 			return 0
 		}
-		id := ids[m.GitHubUser]
-		if id > 0 {
-			m.ID = id
-			pinned = append(pinned, m)
-		}
-		return id
+		return ids[m.GitHubUser]
 	})
 	if err != nil {
 		return err
@@ -427,6 +421,13 @@ func (a *app) pin(ctx context.Context, args []string) error {
 	for _, m := range pinned {
 		a.log.Info("Pinned mapping", "linux_user", m.LinuxUser, "github_user", m.GitHubUser, "github_id", m.ID)
 	}
+	for _, c := range conflicts {
+		// Another line already pins this pair to a different account.
+		a.log.Error("Not pinning duplicate mapping line", "err", c,
+			"fix", config.AddCommand(c.Mapping.LinuxUser, c.Mapping.GitHubUser, c.Mapping.Expires, true))
+		errs = append(errs, c)
+	}
+	n := len(pinned)
 	switch {
 	case n == 0 && len(errs) == 0 && only != nil && len(alreadyPinned) > 0:
 		m := alreadyPinned[0]

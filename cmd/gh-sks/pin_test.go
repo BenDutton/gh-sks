@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/setup"
 )
@@ -140,5 +141,21 @@ func TestListShowsID(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("list output missing %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestPinReportsDuplicateConflict(t *testing.T) {
+	cfg := "root octocat id=1\nroot octocat\n"
+	a, path, out := pinApp(t, cfg, fakeLookup{"octocat": int64(2)})
+	err := a.pin(context.Background(), []string{"--all"})
+	var pce *config.PinChangedError
+	if !errors.As(err, &pce) {
+		t.Errorf("pin --all = %v, want a PinChangedError", err)
+	}
+	if strings.Contains(out.String(), "Pinned mapping") {
+		t.Errorf("reported a pin that was not written:\n%s", out)
+	}
+	if b, _ := os.ReadFile(path); string(b) != cfg {
+		t.Errorf("config changed: %q", b)
 	}
 }

@@ -88,9 +88,9 @@ func TestPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids := map[string]int64{"octocat": 583231, "defunkt": 99}
-	n, err := Pin(path, func(m Mapping) int64 { return ids[m.GitHubUser] })
-	if err != nil || n != 2 {
-		t.Fatalf("Pin = %d, %v", n, err)
+	got, conflicts, err := Pin(path, func(m Mapping) int64 { return ids[m.GitHubUser] })
+	if err != nil || len(got) != 2 || len(conflicts) != 0 || got[0].ID != 583231 {
+		t.Fatalf("Pin = %+v, %v, %v", got, conflicts, err)
 	}
 	want := "# comment\n" +
 		"alice octocat id=583231\n" +
@@ -105,8 +105,8 @@ func TestPin(t *testing.T) {
 	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o640 {
 		t.Errorf("mode = %v, want preserved 0640", fi.Mode().Perm())
 	}
-	if n, err := Pin(path, func(Mapping) int64 { return 0 }); err != nil || n != 0 {
-		t.Errorf("Pin nothing = %d, %v", n, err)
+	if got, _, err := Pin(path, func(Mapping) int64 { return 0 }); err != nil || len(got) != 0 {
+		t.Errorf("Pin nothing = %v, %v", got, err)
 	}
 }
 
@@ -129,11 +129,12 @@ func TestPinKeepsExistingPinOfDuplicates(t *testing.T) {
 	if err := os.WriteFile(path, []byte(in), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := Pin(path, func(Mapping) int64 { return 2 }); err != nil || n != 0 {
-		t.Errorf("Pin to a new account = %d, %v; want nothing pinned", n, err)
+	got, conflicts, err := Pin(path, func(Mapping) int64 { return 2 })
+	if err != nil || len(got) != 0 || len(conflicts) != 1 || conflicts[0].PinnedID != 1 || conflicts[0].Mapping.ID != 2 {
+		t.Errorf("Pin to a new account = %v, %v, %v; want one conflict", got, conflicts, err)
 	}
-	if n, err := Pin(path, func(Mapping) int64 { return 1 }); err != nil || n != 1 {
-		t.Errorf("Pin to the same account = %d, %v; want 1", n, err)
+	if got, conflicts, err := Pin(path, func(Mapping) int64 { return 1 }); err != nil || len(got) != 1 || len(conflicts) != 0 {
+		t.Errorf("Pin to the same account = %v, %v, %v; want 1 pinned", got, conflicts, err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "alice octocat id=1 expires=2999-01-01T00:00:00Z\nalice octocat id=1\n" {
 		t.Errorf("file = %q", b)
