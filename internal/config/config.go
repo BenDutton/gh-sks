@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -357,8 +358,9 @@ func Remove(path string, m Mapping) (bool, error) {
 // Pin records GitHub user IDs on unpinned mapping lines in the file at path,
 // preserving comments and other lines. id returns the ID to record for a
 // mapping, or 0 to leave its line alone. Lines that are already pinned are
-// never changed: re-pinning is an explicit "gh-sks add". Pin returns the
-// number of lines it pinned.
+// never changed, and an unpinned duplicate of a pinned pair is only pinned
+// to the same account: re-pinning is an explicit "gh-sks add --repin". Pin
+// returns the number of lines it pinned.
 func Pin(path string, id func(Mapping) int64) (int, error) {
 	if _, err := os.Stat(path); err != nil {
 		return 0, err
@@ -373,13 +375,25 @@ func Pin(path string, id func(Mapping) int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// A pair already pinned on another line keeps that pin: pinning a
+	// duplicate line to a different account would need "add --repin".
+	type pair struct{ linux, gh string }
+	pins := map[pair][]int64{}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		if m, skip, err := parseLine(sc.Text()); !skip && err == nil && m.Pinned() {
+			p := pair{m.LinuxUser, m.GitHubUser}
+			pins[p] = append(pins[p], m.ID)
+		}
+	}
 	var out bytes.Buffer
 	pinned := 0
-	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc = bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && !existing.Pinned() {
-			if n := id(existing); n > 0 {
+			have := pins[pair{existing.LinuxUser, existing.GitHubUser}]
+			if n := id(existing); n > 0 && (len(have) == 0 || slices.Contains(have, n)) {
 				existing.ID = n
 				line = existing.String()
 				pinned++

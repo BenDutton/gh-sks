@@ -162,7 +162,7 @@ func Run(ctx context.Context, opts Options) error {
 				cachedLines[m.LinuxUser] = lines
 			}
 			if !sameKeys(r.keys, acceptedKeys(lines, m.GitHubUser, id)) {
-				w.force = true
+				w.forced = append(w.forced, id)
 			}
 		}
 		want[m.GitHubUser] = w

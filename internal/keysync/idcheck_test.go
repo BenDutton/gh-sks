@@ -558,3 +558,23 @@ func TestRunNotFoundResetsFailureCount(t *testing.T) {
 		t.Errorf("calls = %q, want all six checked (no three failures in a row)", ids.calls)
 	}
 }
+
+func TestRunRejectedPinDoesNotForceChecks(t *testing.T) {
+	// bob's pin is rejected, so his cache stays empty; alice's verified keys
+	// are unchanged. Neither needs a request within the interval.
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	opts, _ := pinnedSetup(t, "alice octocat id=1\nbob octocat id=2\n")
+	opts.Now = func() time.Time { return now }
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 ONE"}}
+	ids := &fakeIDs{users: map[string]any{"octocat": int64(1)}}
+	opts.IDChecker = ids
+	_ = Run(context.Background(), opts)
+	now = now.Add(15 * time.Minute)
+	_ = Run(context.Background(), opts)
+	if len(ids.calls) != 1 {
+		t.Errorf("calls = %q, want one check per interval", ids.calls)
+	}
+	if got, want := read(t, opts.Cache, "alice"), "ssh-ed25519 ONE github:octocat id=1\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+}

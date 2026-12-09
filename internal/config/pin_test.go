@@ -119,3 +119,23 @@ func TestAddCommandQuotes(t *testing.T) {
 		t.Errorf("AddCommand = %q, want %q", got, want)
 	}
 }
+
+func TestPinKeepsExistingPinOfDuplicates(t *testing.T) {
+	// An expiring pinned line and a permanent unpinned duplicate. The name
+	// has since changed hands: the duplicate must not be pinned to the new
+	// account, or it would grant permanent access once the pin expires.
+	path := filepath.Join(t.TempDir(), "users")
+	in := "alice octocat id=1 expires=2999-01-01T00:00:00Z\nalice octocat\n"
+	if err := os.WriteFile(path, []byte(in), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := Pin(path, func(Mapping) int64 { return 2 }); err != nil || n != 0 {
+		t.Errorf("Pin to a new account = %d, %v; want nothing pinned", n, err)
+	}
+	if n, err := Pin(path, func(Mapping) int64 { return 1 }); err != nil || n != 1 {
+		t.Errorf("Pin to the same account = %d, %v; want 1", n, err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "alice octocat id=1 expires=2999-01-01T00:00:00Z\nalice octocat id=1\n" {
+		t.Errorf("file = %q", b)
+	}
+}

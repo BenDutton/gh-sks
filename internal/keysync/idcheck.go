@@ -103,9 +103,12 @@ type idWant struct {
 	// older than the interval, so renames and takeovers without keys are
 	// noticed.
 	verify bool
-	// force means a result within the interval is not enough: the fetched
+	// forced lists the pins whose fetched keys differ from those last
+	// accepted for them. A result within the interval that names one of
+	// them is not enough, as it would authorize the changed keys; one that
+	// names another account only rejects, so it can be reused.
 	// keys differ from those last accepted for the pinned account.
-	force bool
+	forced []int64
 }
 
 // checkIDs confirms which account holds each GitHub username in want. A
@@ -135,9 +138,9 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 		switch {
 		case recent && !w.verify:
 			out[name] = idStatus{rec: rec}
-		case recent && agrees && !w.force:
+		case recent && agrees && !slices.Contains(w.forced, rec.ID):
 			out[name] = idStatus{rec: rec}
-		case recent && !agrees && samePins && (!w.force || !slices.Contains(w.pins, rec.ID)):
+		case recent && !agrees && samePins && !slices.Contains(w.forced, rec.ID):
 			// Rejecting keys needs no fresh confirmation, so a recent
 			// rejection of the same pins is reused rather than spending
 			// quota on every sync. When the record matches one of several
