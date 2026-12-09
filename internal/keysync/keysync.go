@@ -253,13 +253,13 @@ func Run(ctx context.Context, opts Options) error {
 			// Pinned after this run checked IDs; the next sync checks it.
 			err := errors.New("github user id not checked yet; the next sync checks it")
 			errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
-			r = fetchResult{err: err}
+			r = fetchResult{err: err, only: r.keys}
 		case fetchPin[p] != id:
 			// Re-pinned while keys were being fetched: the fetch and check
 			// were for the old pin. The next sync checks the new one.
 			err := errors.New("pin changed during sync; the next sync checks it")
 			errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
-			r = fetchResult{err: err}
+			r = fetchResult{err: err, only: r.keys}
 		case st.err != nil:
 			// Accept nothing new, but never restore a key the account
 			// itself has removed.

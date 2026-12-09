@@ -515,3 +515,46 @@ func TestRunDryRunKeepsIDState(t *testing.T) {
 		t.Errorf("state file written in dry-run: %v", err)
 	}
 }
+
+func TestRunMixedPinsStillForceCheck(t *testing.T) {
+	// alice and bob pin the same name to different accounts. A recent check
+	// found account 1 (rejecting bob's pin). The name then changes hands:
+	// alice's changed keys must get a fresh check, not the cached result.
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	opts, _ := pinnedSetup(t, "alice octocat id=1\nbob octocat id=2\n")
+	opts.Now = func() time.Time { return now }
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 ONE"}}
+	ids := &fakeIDs{users: map[string]any{"octocat": int64(1)}}
+	opts.IDChecker = ids
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want mismatch for bob")
+	}
+	now = now.Add(15 * time.Minute)
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 ATTACKER"}}
+	ids.users["octocat"] = int64(666)
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want mismatch")
+	}
+	if len(ids.calls) != 2 {
+		t.Errorf("calls = %q, want a forced re-check", ids.calls)
+	}
+	if got := read(t, opts.Cache, "alice"); strings.Contains(got, "ATTACKER") {
+		t.Errorf("alice = %q, takeover keys accepted", got)
+	}
+}
+
+func TestRunNotFoundResetsFailureCount(t *testing.T) {
+	opts, _ := pinnedSetup(t, "a u1 id=1\nb u2 id=2\nc u3 id=3\nd u4 id=4\ne u5 id=5\nf u6 id=6\n")
+	keys := fakeFetcher{}
+	for _, u := range []string{"u1", "u2", "u3", "u4", "u5", "u6"} {
+		keys[u] = []string{"k" + u}
+	}
+	opts.Fetcher = keys
+	bad := errors.New("unexpected HTTP status 500")
+	ids := &fakeIDs{users: map[string]any{"u1": bad, "u3": bad, "u5": bad, "u6": int64(6)}} // u2, u4: 404
+	opts.IDChecker = ids
+	_ = Run(context.Background(), opts)
+	if len(ids.calls) != 6 {
+		t.Errorf("calls = %q, want all six checked (no three failures in a row)", ids.calls)
+	}
+}

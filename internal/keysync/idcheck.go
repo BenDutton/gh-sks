@@ -137,10 +137,12 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 			out[name] = idStatus{rec: rec}
 		case recent && agrees && !w.force:
 			out[name] = idStatus{rec: rec}
-		case recent && !agrees && samePins:
+		case recent && !agrees && samePins && (!w.force || !slices.Contains(w.pins, rec.ID)):
 			// Rejecting keys needs no fresh confirmation, so a recent
 			// rejection of the same pins is reused rather than spending
-			// quota on every sync.
+			// quota on every sync. When the record matches one of several
+			// pins, changed keys would be accepted for that pin, so they
+			// still need a fresh check.
 			out[name] = idStatus{rec: rec}
 		default:
 			queue = append(queue, name)
@@ -183,6 +185,7 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 		res, err := c.LookupUser(ctx, name, etag)
 		switch {
 		case errors.Is(err, github.ErrNotFound):
+			failures = 0
 			rec = idRecord{NotFound: true, Checked: now}
 		case err != nil:
 			failures++
