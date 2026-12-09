@@ -38,33 +38,34 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-const usage = `Usage: gh-sks <command> [arguments]
+const usage = `Usage: gh-sks <command> [args]
 
-Let GitHub users log in over SSH using the public keys on their GitHub account.
+SSH logins using the public keys on GitHub accounts.
 
-Commands:
-  add <linux_user> <github_user> [--expires <time>] [--from <addresses>] [--max-stale <duration>]
-                                      Allow a GitHub user to log in as a Linux user,
-                                      optionally until an RFC 3339 time such as
-                                      2025-06-30T17:00:00Z, only from IPv4/IPv6
-                                      addresses or CIDR ranges such as
-                                      10.8.0.0/16,203.0.113.7, and with its own limit
-                                      on how long keys are served without a
-                                      successful sync (e.g. 24h, 7d or off)
-  remove <linux_user> <github_user>   Remove a mapping
-  list                                List configured mappings
-  check [--strict] [--quiet] [--no-local] [<file>|-]
-                                      Validate a mapping file without applying it
-  sync [--dry-run]                    Refresh cached keys from GitHub now
-  keys <linux_user>                   Print cached keys (used by sshd)
-  status                              Show sync, cached key, timer and sshd health
-  who <fingerprint>                   Show who owns a SHA256 key fingerprint
-  logins [--since <time>]             Show recent SSH logins with their GitHub users
-  install                             Install or repair the system integration
-  update                              Update to the latest release
-  uninstall                           Remove gh-sks from this system
-  version                             Print the version
-  help                                Show this help
+Access:
+  add <linux_user> <github_user>   Let a GitHub user log in as a Linux user
+      --expires <time>             Until a time, e.g. 2025-06-30T17:00:00Z
+      --from <addrs>               Only from IPs/CIDRs, e.g. 10.8.0.0/16
+      --max-stale <dur>            Max key age without a sync (24h, 7d, off)
+  remove <linux_user> <github_user>
+                                   Remove a mapping
+  list                             List mappings
+  check [<file>|-]                 Validate a mapping file without applying
+      --strict, --quiet, --no-local
+
+Keys:
+  sync [--dry-run]                 Refresh cached keys from GitHub now
+  keys <linux_user>                Print cached keys (used by sshd)
+  who <fingerprint>                Show who owns a SHA256 key fingerprint
+  logins [--since <time>]          Show recent SSH logins by GitHub user
+  status                           Show sync, cache, timer and sshd health
+
+System:
+  install                          Install or repair system integration
+  update                           Update to the latest release
+  uninstall                        Remove gh-sks from this system
+  version                          Print the version
+  help                             Show this help
 `
 
 func main() {
