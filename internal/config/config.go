@@ -180,7 +180,13 @@ func parseFromEntry(entry string) (netip.Prefix, error) {
 		p = netip.PrefixFrom(a, a.BitLen())
 	}
 	if p.Addr().Is4In6() {
-		return netip.Prefix{}, invalid(fmt.Sprintf("IPv4-mapped IPv6 addresses never match; use the IPv4 form %s", p.Addr().Unmap()))
+		// A masked prefix with an IPv4-mapped address has at least 96 bits.
+		v4 := netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		hint := v4.String()
+		if v4.IsSingleIP() {
+			hint = v4.Addr().String()
+		}
+		return netip.Prefix{}, invalid(fmt.Sprintf("IPv4-mapped IPv6 addresses never match; use the IPv4 form %s", hint))
 	}
 	return p, nil
 }

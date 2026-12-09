@@ -256,12 +256,36 @@ func TestActiveReevaluatesWithheldLines(t *testing.T) {
 		{"same restriction twice", restricted + `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:twin` + "\n", exp,
 			`from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n" + `from="10.8.0.0/16" ssh-ed25519 K github:twin` + "\n"},
 		{"three restrictions, one expired", restricted + open + `#gh-sks-withheld from="10.9.0.0/16" ssh-ed25519 K github:z` + "\n", exp, ""},
-		{"damaged conflicting line still counts as gone", restricted + `#gh-sks-withheld from="bad" ssh-ed25519 K github:z` + "\n", exp,
+		// Damage is not removal: a damaged line keeps its key withheld,
+		// and one that names no key keeps every key withheld.
+		{"damaged conflicting line", restricted + `#gh-sks-withheld from="bad" ssh-ed25519 K github:z` + "\n", exp, ""},
+		{"damaged expiry on conflicting line", restricted + "#gh-sks-withheld ssh-ed25519 K github:z expires=junk\n", exp, ""},
+		{"damaged line for another key", restricted + `from="bad" ssh-ed25519 OTHER github:z` + "\n", exp,
 			`from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n"},
+		{"unattributable damaged line", restricted + `#gh-sks-withheld from="10.8.0.0/16` + "\n" + other, exp, other},
 		{"untagged withheld line", "#gh-sks-withheld ssh-ed25519 K\n" + other, exp, other},
 	} {
 		if got := string(Active([]byte(tc.data), tc.now)); got != tc.want {
 			t.Errorf("%s: Active = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestOwner(t *testing.T) {
+	for line, want := range map[string]string{
+		"ssh-ed25519 K github:OctoCat":                                         "ssh-ed25519 K|octocat",
+		`from="bad" ssh-ed25519 K c github:x expires=junk`:                     "ssh-ed25519 K c|x",
+		`  #gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:y`:         "ssh-ed25519 K|y",
+		"#gh-sks-withheld ssh-ed25519 K github:z expires=2030-01-01T00:00:00Z": "ssh-ed25519 K|z",
+	} {
+		key, user, ok := Owner(line)
+		if !ok || key+"|"+user != want {
+			t.Errorf("Owner(%q) = %q, %q, %v; want %q", line, key, user, ok, want)
+		}
+	}
+	for _, line := range []string{"ssh-ed25519 K", `from="x" ssh-ed25519 K`, "ssh-ed25519 K github:", "#gh-sks-withheld K github:x"} {
+		if _, _, ok := Owner(line); ok {
+			t.Errorf("Owner(%q) ok, want not attributable", line)
 		}
 	}
 }

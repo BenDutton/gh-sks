@@ -128,7 +128,13 @@ func Run(ctx context.Context, r io.Reader, opts Options) (Result, error) {
 	accounts := newAccounts(opts)
 	type pair struct{ linux, gh string }
 	firstLine := map[pair]int{}
-	firstFrom := map[pair]string{}
+	// The first unexpired line of each pair. Sync drops expired lines
+	// before comparing restrictions, so only live lines can conflict.
+	type liveGrant struct {
+		line int
+		from string
+	}
+	firstLive := map[pair]liveGrant{}
 	for i, m := range f.Mappings {
 		line := f.Lines[i]
 		warn := func(format string, args ...any) {
@@ -136,13 +142,20 @@ func Run(ctx context.Context, r io.Reader, opts Options) (Result, error) {
 		}
 		// GitHub usernames are already lowercased by the parser.
 		p := pair{m.LinuxUser, m.GitHubUser}
-		if first, dup := firstLine[p]; !dup {
-			firstLine[p], firstFrom[p] = line, m.From
-		} else if m.From != firstFrom[p] {
+		live := !m.Expired(now)
+		lg, haveLive := firstLive[p]
+		first, dup := firstLine[p]
+		switch {
+		case !dup:
+			firstLine[p] = line
+		case live && haveLive && lg.from != m.From:
 			// Sync withholds keys granted under different restrictions.
-			warn("%s %s is already mapped on line %d with a different from= restriction; sync serves neither line's keys", m.LinuxUser, m.GitHubUser, first)
-		} else {
+			warn("%s %s is already mapped on line %d with a different from= restriction; sync serves neither line's keys", m.LinuxUser, m.GitHubUser, lg.line)
+		default:
 			warn("%s %s is already mapped on line %d", m.LinuxUser, m.GitHubUser, first)
+		}
+		if live && !haveLive {
+			firstLive[p] = liveGrant{line, m.From}
 		}
 		if m.Expired(now) {
 			warn("grant for %s %s expired at %s", m.LinuxUser, m.GitHubUser, config.FormatExpiry(m.Expires))

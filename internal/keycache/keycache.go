@@ -112,6 +112,31 @@ func ParseLine(line string) (e Entry, ok bool, err error) {
 	return e, true, nil
 }
 
+// Owner returns the bare key and GitHub user of a cached key line, without
+// validating its expiration or source restriction, so a line damaged in
+// those fields can still be attributed. ok is false when the line carries
+// no owner tag.
+func Owner(line string) (key, githubUser string, ok bool) {
+	line = strings.TrimLeft(line, " \t")
+	line = strings.TrimPrefix(line, withheldPrefix)
+	fields := strings.Fields(line)
+	if len(fields) > 0 && strings.HasPrefix(fields[0], fromOption) {
+		fields = fields[1:]
+	}
+	if n := len(fields); n > 0 && strings.HasPrefix(fields[n-1], config.ExpiresPrefix) {
+		fields = fields[:n-1]
+	}
+	n := len(fields)
+	if n < 3 {
+		return "", "", false
+	}
+	user, found := strings.CutPrefix(fields[n-1], ownerPrefix)
+	if !found || user == "" {
+		return "", "", false
+	}
+	return strings.Join(fields[:n-1], " "), strings.ToLower(user), true
+}
+
 // Active returns the lines of cached data that still authorize logins at
 // now. Lines whose expiration has passed, or whose expiration or source
 // address restriction cannot be parsed, are dropped, so expiry is enforced
@@ -122,7 +147,9 @@ func ParseLine(line string) (e Entry, ok bool, err error) {
 // with different source restrictions. Once only one restriction is left
 // for the key, because the conflicting grant expired or 'gh-sks remove'
 // revoked it, they are served again without the withheld marker, so the
-// remaining grant does not wait for the next sync.
+// remaining grant does not wait for the next sync. A damaged line still
+// blocks this for its key, and for every key when it can't be attributed,
+// so damage never releases a withheld key.
 func Active(data []byte, now time.Time) []byte {
 	type line struct {
 		text  string
@@ -131,12 +158,22 @@ func Active(data []byte, now time.Time) []byte {
 	}
 	var live []line
 	restrictions := map[string][]string{} // key ID -> distinct From values
+	blocked := map[string]bool{}          // key IDs with a damaged line
+	blockAll := false                     // a damaged line names no key
 	for _, text := range strings.SplitAfter(string(data), "\n") {
 		if strings.TrimSpace(text) == "" {
 			continue
 		}
 		e, ok, err := ParseLine(text)
-		if err != nil || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
+		if err != nil {
+			if key, _, found := Owner(text); found {
+				blocked[KeyID(key)] = true
+			} else {
+				blockAll = true
+			}
+			continue
+		}
+		if !e.Expires.IsZero() && !now.Before(e.Expires) {
 			continue
 		}
 		if e.Withheld && !ok {
@@ -154,7 +191,8 @@ func Active(data []byte, now time.Time) []byte {
 	for _, l := range live {
 		text := l.text
 		if l.entry.Withheld {
-			if len(restrictions[KeyID(l.entry.Key)]) != 1 {
+			id := KeyID(l.entry.Key)
+			if blockAll || blocked[id] || len(restrictions[id]) != 1 {
 				continue
 			}
 			text = strings.TrimPrefix(strings.TrimLeft(text, " \t"), withheldPrefix)

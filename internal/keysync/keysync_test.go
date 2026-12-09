@@ -440,3 +440,24 @@ func TestRunConflictSurvivesOutage(t *testing.T) {
 		t.Errorf("carol after agreement = %q, want %q", got, want)
 	}
 }
+
+// A withheld line damaged in the cache must still count during an outage,
+// or the unrestricted owner's fetch would serve the key again.
+func TestRunDamagedWithheldLineSurvivesOutage(t *testing.T) {
+	opts, cache := setup(t, "carol octocat from=10.8.0.0/16\ncarol shared\n")
+	const k = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto"
+	if _, err := cache.Write("carol", []string{
+		`#gh-sks-withheld from="10.8.0.0/16 ` + k + " github:octocat",
+		"#gh-sks-withheld " + k + " github:shared",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"octocat": errors.New("timeout"), "shared": []string{k}}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want transient fetch error")
+	}
+	got := read(t, cache, "carol")
+	if served := string(keycache.Active([]byte(got), time.Now())); served != "" {
+		t.Errorf("served = %q, want the key still withheld (cache %q)", served, got)
+	}
+}

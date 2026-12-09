@@ -386,3 +386,17 @@ func TestParseOverlongFrom(t *testing.T) {
 		t.Errorf("Parse = %d mappings, %v, %v", len(f.Mappings), f.Malformed, err)
 	}
 }
+
+func TestParseFromSuggestsIPv4Form(t *testing.T) {
+	for in, want := range map[string]string{
+		"::ffff:10.0.0.0/104":  "use the IPv4 form 10.0.0.0/8",
+		"::ffff:10.0.0.1":      "use the IPv4 form 10.0.0.1",
+		"::ffff:10.0.0.1/128":  "use the IPv4 form 10.0.0.1",
+		"::ffff:0.0.0.0/96":    "use the IPv4 form 0.0.0.0/0",
+		"::ffff:192.0.2.0/120": "use the IPv4 form 192.0.2.0/24",
+	} {
+		if _, err := ParseFrom(in); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("ParseFrom(%q) err = %v, want %q", in, err, want)
+		}
+	}
+}

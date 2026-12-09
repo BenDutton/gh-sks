@@ -91,11 +91,11 @@ func revoke(c keycache.Cache, m config.Mapping) error {
 		if line == "" {
 			continue
 		}
-		e, ok, err := keycache.ParseLine(line)
-		if err != nil || (ok && e.GitHubUser == gh) {
-			// Lines with an unparseable expiration or restriction never
-			// authorize a login, so dropping them changes nothing. The
-			// removed user's withheld lines go too.
+		// Drop the removed user's lines, withheld and damaged ones
+		// included. Keep everyone else's as they are: a damaged line
+		// never authorizes a login, but it may still hold back a
+		// withheld key at login, so it must not vanish here.
+		if _, owner, ok := keycache.Owner(line); ok && owner == gh {
 			continue
 		}
 		keep = append(keep, line)

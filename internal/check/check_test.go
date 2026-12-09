@@ -392,3 +392,38 @@ func TestRunReportsFromProblems(t *testing.T) {
 		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// Sync drops expired lines before comparing restrictions, so an expired
+// duplicate is an ordinary duplicate, in either order.
+func TestRunFromConflictsIgnoreExpiredLines(t *testing.T) {
+	in := strings.Join([]string{
+		"a x from=10.8.0.0/16 expires=2025-06-01T00:00:00Z", // 1 expired
+		"a x", // 2 live, unrestricted
+		"b y", // 3 live
+		"b y expires=2025-06-01T00:00:00Z from=10.8.0.0/16", // 4 expired
+		"c z expires=2025-06-01T00:00:00Z",                  // 5 expired
+		"c z from=10.8.0.0/16",                              // 6 live
+		"c z",                                               // 7 live, conflicts with 6
+		"",
+	}, "\n")
+	res, err := Run(context.Background(), strings.NewReader(in), Options{Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"f:1: warning: grant for a x expired at 2025-06-01T00:00:00Z",
+		"f:2: warning: a x is already mapped on line 1",
+		"f:4: warning: b y is already mapped on line 3",
+		"f:4: warning: grant for b y expired at 2025-06-01T00:00:00Z",
+		"f:5: warning: grant for c z expired at 2025-06-01T00:00:00Z",
+		"f:6: warning: c z is already mapped on line 5",
+		"f:7: warning: c z is already mapped on line 6 with a different from= restriction; sync serves neither line's keys",
+	}
+	var got []string
+	for _, p := range res.Problems {
+		got = append(got, p.Format("f"))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

@@ -346,16 +346,17 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 
 // parseCachedKeys returns the bare keys in cached data grouped by the GitHub
 // user they came from, without their expiration or source restriction.
-// Keys withheld for a conflict are included. Lines with an unparseable
-// expiration or restriction are dropped.
+// Keys withheld for a conflict are included, and so are lines whose
+// expiration or restriction is damaged: the current config supplies both
+// again, and dropping a damaged withheld line would hide a conflict.
 func parseCachedKeys(data []byte) map[string][]string {
 	byUser := map[string][]string{}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if e, ok, err := keycache.ParseLine(line); ok && err == nil && !slices.Contains(byUser[e.GitHubUser], e.Key) {
-			byUser[e.GitHubUser] = append(byUser[e.GitHubUser], e.Key)
+		if key, user, ok := keycache.Owner(line); ok && !slices.Contains(byUser[user], key) {
+			byUser[user] = append(byUser[user], key)
 		}
 	}
 	return byUser
