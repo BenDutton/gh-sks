@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -166,5 +167,42 @@ func TestPinConflictHintKeepsPermanentGrant(t *testing.T) {
 	_ = a.pin(context.Background(), []string{"--all"})
 	if !strings.Contains(out.String(), "sudo gh-sks add --repin root octocat\"") {
 		t.Errorf("hint should keep the pair permanent:\n%s", out)
+	}
+}
+
+type countingLookup struct {
+	fakeLookup
+	calls *[]string
+}
+
+func (c countingLookup) LookupUser(ctx context.Context, name, etag string) (github.UserLookup, error) {
+	*c.calls = append(*c.calls, name)
+	return c.fakeLookup.LookupUser(ctx, name, etag)
+}
+
+func TestPinAllStopsOnNetworkFailure(t *testing.T) {
+	down := &url.Error{Op: "Get", URL: "https://api.github.com/users/aaa", Err: errors.New("connection refused")}
+	var calls []string
+	a, path, out := pinApp(t, "a aaa\nb bbb\nc ccc\n", nil)
+	a.github = countingLookup{fakeLookup{"aaa": down, "bbb": int64(2), "ccc": int64(3)}, &calls}
+	if err := a.pin(context.Background(), []string{"--all"}); err == nil {
+		t.Error("pin = nil, want the failure reported")
+	}
+	if len(calls) != 1 {
+		t.Errorf("lookups = %q, want to stop after the network failure", calls)
+	}
+	if !strings.Contains(out.String(), "pin --all' again later") {
+		t.Errorf("no retry hint:\n%s", out)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "a aaa\nb bbb\nc ccc\n" {
+		t.Errorf("config = %q, want unchanged", b)
+	}
+}
+
+func TestPinAllContinuesAfterNotFound(t *testing.T) {
+	a, path, _ := pinApp(t, "a gone1\nb gone2\nc gone3\nd ddd\n", fakeLookup{"ddd": int64(4)})
+	_ = a.pin(context.Background(), []string{"--all"})
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "d ddd id=4") {
+		t.Errorf("config = %q, want ddd pinned despite 404s", b)
 	}
 }

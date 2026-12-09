@@ -361,3 +361,22 @@ func countMappingLines(s string) int {
 	}
 	return n
 }
+
+func TestRunReportsConflictingPins(t *testing.T) {
+	in := "alice octocat id=1\nalice octocat\nalice octocat id=2\nbob octocat id=2\n"
+	res, err := Run(context.Background(), strings.NewReader(in), Options{Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Errors() {
+		t.Error("Errors() = false, want conflicting pins to fail the check")
+	}
+	want := "f:3: error: alice octocat is pinned to GitHub ID 1 on line 1 but to 2 here; sync drops its keys until the pins agree"
+	var got []string
+	for _, p := range res.Problems {
+		got = append(got, p.Format("f"))
+	}
+	if !slices.Contains(got, want) || slices.ContainsFunc(got, func(s string) bool { return strings.HasPrefix(s, "f:4:") }) {
+		t.Errorf("problems:\n%s\nwant %q and nothing on line 4", strings.Join(got, "\n"), want)
+	}
+}

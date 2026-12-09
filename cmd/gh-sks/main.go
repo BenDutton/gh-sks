@@ -98,7 +98,7 @@ func (a *app) githubID(ctx context.Context, githubUser string) (int64, error) {
 	u, err := a.lookup().LookupUser(ctx, githubUser, "")
 	switch {
 	case errors.Is(err, github.ErrNotFound):
-		return 0, fmt.Errorf("GitHub user %s not found", githubUser)
+		return 0, githubUserNotFound(githubUser)
 	case errors.Is(err, github.ErrRateLimited):
 		return 0, fmt.Errorf("looking up GitHub user %s: %w; try again later", githubUser, err)
 	case err != nil:
@@ -106,6 +106,13 @@ func (a *app) githubID(ctx context.Context, githubUser string) (int64, error) {
 	}
 	return u.ID, nil
 }
+
+// githubUserNotFound is a lookup's 404, which says nothing about the API's
+// health.
+type githubUserNotFound string
+
+func (e githubUserNotFound) Error() string { return "GitHub user " + string(e) + " not found" }
+func (e githubUserNotFound) Unwrap() error { return github.ErrNotFound }
 
 func (a *app) now() time.Time {
 	if a.clock != nil {
@@ -406,6 +413,8 @@ func (a *app) pin(ctx context.Context, args []string) error {
 	var errs []error
 	found := false
 	var alreadyPinned []config.Mapping
+	failures := 0
+	var stopped error
 	for _, m := range cfg.Mappings {
 		if only != nil && !m.Equal(*only) {
 			continue
@@ -415,23 +424,37 @@ func (a *app) pin(ctx context.Context, args []string) error {
 			alreadyPinned = append(alreadyPinned, m)
 			continue
 		}
-		if _, done := ids[m.GitHubUser]; done {
+		if _, done := ids[m.GitHubUser]; done || stopped != nil {
 			continue
 		}
 		id, err := a.githubID(ctx, m.GitHubUser)
 		if err != nil {
 			errs = append(errs, err)
 			a.log.Error("Could not pin mapping", "github_user", m.GitHubUser, "err", err)
-			if errors.Is(err, github.ErrRateLimited) {
-				break
-			}
 			ids[m.GitHubUser] = 0
+			// A rate limit, network failure or cancellation affects every
+			// lookup, as do several failed responses in a row: leave the
+			// rest unpinned for a later run rather than wait on each.
+			switch {
+			case errors.Is(err, github.ErrNotFound):
+				failures = 0
+			case github.SharedFailure(err):
+				stopped = err
+			default:
+				if failures++; failures >= 3 {
+					stopped = err
+				}
+			}
 			continue
 		}
+		failures = 0
 		ids[m.GitHubUser] = id
 	}
 	if only != nil && !found {
 		return fmt.Errorf("mapping not found: %s", *only)
+	}
+	if stopped != nil {
+		a.log.Warn("Stopped looking up GitHub users after a failure; mappings not looked up stay unpinned. Run 'sudo gh-sks pin --all' again later")
 	}
 
 	pinned, conflicts, err := config.Pin(a.paths.ConfigFile, func(m config.Mapping) int64 {

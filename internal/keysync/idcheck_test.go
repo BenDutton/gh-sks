@@ -23,7 +23,9 @@ type fakeIDs struct {
 	mu      sync.Mutex
 	users   map[string]any
 	renamed map[int64]string
+	byIDErr error    // returned by UserByID for IDs not in renamed, when set
 	calls   []string // "name etag"
+	byID    int
 }
 
 func (f *fakeIDs) LookupUser(_ context.Context, name, etag string) (github.UserLookup, error) {
@@ -44,6 +46,14 @@ func (f *fakeIDs) LookupUser(_ context.Context, name, etag string) (github.UserL
 }
 
 func (f *fakeIDs) UserByID(_ context.Context, id int64) (github.User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.byID++
+	if f.byIDErr != nil {
+		if _, ok := f.renamed[id]; !ok {
+			return github.User{}, f.byIDErr
+		}
+	}
 	if login, ok := f.renamed[id]; ok {
 		return github.User{Login: login, ID: id}, nil
 	}
@@ -618,5 +628,65 @@ func TestRunExpiredPinStillAppliesToDuplicate(t *testing.T) {
 	}
 	if got := read(t, opts.Cache, "alice"); got != "" {
 		t.Errorf("alice = %q, want new owner refused", got)
+	}
+}
+
+func TestRunRenameHintSkipsCurrentName(t *testing.T) {
+	// alice's mapping still uses the old name of account 1, which bob's
+	// mapping already uses under its new name. Only alice needs updating.
+	opts, logs := pinnedSetup(t, "alice oldname id=1\nbob newname id=1\n")
+	opts.Fetcher = fakeFetcher{"newname": []string{"ssh-ed25519 K"}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"newname": int64(1)}, renamed: map[int64]string{1: "newname"}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(logs.String(), "was renamed"); n != 1 || !strings.Contains(logs.String(), "sudo gh-sks remove alice oldname") {
+		t.Errorf("want one rename hint, for alice:\n%s", logs)
+	}
+}
+
+func TestRunRepinRechecksKeylessRecord(t *testing.T) {
+	// A recent check found account 1. The mapping is then re-pinned to 2
+	// while the keys endpoint is down: the old result must not be reported
+	// as a mismatch for the new pin.
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	opts, logs := pinnedSetup(t, "alice octocat id=2\n")
+	opts.Now = func() time.Time { return now }
+	state := map[string]idRecord{"octocat": {ID: 1, Checked: now.Add(-time.Minute), Pins: []int64{1}}}
+	if err := saveIDState(opts.IDStatePath, state, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := opts.Cache.Write("alice", []string{"ssh-ed25519 KEY github:octocat id=2"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"octocat": errors.New("boom")}
+	ids := &fakeIDs{users: map[string]any{"octocat": int64(2)}}
+	opts.IDChecker = ids
+	_ = Run(context.Background(), opts)
+	if len(ids.calls) != 1 {
+		t.Errorf("calls = %q, want a fresh check for the new pin", ids.calls)
+	}
+	if strings.Contains(logs.String(), "different account") {
+		t.Errorf("stale check reported as a mismatch:\n%s", logs)
+	}
+	if got := read(t, opts.Cache, "alice"); got != "ssh-ed25519 KEY github:octocat id=2\n" {
+		t.Errorf("alice = %q, want cached key kept", got)
+	}
+}
+
+func TestRunRenameLookupsStopAfterFailures(t *testing.T) {
+	// Every pinned name is gone and /user/<id> keeps failing: the rename
+	// lookups stop after a few failed responses.
+	var cfg strings.Builder
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&cfg, "alice gone%d id=%d\n", i, i)
+	}
+	opts, _ := pinnedSetup(t, cfg.String())
+	opts.Fetcher = fakeFetcher{}
+	ids := &fakeIDs{users: map[string]any{}, byIDErr: errors.New("502 bad gateway")}
+	opts.IDChecker = ids
+	_ = Run(context.Background(), opts)
+	if ids.byID != maxResponseFailures {
+		t.Errorf("UserByID calls = %d, want %d", ids.byID, maxResponseFailures)
 	}
 }

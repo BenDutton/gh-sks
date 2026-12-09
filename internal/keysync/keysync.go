@@ -269,7 +269,9 @@ func Run(ctx context.Context, opts Options) error {
 			r = fetchResult{err: fmt.Errorf("checking user id: %w", st.err), only: r.keys}
 		}
 		if id > 0 {
-			if login := renamed[id]; login != "" {
+			// Another mapping's stale name can find the account under
+			// this mapping's own name; that needs no update.
+			if login := renamed[id]; login != "" && !strings.EqualFold(login, m.GitHubUser) {
 				fix := fmt.Sprintf("sudo gh-sks remove %s %s && %s", config.ShellQuote(m.LinuxUser), m.GitHubUser,
 					config.AddCommand(m.LinuxUser, strings.ToLower(login), expiry[p], false))
 				ml.Warn("Pinned GitHub account was renamed; update the mapping to restore its access",

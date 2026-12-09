@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -136,7 +135,10 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 		agrees := have && !rec.NotFound && !slices.ContainsFunc(w.pins, func(id int64) bool { return id != rec.ID })
 		samePins := have && slices.Equal(sortedIDs(rec.Pins), sortedIDs(w.pins))
 		switch {
-		case recent && !w.verify:
+		case recent && !w.verify && (agrees || samePins):
+			// No new keys depend on this check. A record made for other
+			// pins (the mapping was re-pinned since) is checked again, so
+			// an old result is not reported against the new pin.
 			out[name] = idStatus{rec: rec}
 		case recent && agrees && !slices.Contains(w.forced, rec.ID):
 			out[name] = idStatus{rec: rec}
@@ -228,12 +230,20 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 				continue
 			}
 			u, err := c.UserByID(ctx, id)
-			if err != nil && sharedFailure(err) {
-				stopped = err
-				break
-			}
-			if err == nil {
+			switch {
+			case err == nil:
+				failures = 0
 				renamed[id] = u.Login
+			case errors.Is(err, github.ErrNotFound):
+				failures = 0
+			default:
+				failures++
+				if sharedFailure(err) || failures >= maxResponseFailures {
+					stopped = err
+				}
+			}
+			if stopped != nil {
+				break
 			}
 		}
 	}
@@ -244,14 +254,7 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 // checks of a run even when each failure looks specific to its username.
 const maxResponseFailures = 3
 
-// sharedFailure reports whether err affects every GitHub API request, not
-// only the username it was for: a rate limit, a transport failure or a
-// cancelled run.
-func sharedFailure(err error) bool {
-	var ue *url.Error
-	return errors.Is(err, github.ErrRateLimited) || errors.As(err, &ue) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-}
+func sharedFailure(err error) bool { return github.SharedFailure(err) }
 
 func sortedIDs(ids []int64) []int64 {
 	out := slices.Clone(ids)

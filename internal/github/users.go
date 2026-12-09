@@ -122,3 +122,12 @@ func (c *Client) getUser(ctx context.Context, path, etag string) (User, *http.Re
 	}
 	return User{Login: v.Login, ID: v.ID}, resp, nil
 }
+
+// SharedFailure reports whether err affects every GitHub API request, not
+// only the username it was for: a rate limit, a transport failure or a
+// cancelled or timed-out context.
+func SharedFailure(err error) bool {
+	var ue *url.Error
+	return errors.Is(err, ErrRateLimited) || errors.As(err, &ue) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}

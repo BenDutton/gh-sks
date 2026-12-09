@@ -25,7 +25,8 @@ type Severity int
 const (
 	// Warning is a valid line that is probably not what was meant.
 	Warning Severity = iota
-	// Error is a line sync skips as malformed.
+	// Error is a line sync skips as malformed, or a line that makes sync
+	// drop its mapping's keys.
 	Error
 )
 
@@ -128,6 +129,11 @@ func Run(ctx context.Context, r io.Reader, opts Options) (Result, error) {
 	accounts := newAccounts(opts)
 	type pair struct{ linux, gh string }
 	firstLine := map[pair]int{}
+	type pinAt struct {
+		id   int64
+		line int
+	}
+	firstPin := map[pair]pinAt{}
 	for i, m := range f.Mappings {
 		line := f.Lines[i]
 		warn := func(format string, args ...any) {
@@ -139,6 +145,16 @@ func Run(ctx context.Context, r io.Reader, opts Options) (Result, error) {
 			warn("%s %s is already mapped on line %d", m.LinuxUser, m.GitHubUser, first)
 		} else {
 			firstLine[p] = line
+		}
+		if m.Pinned() {
+			// Sync grants nothing for a pair pinned to two accounts.
+			if pin, ok := firstPin[p]; !ok {
+				firstPin[p] = pinAt{m.ID, line}
+			} else if pin.id != m.ID {
+				ps = append(ps, Problem{line, Error, fmt.Sprintf(
+					"%s %s is pinned to GitHub ID %d on line %d but to %d here; sync drops its keys until the pins agree",
+					m.LinuxUser, m.GitHubUser, pin.id, pin.line, m.ID)})
+			}
 		}
 		if m.Expired(now) {
 			warn("grant for %s %s expired at %s", m.LinuxUser, m.GitHubUser, config.FormatExpiry(m.Expires))
