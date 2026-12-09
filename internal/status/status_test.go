@@ -917,3 +917,72 @@ func TestAccessHints(t *testing.T) {
 		t.Errorf("dirHint(parent) = %q, want a chmod on the parent", got)
 	}
 }
+
+// Account lookups can stall on a directory service, so none may run while
+// status holds the cache lock that sync and 'gh-sks remove' wait for.
+func TestAccountLookupsRunOutsideCacheLock(t *testing.T) {
+	f := newFixture(t, "alice octocat\nbob octocat\n")
+	f.opts.Paths.CacheLock = filepath.Join(t.TempDir(), "cache.lock")
+	if err := os.WriteFile(f.opts.Paths.CacheLock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "bob", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+	lockFree := func(who string) {
+		fd, err := syscall.Open(f.opts.Paths.CacheLock, syscall.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(fd)
+		if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Errorf("%s looked up while the cache lock was held: %v", who, err)
+		}
+	}
+	acct := f.opts.ServiceAccount
+	f.opts.ServiceAccount = func() (*Account, error) { lockFree("service account"); return acct() }
+	lookups := 0
+	f.opts.LookupUser = func(name string) error { lookups++; lockFree(name); return nil }
+
+	r := Check(context.Background(), f.opts)
+	if lookups != 2 {
+		t.Errorf("LookupUser called %d times, want once per Linux user", lookups)
+	}
+	if !r.Healthy() {
+		t.Errorf("problems: %q", r.Problems)
+	}
+}
+
+// Only a missing service account is a problem; a lookup that fails (or
+// could not list its groups) leaves the access checks unchecked.
+func TestServiceAccountLookupFailures(t *testing.T) {
+	setupFixture := func(t *testing.T) *fixture {
+		f := newFixture(t, "alice octocat\n")
+		f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+		f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+		f.opts.CheckBinary = nil // the default, which uses the account
+		f.opts.Paths.Binary = os.Args[0]
+		return f
+	}
+
+	f := setupFixture(t)
+	f.opts.ServiceAccount = func() (*Account, error) { return nil, user.UnknownUserError("gh-sks") }
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "Service account gh-sks not found")
+
+	f = setupFixture(t)
+	f.opts.ServiceAccount = func() (*Account, error) {
+		return nil, errors.New("group memberships: id -G: signal: killed")
+	}
+	r = Check(context.Background(), f.opts)
+	for _, p := range r.Problems {
+		if strings.Contains(p, "gh-sks") && strings.Contains(p, "not found") {
+			t.Errorf("failed lookup reported as a missing account: %q", p)
+		}
+	}
+	if !slices.ContainsFunc(r.Unchecked, func(s string) bool {
+		return strings.Contains(s, "could not look up the account: group memberships: id -G: signal: killed")
+	}) {
+		t.Errorf("unchecked = %q, want the failed lookup", r.Unchecked)
+	}
+}

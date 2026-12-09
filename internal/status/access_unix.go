@@ -172,8 +172,7 @@ func (r *Report) checkCacheAccess(opts Options) {
 	}
 	acct, err := opts.ServiceAccount()
 	if err != nil {
-		r.unchecked("Cache access for %s: %v", setup.ServiceUser, err)
-		return
+		return // reported once by Check
 	}
 	final, blocked, ok := acct.reach(dir)
 	if !ok {

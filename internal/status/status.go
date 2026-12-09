@@ -84,8 +84,12 @@ func lookupServiceAccount(ctx context.Context) (*Account, error) {
 		return nil, fmt.Errorf("non-numeric uid %q", u.Uid)
 	}
 	a := &Account{Name: setup.ServiceUser, UID: uid}
-	// When only the local group file could be checked, use what it lists.
-	ids, _ := check.GroupIDs(ctx, u)
+	// Permission checks pick the owner, group or other bits by membership,
+	// so a partial group list could make them pass or fail wrongly.
+	ids, err := check.GroupIDs(ctx, u)
+	if err != nil {
+		return nil, fmt.Errorf("group memberships: %w", err)
+	}
 	for _, s := range append([]string{u.Gid}, ids...) {
 		if g, err := strconv.Atoi(s); err == nil && !slices.Contains(a.GIDs, g) {
 			a.GIDs = append(a.GIDs, g)
@@ -93,6 +97,10 @@ func lookupServiceAccount(ctx context.Context) (*Account, error) {
 	}
 	return a, nil
 }
+
+// LookupTimeout bounds each account lookup (getent or id), which can stall
+// on an unreachable directory service.
+const LookupTimeout = 10 * time.Second
 
 // DefaultLockWait bounds how long status waits for an in-progress sync.
 const DefaultLockWait = 15 * time.Second
@@ -150,6 +158,8 @@ func Check(ctx context.Context, opts Options) *Report {
 	}
 	if opts.LookupUser == nil {
 		opts.LookupUser = func(name string) error {
+			ctx, cancel := context.WithTimeout(ctx, LookupTimeout)
+			defer cancel()
 			_, err := check.LookupUser(ctx, name)
 			return err
 		}
@@ -158,8 +168,16 @@ func Check(ctx context.Context, opts Options) *Report {
 		opts.Uptime = monotonicNow
 	}
 	if opts.ServiceAccount == nil {
-		opts.ServiceAccount = func() (*Account, error) { return lookupServiceAccount(ctx) }
+		opts.ServiceAccount = func() (*Account, error) {
+			ctx, cancel := context.WithTimeout(ctx, LookupTimeout)
+			defer cancel()
+			return lookupServiceAccount(ctx)
+		}
 	}
+	// Look the account up once, before taking the cache lock: a stalled
+	// directory service must not hold up sync or 'gh-sks remove'.
+	acct, acctErr := opts.ServiceAccount()
+	opts.ServiceAccount = func() (*Account, error) { return acct, acctErr }
 	if opts.CheckBinary == nil {
 		opts.CheckBinary = func(path string) []string {
 			issues := append(setup.CheckBinaryPermissions(path), executableIssues(path)...)
@@ -168,7 +186,7 @@ func Check(ctx context.Context, opts Options) *Report {
 			}
 			acct, err := opts.ServiceAccount()
 			if err != nil {
-				return []string{fmt.Sprintf("service account %s not found (%v); run 'sudo gh-sks install'", setup.ServiceUser, err)}
+				return nil // reported once by Check
 			}
 			return binaryAccessIssues(path, acct)
 		}
@@ -179,6 +197,13 @@ func Check(ctx context.Context, opts Options) *Report {
 	}
 
 	r := &Report{Now: opts.Now(), StateFile: opts.Paths.StateFile}
+	var unknown user.UnknownUserError
+	switch {
+	case errors.As(acctErr, &unknown):
+		r.problem("Service account %s not found, so sshd cannot run 'gh-sks keys'; run 'sudo gh-sks install'", setup.ServiceUser)
+	case acctErr != nil:
+		r.unchecked("Binary and cache access for %s: could not look up the account: %v", setup.ServiceUser, acctErr)
+	}
 
 	// Sync commits caches and saves its state file, and 'gh-sks remove'
 	// edits the config and caches, while holding the cache lock exclusively.
@@ -208,6 +233,8 @@ func Check(ctx context.Context, opts Options) *Report {
 	if release != nil {
 		release()
 	}
+	// Account lookups can stall, so they run after the lock is released.
+	r.checkLinuxUsers(opts, mappings)
 
 	r.checkTimer(ctx, opts)
 	r.checkSSHD(ctx, opts, mappings)
@@ -285,6 +312,25 @@ func (r *Report) checkState(opts Options) *syncstate.State {
 // checkMappings compares each mapping's cache with its fetch history. When
 // consistent is false a sync may be mid-way through updating the cache, so
 // cached key counts are not compared with the last fetch.
+// checkLinuxUsers checks that each mapped Linux user exists. Only an
+// unknown user is a problem; a lookup that fails is reported as unchecked.
+func (r *Report) checkLinuxUsers(opts Options, mappings []config.Mapping) {
+	checked := map[string]bool{}
+	for _, m := range mappings {
+		if checked[m.LinuxUser] {
+			continue
+		}
+		checked[m.LinuxUser] = true
+		var unknown user.UnknownUserError
+		switch err := opts.LookupUser(m.LinuxUser); {
+		case errors.As(err, &unknown):
+			r.problem("Linux user %s does not exist on this system", m.LinuxUser)
+		case err != nil:
+			r.unchecked("Could not look up Linux user %s: %v", m.LinuxUser, err)
+		}
+	}
+}
+
 func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *syncstate.State, consistent bool) {
 	cache := keycache.Cache{Dir: opts.Paths.CacheDir, UID: -1, GID: -1}
 	type cached struct {
@@ -292,22 +338,10 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 		err    error
 	}
 	cachedFor := map[string]cached{}
-	checkedUser := map[string]bool{}
 
 	for _, m := range mappings {
 		ms := Mapping{Mapping: m}
 		label := m.LinuxUser + " <- " + m.GitHubUser
-
-		if !checkedUser[m.LinuxUser] {
-			checkedUser[m.LinuxUser] = true
-			var unknown user.UnknownUserError
-			switch err := opts.LookupUser(m.LinuxUser); {
-			case errors.As(err, &unknown):
-				r.problem("Linux user %s does not exist on this system", m.LinuxUser)
-			case err != nil:
-				r.unchecked("Could not look up Linux user %s: %v", m.LinuxUser, err)
-			}
-		}
 
 		c, ok := cachedFor[m.LinuxUser]
 		if !ok {
