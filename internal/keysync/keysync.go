@@ -153,18 +153,20 @@ func Run(ctx context.Context, opts Options) error {
 		})
 	}
 
+	pairs := cfg.Pairs()
+
 	// On the first sync with history enabled (such as right after an
 	// upgrade), record the keys already cached before this sync replaces
 	// them, so logins with keys it rotates out can still be attributed.
 	if !opts.DryRun && opts.HistoryPath != "" {
 		if _, err := os.Lstat(opts.HistoryPath); errors.Is(err, fs.ErrNotExist) {
-			if err := attribution.SeedHistory(opts.HistoryPath, opts.Cache, opts.now()); err != nil {
+			seedNow := opts.now()
+			if err := attribution.SeedHistory(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings, seedNow), seedNow); err != nil {
 				log.Warn("Failed to record fingerprint history", "path", opts.HistoryPath, "err", err)
 			}
 		}
 	}
 
-	pairs := cfg.Pairs()
 	// Judge cached keys by the time they are written, not when the sync
 	// started: fetching can take minutes, and logins already apply the
 	// current time.
@@ -337,7 +339,8 @@ func Run(ctx context.Context, opts Options) error {
 	if !opts.DryRun && opts.HistoryPath != "" {
 		// Attribution is a convenience: failing to record it must not fail
 		// the sync that keeps logins working.
-		if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, opts.now()); err != nil {
+		recordNow := opts.now()
+		if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings, recordNow), recordNow); err != nil {
 			log.Warn("Failed to update fingerprint history", "path", opts.HistoryPath, "err", err)
 		}
 	}
@@ -383,6 +386,14 @@ func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]con
 // loadSettings reads the global settings, falling back to the built-in
 // defaults if the file cannot be read in full. Problems are logged when log
 // is non-nil.
+// historyPolicies judges cached keys as logins do at now, so the fingerprint
+// history ends a key's period once logins stop accepting it.
+func historyPolicies(pairs config.Pairs, settings config.Settings, now time.Time) attribution.Policies {
+	return func(linuxUser string) keycache.Policy {
+		return pairs.Policy(linuxUser, settings, now)
+	}
+}
+
 func loadSettings(path string, log *slog.Logger) config.Settings {
 	s, warnings, err := config.LoadSettings(path)
 	if err != nil {

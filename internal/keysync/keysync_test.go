@@ -826,3 +826,30 @@ func TestRunCutoffUsesCommitTime(t *testing.T) {
 		t.Errorf("alice = %q, want %q (kept with its sync time)", got, want)
 	}
 }
+
+// A key kept past its max_stale is no longer served, so the fingerprint
+// history ends its period: logins are not attributed to it.
+func TestRunHistoryEndsAtMaxStale(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	opts, _ := setup(t, "deploy flaky max_stale=1h\n")
+	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	opts.Fetcher = fakeFetcher{"flaky": []string{key}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	open := fp + " deploy flaky " + testNow.Format(time.RFC3339) + " " + testNow.Format(time.RFC3339) + " open"
+	if b, _ := os.ReadFile(opts.HistoryPath); !strings.Contains(string(b), open) {
+		t.Fatalf("history = %q, want %q", b, open)
+	}
+
+	// GitHub fails for two hours: the key stays cached but its period ends
+	// at the last sync that saw it served.
+	opts.Fetcher = fetchFunc(func(context.Context, string) ([]string, error) { return nil, errors.New("timeout") })
+	opts.Now = func() time.Time { return testNow.Add(2 * time.Hour) }
+	_ = Run(context.Background(), opts)
+	closed := strings.TrimSuffix(open, "open") + "closed"
+	if b, _ := os.ReadFile(opts.HistoryPath); !strings.Contains(string(b), closed) {
+		t.Errorf("history = %q, want %q", b, closed)
+	}
+}

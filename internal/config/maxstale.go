@@ -164,6 +164,15 @@ func (p Pairs) Grants(linuxUser, githubUser string, now time.Time) bool {
 	return false
 }
 
+// Policy returns the login policy for linuxUser's cached keys at now: the
+// limit for each GitHub user and whether a current mapping grants it. Its
+// type is keycache.Policy, which this package cannot name.
+func (p Pairs) Policy(linuxUser string, s Settings, now time.Time) func(githubUser string) (MaxStale, bool) {
+	return func(githubUser string) (MaxStale, bool) {
+		return p.MaxStaleFor(linuxUser, githubUser, s, now), p.Grants(linuxUser, githubUser, now)
+	}
+}
+
 // MaxStaleFor resolves the max_stale that applies to the pair at now: the
 // mapping's own value, else the global setting, else DefaultMaxStale. When
 // the pair is listed more than once the most permissive value among its

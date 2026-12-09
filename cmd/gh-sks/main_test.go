@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -637,5 +638,57 @@ func TestWhoAppliesLoginPolicy(t *testing.T) {
 		if !strings.HasSuffix(line, tc.want) {
 			t.Errorf("config %q: who = %q, want status %q", tc.config, line, tc.want)
 		}
+	}
+}
+
+// logins attributes a login to a cached key only while logins accept it: a
+// key kept past its max_stale is owned only up to the last sync that saw it
+// served, and is marked as no longer served.
+func TestLoginsDoNotTreatStaleKeysAsHeld(t *testing.T) {
+	const (
+		keyA = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+		fpA  = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	)
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	cfg := filepath.Join(dir, "users")
+	hist := filepath.Join(dir, "fingerprints")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{
+		filepath.Join(cacheDir, "deploy"): keyA + " synced=2026-12-08T10:00:00Z github:stale\n" + keyA + " synced=2026-12-08T11:55:00Z github:fresh\n",
+		cfg:                               "deploy stale max_stale=1h\ndeploy fresh\n",
+		hist:                              fpA + " deploy stale 2026-12-08T09:00:00Z 2026-12-08T10:00:00Z open\n" + fpA + " deploy fresh 2026-12-08T09:00:00Z 2026-12-08T11:55:00Z open\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := func(ts string) string {
+		tm, _ := time.Parse(time.RFC3339, ts)
+		return strconv.FormatInt(tm.UnixMicro(), 10)
+	}
+	var out, errBuf bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{CacheDir: cacheDir, ConfigFile: cfg, HistoryFile: hist},
+		stdout: &out,
+		stderr: &errBuf,
+		log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
+		clock:  func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },
+		journal: func(_ context.Context, w io.Writer, _ string, _ ...string) ([]byte, error) {
+			msg := func(ts string) string {
+				return `{"__REALTIME_TIMESTAMP":"` + at(ts) + `","_UID":"0","MESSAGE":"Accepted publickey for deploy from 203.0.113.7 port 1 ssh2: ED25519 ` + fpA + `"}` + "\n"
+			}
+			_, err := io.WriteString(w, msg("2026-12-08T09:30:00Z")+msg("2026-12-08T11:58:00Z"))
+			return nil, err
+		},
+	}
+	if err := a.logins(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[1], "fresh,stale (not served)") || !strings.Contains(lines[2], "  fresh  ") {
+		t.Errorf("logins =\n%s", out.String())
 	}
 }

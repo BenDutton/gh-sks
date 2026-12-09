@@ -98,6 +98,24 @@ func ReadHistory(path string) (entries []HistoryEntry, err error) {
 
 type ownerKey struct{ fp, linux, gh string }
 
+// Policies gives each Linux user's login policy, as 'gh-sks keys' applies
+// it. A key cached for a Linux user is only owned while its policy serves
+// it: a key kept past its max_stale, or whose mapping is gone, cannot be
+// used to log in. A nil Policies, or a nil policy, serves every key.
+type Policies func(linuxUser string) keycache.Policy
+
+func (p Policies) serves(c cachedEntry, now time.Time) bool {
+	if p == nil {
+		return true
+	}
+	policy := p(c.linux)
+	if policy == nil {
+		return true
+	}
+	limit, granted := policy(c.github)
+	return granted && !limit.Stale(c.synced, now)
+}
+
 // openEntries returns, for each owner, the index of its open period, if any.
 func openEntries(entries []HistoryEntry) map[ownerKey]int {
 	open := map[ownerKey]int{}
@@ -109,21 +127,23 @@ func openEntries(entries []HistoryEntry) map[ownerKey]int {
 	return open
 }
 
-// RecordHistory notes that every key now in the cache was seen at now: an
-// owner that was cached at the previous recording has its period extended,
-// and any other starts a new period. Periods that ended more than
-// HistoryRetention ago are dropped.
-func RecordHistory(path string, cache keycache.Cache, now time.Time) error {
-	return recordHistory(path, cache, now, false)
+// RecordHistory notes that every key now in the cache and served by
+// policies was seen at now: an owner that was served at the previous
+// recording has its period extended, and any other starts a new period. A
+// key that is still cached but no longer served ends its period, so a login
+// is never attributed to it. Periods that ended more than HistoryRetention
+// ago are dropped.
+func RecordHistory(path string, cache keycache.Cache, policies Policies, now time.Time) error {
+	return recordHistory(path, cache, policies, now, false)
 }
 
-// SeedHistory records the keys already in the cache when no history exists
-// yet. Their first-seen time is unknown, so it is left unset.
-func SeedHistory(path string, cache keycache.Cache, now time.Time) error {
-	return recordHistory(path, cache, now, true)
+// SeedHistory records the served keys already in the cache when no history
+// exists yet. Their first-seen time is unknown, so it is left unset.
+func SeedHistory(path string, cache keycache.Cache, policies Policies, now time.Time) error {
+	return recordHistory(path, cache, policies, now, true)
 }
 
-func recordHistory(path string, cache keycache.Cache, now time.Time, seed bool) error {
+func recordHistory(path string, cache keycache.Cache, policies Policies, now time.Time, seed bool) error {
 	entries, err := ReadHistory(path)
 	// A symlink, special file or oversized file planted at path is
 	// replaced, not followed: the atomic rename below swaps the directory
@@ -137,11 +157,14 @@ func recordHistory(path string, cache keycache.Cache, now time.Time, seed bool) 
 	if err != nil {
 		return err
 	}
-	// Every period closes unless its key is still cached now.
+	// Every period closes unless its key is still cached and served now.
 	for i := range entries {
 		entries[i].Open = false
 	}
 	for _, c := range cached {
+		if !policies.serves(c, now) {
+			continue
+		}
 		k := ownerKey{c.fp, c.linux, c.github}
 		if i, ok := open[k]; ok {
 			entries[i].LastSeen = now

@@ -22,11 +22,14 @@ type Match struct {
 	// Cached is true if the key is in the cache now. Otherwise the match
 	// comes from the fingerprint history and the key has since been removed.
 	Cached bool
+	// Served is true for a cached key that logins accept now. A key kept in
+	// the cache past its max_stale, or whose mapping is gone, is not.
+	Served bool
 	// FirstSeen is when a sync first saw the key, or zero if unknown (the
 	// key predates the history).
 	FirstSeen time.Time
-	// LastSeen is when a sync last saw the key in the cache. Only set for
-	// history matches.
+	// LastSeen is when a sync last saw the key in the cache and served. Set
+	// for history matches and for cached keys that are no longer served.
 	LastSeen time.Time
 }
 
@@ -34,10 +37,12 @@ type Match struct {
 type Index map[string][]Match
 
 // NewIndex builds an index from the cache and, if historyPath is not empty,
-// the fingerprint history. For a key still cached, the history supplies
-// when its current period began; its earlier periods become history
-// matches.
-func NewIndex(cache keycache.Cache, historyPath string) (Index, error) {
+// the fingerprint history, judging which cached keys are served by policies
+// at now. For a key still served, the history supplies when its current
+// period began; its earlier periods become history matches. A key cached
+// but no longer served takes its most recent period from the history, so
+// logins are attributed to it only up to when it was last seen served.
+func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now time.Time) (Index, error) {
 	idx := Index{}
 	cached, err := readCache(cache)
 	if err != nil {
@@ -51,10 +56,25 @@ func NewIndex(cache keycache.Cache, historyPath string) (Index, error) {
 	}
 	open := openEntries(entries)
 	current := map[int]bool{}
+	latest := map[ownerKey]int{}
+	for i, e := range entries {
+		k := ownerKey{e.Fingerprint, e.LinuxUser, e.GitHubUser}
+		if j, ok := latest[k]; !ok || e.LastSeen.After(entries[j].LastSeen) {
+			latest[k] = i
+		}
+	}
 	for _, c := range cached {
-		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Synced: c.synced, Cached: true}
-		if i, ok := open[ownerKey{c.fp, c.linux, c.github}]; ok {
-			m.FirstSeen = entries[i].FirstSeen
+		k := ownerKey{c.fp, c.linux, c.github}
+		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Synced: c.synced, Cached: true, Served: policies.serves(c, now)}
+		if m.Served {
+			if i, ok := open[k]; ok {
+				m.FirstSeen = entries[i].FirstSeen
+				current[i] = true
+			}
+		} else if i, ok := latest[k]; ok {
+			// Its period may still be open if no sync has run since the
+			// key stopped being served; it ends at the last recording.
+			m.FirstSeen, m.LastSeen = entries[i].FirstSeen, entries[i].LastSeen
 			current[i] = true
 		}
 		idx.add(c.fp, m)
@@ -166,7 +186,7 @@ func rankAt(all []Match, t time.Time) ([]Match, bool) {
 		if !m.FirstSeen.IsZero() && t.Before(m.FirstSeen) {
 			continue
 		}
-		if m.Cached || !t.After(m.LastSeen) {
+		if (m.Cached && m.Served) || !t.After(m.LastSeen) {
 			held = append(held, m)
 		} else {
 			after = append(after, m)

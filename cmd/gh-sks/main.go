@@ -257,6 +257,7 @@ func (a *app) editOptions() keysync.RemoveOptions {
 		Cache:         a.cache(),
 		CacheLockPath: a.paths.CacheLock,
 		HistoryPath:   a.paths.HistoryFile,
+		SettingsPath:  a.paths.SettingsFile,
 		Logger:        a.log,
 	}
 	// The cache tree is writable by the service account, so never touch it

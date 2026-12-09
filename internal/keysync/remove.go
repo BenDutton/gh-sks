@@ -24,7 +24,10 @@ type RemoveOptions struct {
 	// re-add synced before the next scheduled sync would extend the old
 	// period across the time access was revoked.
 	HistoryPath string
-	Logger      *slog.Logger
+	// SettingsPath is the global settings file, read with the config to
+	// judge which cached keys the history counts as served.
+	SettingsPath string
+	Logger       *slog.Logger
 	// AsCacheOwner, when set, runs fn with the credentials of the account
 	// that owns the cache. Remove uses it for everything that touches the
 	// cache directory (taking the lock and rewriting the entry) so a root
@@ -78,13 +81,25 @@ func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, er
 			if _, err := os.Lstat(opts.HistoryPath); err != nil {
 				return nil
 			}
-			return attribution.RecordHistory(opts.HistoryPath, opts.Cache, time.Now())
+			now := time.Now()
+			return attribution.RecordHistory(opts.HistoryPath, opts.Cache, opts.historyPolicies(now), now)
 		})
 		if err != nil && opts.Logger != nil {
 			opts.Logger.Warn("Failed to update fingerprint history", "path", opts.HistoryPath, "err", err)
 		}
 	}
 	return true, nil
+}
+
+// historyPolicies judges cached keys by the config as it stands after an
+// edit. If the config cannot be read every cached key counts as served, as
+// before max_stale existed; the next sync corrects the history.
+func (opts RemoveOptions) historyPolicies(now time.Time) attribution.Policies {
+	cfg, err := config.Load(opts.ConfigPath)
+	if err != nil {
+		return nil
+	}
+	return historyPolicies(cfg.Pairs(), loadSettings(opts.SettingsPath, nil), now)
 }
 
 // revoke drops m.GitHubUser's keys from m.LinuxUser's cache entry.
