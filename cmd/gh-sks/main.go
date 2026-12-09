@@ -110,7 +110,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var err error
 	switch cmd {
 	case "add":
-		err = a.add(rest)
+		err = a.add(ctx, rest)
 	case "remove":
 		err = a.remove(ctx, rest)
 	case "list":
@@ -249,7 +249,27 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 	return m, nil
 }
 
-func (a *app) add(args []string) error {
+// editOptions configures a config edit that holds the cache lock, so it
+// cannot interleave with a sync's commit.
+func (a *app) editOptions() keysync.RemoveOptions {
+	opts := keysync.RemoveOptions{
+		ConfigPath:    a.paths.ConfigFile,
+		Cache:         a.cache(),
+		CacheLockPath: a.paths.CacheLock,
+		HistoryPath:   a.paths.HistoryFile,
+		Logger:        a.log,
+	}
+	// The cache tree is writable by the service account, so never touch it
+	// with root credentials: a compromised service account could plant
+	// links there pointing at root-only files.
+	if opts.Cache.UID >= 0 && opts.Cache.GID >= 0 {
+		uid, gid := opts.Cache.UID, opts.Cache.GID
+		opts.AsCacheOwner = func(fn func() error) error { return asUser(uid, gid, fn) }
+	}
+	return opts
+}
+
+func (a *app) add(ctx context.Context, args []string) error {
 	m, err := a.addArgs(args)
 	if err != nil {
 		return err
@@ -260,7 +280,9 @@ func (a *app) add(args []string) error {
 	if _, err := user.Lookup(m.LinuxUser); err != nil {
 		a.log.Warn("Linux user does not exist on this system", "linux_user", m.LinuxUser)
 	}
-	res, err := config.Add(a.paths.ConfigFile, m)
+	ctx, cancel := context.WithTimeout(ctx, removeLockTimeout)
+	defer cancel()
+	res, err := keysync.Add(ctx, a.editOptions(), m)
 	if err != nil {
 		return err
 	}
@@ -294,21 +316,7 @@ func (a *app) remove(ctx context.Context, args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, removeLockTimeout)
 	defer cancel()
-	opts := keysync.RemoveOptions{
-		ConfigPath:    a.paths.ConfigFile,
-		Cache:         a.cache(),
-		CacheLockPath: a.paths.CacheLock,
-		HistoryPath:   a.paths.HistoryFile,
-		Logger:        a.log,
-	}
-	// The cache tree is writable by the service account, so never touch it
-	// with root credentials: a compromised service account could plant
-	// links there pointing at root-only files.
-	if opts.Cache.UID >= 0 && opts.Cache.GID >= 0 {
-		uid, gid := opts.Cache.UID, opts.Cache.GID
-		opts.AsCacheOwner = func(fn func() error) error { return asUser(uid, gid, fn) }
-	}
-	removed, err := keysync.Remove(ctx, opts, m)
+	removed, err := keysync.Remove(ctx, a.editOptions(), m)
 	var re *keysync.RevokeError
 	switch {
 	case errors.As(err, &re):

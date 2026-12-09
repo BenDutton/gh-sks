@@ -773,3 +773,30 @@ func TestReadLock(t *testing.T) {
 		t.Error("ReadLock accepted a FIFO")
 	}
 }
+
+// A failed user's keys are judged at the time the cache is written: keys
+// that pass max_stale while other users are being fetched are dropped, as
+// logins already drop them, rather than kept with a "Keeping" message.
+func TestRunCutoffUsesCommitTime(t *testing.T) {
+	opts, cache := setup(t, "alice flaky max_stale=1h\n")
+	if _, err := cache.Write("alice", []string{"ssh-rsa FLAKY synced=2025-06-30T14:01:00Z github:flaky"}); err != nil {
+		t.Fatal(err)
+	}
+	clock := testNow // 59 minutes after the keys were synced
+	var mu sync.Mutex
+	opts.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}
+	opts.Fetcher = fetchFunc(func(context.Context, string) ([]string, error) {
+		mu.Lock()
+		clock = clock.Add(2 * time.Minute) // a slow batch of fetches
+		mu.Unlock()
+		return nil, errors.New("timeout")
+	})
+	_ = Run(context.Background(), opts)
+	if got := read(t, cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want keys past max_stale at commit time dropped", got)
+	}
+}

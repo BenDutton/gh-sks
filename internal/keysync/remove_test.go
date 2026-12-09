@@ -385,3 +385,35 @@ func TestRemoveClosesHistoryPeriod(t *testing.T) {
 		t.Errorf("history after re-add = %+v, %v; want 2 periods", hist, err)
 	}
 }
+
+// Add edits the config only while holding the cache lock, so a sync that is
+// committing cannot apply the policy Add is replacing.
+func TestAddWaitsForCacheLock(t *testing.T) {
+	opts, _ := setupRemove(t, "alice octocat max_stale=1d\n", nil)
+	unlock, err := waitLock(context.Background(), opts.CacheLockPath, -1, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mapping(t, "alice", "octocat")
+	m.MaxStale = config.MaxStaleOff
+	done := make(chan error, 1)
+	go func() {
+		_, err := Add(context.Background(), removeOpts(opts), m)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("Add finished while the cache lock was held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if data, _ := os.ReadFile(opts.ConfigPath); string(data) != "alice octocat max_stale=1d\n" {
+		t.Errorf("config changed while the cache lock was held: %q", data)
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(opts.ConfigPath); string(data) != "alice octocat max_stale=off\n" {
+		t.Errorf("config after Add = %q", data)
+	}
+}

@@ -597,3 +597,45 @@ func TestKeysWithholdsKeysOfRemovedMappings(t *testing.T) {
 		}
 	}
 }
+
+// who reports a cached key as active only if a login would accept it.
+func TestWhoAppliesLoginPolicy(t *testing.T) {
+	const (
+		keyA = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+		fpA  = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	)
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	cfg := filepath.Join(dir, "users")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "deploy"), []byte(keyA+" synced=2026-12-08T10:00:00Z github:contractor\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{CacheDir: cacheDir, ConfigFile: cfg},
+		stdout: &out,
+		stderr: &errBuf,
+		log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
+		clock:  func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },
+	}
+	for _, tc := range []struct{ config, want string }{
+		{"deploy contractor\n", "active"},
+		{"deploy contractor max_stale=1h\n", "not served (not synced since 2026-12-08T10:00:00Z, max_stale 1h)"},
+		{"# removed\n", "not served (no current mapping)"},
+	} {
+		if err := os.WriteFile(cfg, []byte(tc.config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := a.who(context.Background(), []string{fpA}); err != nil {
+			t.Fatal(err)
+		}
+		line := strings.Split(strings.TrimSpace(out.String()), "\n")[1]
+		if !strings.HasSuffix(line, tc.want) {
+			t.Errorf("config %q: who = %q, want status %q", tc.config, line, tc.want)
+		}
+	}
+}

@@ -164,6 +164,10 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	pairs := cfg.Pairs()
+	// Judge cached keys by the time they are written, not when the sync
+	// started: fetching can take minutes, and logins already apply the
+	// current time.
+	commitNow := opts.now()
 	userMappings := map[string][]string{}
 	fetched := map[string]bool{}
 	for _, m := range active {
@@ -225,16 +229,16 @@ func Run(ctx context.Context, opts Options) error {
 				if synced.IsZero() {
 					// Use the time of this write, after all fetches,
 					// so a slow sync does not eat into the grace.
-					synced = opts.now()
+					synced = commitNow
 				}
-				limit := pairs.MaxStaleFor(name, gh, settings, now)
+				limit := pairs.MaxStaleFor(name, gh, settings, commitNow)
 				ml.Error("Failed to fetch keys", "last_synced", config.FormatExpiry(synced), "err", r.err)
-				if limit.Stale(synced, now) {
+				if limit.Stale(synced, commitNow) {
 					ml.Error("Cached keys are older than max_stale and are no longer served",
 						"last_synced", config.FormatExpiry(synced), "max_stale", limit.String())
 					continue
 				}
-				if limit.Enabled() && now.Sub(synced) >= limit.Duration()/2 {
+				if limit.Enabled() && commitNow.Sub(synced) >= limit.Duration()/2 {
 					ml.Warn("Keeping cached keys, but they will stop being served at the cutoff unless a sync succeeds",
 						"last_synced", config.FormatExpiry(synced), "max_stale", limit.String(),
 						"cutoff", config.FormatExpiry(synced.Add(limit.Duration())))

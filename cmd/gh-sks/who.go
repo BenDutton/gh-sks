@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/BenDutton/gh-sks/internal/attribution"
+	"github.com/BenDutton/gh-sks/internal/keycache"
 	"github.com/BenDutton/gh-sks/internal/keysync"
 )
 
@@ -72,15 +73,33 @@ func (a *app) who(ctx context.Context, args []string) error {
 		return errNoMatch
 	}
 	now := a.now()
+	policies := map[string]keycache.Policy{}
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tSTATUS")
 	for _, m := range matches {
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now))
+		p, ok := policies[m.LinuxUser]
+		if !ok {
+			p = a.loginPolicy(m.LinuxUser)
+			policies[m.LinuxUser] = p
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now, p))
 	}
 	return tw.Flush()
 }
 
-func matchStatus(m attribution.Match, now time.Time) string {
+// matchStatus describes m as of now. A cached key is only "active" if a
+// login would accept it: policy (the same one 'gh-sks keys' applies) may
+// withhold it because its mapping is gone or it is past max_stale.
+func matchStatus(m attribution.Match, now time.Time, policy keycache.Policy) string {
+	if m.Cached && (m.Expires.IsZero() || now.Before(m.Expires)) && policy != nil {
+		limit, granted := policy(m.GitHubUser)
+		switch {
+		case !granted:
+			return "not served (no current mapping)"
+		case limit.Stale(m.Synced, now):
+			return "not served (not synced since " + timeText(m.Synced) + ", max_stale " + limit.String() + ")"
+		}
+	}
 	switch {
 	case !m.Cached:
 		return "removed (last synced " + timeText(m.LastSeen) + ")"

@@ -16,6 +16,9 @@ type Match struct {
 	// Expires is the cached grant's expiration (zero if none). Only set
 	// for cached matches.
 	Expires time.Time
+	// Synced is when a cached key was last fetched from GitHub (zero if
+	// unknown). Only set for cached matches.
+	Synced time.Time
 	// Cached is true if the key is in the cache now. Otherwise the match
 	// comes from the fingerprint history and the key has since been removed.
 	Cached bool
@@ -49,7 +52,7 @@ func NewIndex(cache keycache.Cache, historyPath string) (Index, error) {
 	open := openEntries(entries)
 	current := map[int]bool{}
 	for _, c := range cached {
-		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Cached: true}
+		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Synced: c.synced, Cached: true}
 		if i, ok := open[ownerKey{c.fp, c.linux, c.github}]; ok {
 			m.FirstSeen = entries[i].FirstSeen
 			current[i] = true
@@ -99,6 +102,7 @@ type cachedEntry struct {
 	linux   string
 	github  string
 	expires time.Time
+	synced  time.Time
 }
 
 // readCache parses every cache entry. Entries that are not regular files
@@ -130,7 +134,7 @@ func readCache(cache keycache.Cache) ([]cachedEntry, error) {
 			if err != nil {
 				continue
 			}
-			out = append(out, cachedEntry{fp: fp, linux: name, github: e.GitHubUser, expires: e.Expires})
+			out = append(out, cachedEntry{fp: fp, linux: name, github: e.GitHubUser, expires: e.Expires, synced: e.Synced})
 		}
 	}
 	return out, nil

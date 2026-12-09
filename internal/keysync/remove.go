@@ -14,7 +14,7 @@ import (
 	"github.com/BenDutton/gh-sks/internal/keycache"
 )
 
-// RemoveOptions configures Remove.
+// RemoveOptions configures Remove and Add.
 type RemoveOptions struct {
 	ConfigPath    string
 	Cache         keycache.Cache
@@ -56,22 +56,12 @@ func (e *RevokeError) Unwrap() error { return e.Err }
 // It returns false, with no error, if the mapping was not configured. A
 // failure after the config was updated is returned as a *RevokeError.
 func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, error) {
-	asOwner := opts.AsCacheOwner
-	if asOwner == nil {
-		asOwner = func(fn func() error) error { return fn() }
+	asOwner := opts.asOwner()
+	unlock, err := opts.lock(ctx)
+	if err != nil {
+		return false, err
 	}
-	if opts.CacheLockPath != "" {
-		var unlock func()
-		err := asOwner(func() error {
-			var err error
-			unlock, err = waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
-			return err
-		})
-		if err != nil {
-			return false, err
-		}
-		defer unlock()
-	}
+	defer unlock()
 
 	removed, err := config.Remove(opts.ConfigPath, m)
 	if err != nil || !removed {
@@ -125,4 +115,41 @@ func revoke(c keycache.Cache, m config.Mapping) error {
 	}
 	_, err = c.Write(m.LinuxUser, keep)
 	return err
+}
+
+func (opts RemoveOptions) asOwner() func(fn func() error) error {
+	if opts.AsCacheOwner != nil {
+		return opts.AsCacheOwner
+	}
+	return func(fn func() error) error { return fn() }
+}
+
+// lock takes the cache lock, as the cache owner, if one is configured.
+func (opts RemoveOptions) lock(ctx context.Context) (func(), error) {
+	if opts.CacheLockPath == "" {
+		return func() {}, nil
+	}
+	var unlock func()
+	err := opts.asOwner()(func() error {
+		var err error
+		unlock, err = waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return unlock, nil
+}
+
+// Add adds or updates m in the config under the cache lock. A sync commits
+// its cache under that lock after re-reading the config, so it can never
+// apply an expiration or max_stale that Add has just replaced, for example
+// deleting keys under a 1d limit an admin has just changed to off.
+func Add(ctx context.Context, opts RemoveOptions, m config.Mapping) (config.AddResult, error) {
+	unlock, err := opts.lock(ctx)
+	if err != nil {
+		return config.Unchanged, err
+	}
+	defer unlock()
+	return config.Add(opts.ConfigPath, m)
 }
