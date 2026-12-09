@@ -158,13 +158,15 @@ func Run(ctx context.Context, opts Options) error {
 	// Record the keys cached before this sync replaces them. On the first
 	// sync with history enabled (such as right after an upgrade) this seeds
 	// the history, so logins with keys it rotates out can still be
-	// attributed. Otherwise it only ends the periods of keys that are no
-	// longer served, so refreshing a key that went stale while syncs were
-	// stopped starts a new period instead of bridging the gap. Other
-	// periods keep their last sighting: a key this sync finds gone from
-	// GitHub was last seen by the previous sync, not now.
+	// attributed. Otherwise it records only what changed since the last
+	// recording, judged by the old cache: a key that went stale while
+	// syncs were stopped ends its period at its cutoff, and a key served
+	// again after a hand edit starts one marked as possibly earlier, before
+	// this sync's fetch overwrites its sync time. Other periods keep their
+	// last sighting: a key this sync finds gone from GitHub was last seen by
+	// the previous sync, not now.
 	if !opts.DryRun && opts.HistoryPath != "" {
-		record := attribution.CloseHistory
+		record := attribution.NoteChanges
 		if _, err := os.Lstat(opts.HistoryPath); errors.Is(err, fs.ErrNotExist) {
 			record = attribution.SeedHistory
 		}

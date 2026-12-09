@@ -66,7 +66,7 @@ func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, er
 	}
 	defer unlock()
 
-	opts.updateHistory(attribution.CloseHistory)
+	opts.updateHistory(attribution.NoteChanges)
 	removed, err := config.Remove(opts.ConfigPath, m)
 	if err != nil || !removed {
 		return false, err
@@ -74,16 +74,18 @@ func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, er
 	if err := asOwner(func() error { return revoke(opts.Cache, m) }); err != nil {
 		return true, &RevokeError{Mapping: m, Err: err}
 	}
-	opts.updateHistory(attribution.RecordHistory)
+	opts.updateHistory(attribution.NoteEdit)
 	return true, nil
 }
 
 // updateHistory applies record to the fingerprint history, if it exists,
 // judging cached keys by the mapping file as it stands. Remove and Add call
-// it with CloseHistory before editing the mapping file, so keys the old file
+// it with NoteChanges before editing the mapping file, so keys the old file
 // had stopped serving end their periods when they stopped rather than
-// later, and with RecordHistory after, so the history sees the moment a
-// change revokes or restores a key instead of the next sync.
+// later, and with NoteEdit after, so the history sees the moment a change
+// revokes, restores or tightens a key instead of the next sync. Neither
+// moves the last sighting of keys the edit does not affect: an edit fetches
+// nothing.
 //
 // Attribution is a convenience: a failure is logged and never undoes or
 // hides the edit. A missing history is left for the next sync to seed, so
@@ -173,10 +175,10 @@ func Add(ctx context.Context, opts RemoveOptions, m config.Mapping) (config.AddR
 		return config.Unchanged, err
 	}
 	defer unlock()
-	opts.updateHistory(attribution.CloseHistory)
+	opts.updateHistory(attribution.NoteChanges)
 	res, err := config.Add(opts.ConfigPath, m)
 	if err == nil && res != config.Unchanged {
-		opts.updateHistory(attribution.RecordHistory)
+		opts.updateHistory(attribution.NoteEdit)
 	}
 	return res, err
 }

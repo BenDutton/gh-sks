@@ -197,14 +197,23 @@ func SeedHistory(path string, cache keycache.Cache, policies Policies, now time.
 	return recordHistory(path, cache, policies, now, recordSeed)
 }
 
-// CloseHistory ends the periods of cached keys that policies no longer
-// serve, and leaves every other period as it was. Call it before the cache
-// or the policies change (a sync's commit, an edit of the mapping file), so
-// a key that stopped being served under the old policy is not credited with
-// the time in between, and periods of keys the change removes keep their
-// last recorded sighting.
-func CloseHistory(path string, cache keycache.Cache, policies Policies, now time.Time) error {
-	return recordHistory(path, cache, policies, now, recordClose)
+// NoteChanges records only what changed since the last recording, without
+// moving any other period's last sighting: a period whose key is no longer
+// served ends when it stopped being served, and a key served with no open
+// period (served again after a hand edit raised max_stale, say) starts one
+// at now, marked as possibly earlier. Sync calls it before replacing the
+// cache, so a key it refreshes or finds gone is judged by the old cache, and
+// Add and Remove call it before editing the mapping file.
+func NoteChanges(path string, cache keycache.Cache, policies Policies, now time.Time) error {
+	return recordHistory(path, cache, policies, now, recordChanges)
+}
+
+// NoteEdit records the effect of an edit of the mapping file made at now,
+// after NoteChanges recorded the state before it: a key the edit stops
+// serving (or revokes from the cache) ends its period now, a key it starts
+// serving begins one now, and every other period is left as it was.
+func NoteEdit(path string, cache keycache.Cache, policies Policies, now time.Time) error {
+	return recordHistory(path, cache, policies, now, recordEdit)
 }
 
 type recordMode int
@@ -212,7 +221,8 @@ type recordMode int
 const (
 	recordAll recordMode = iota
 	recordSeed
-	recordClose
+	recordChanges
+	recordEdit
 )
 
 func recordHistory(path string, cache keycache.Cache, policies Policies, now time.Time, mode recordMode) error {
@@ -230,12 +240,8 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 	if err != nil {
 		return err
 	}
-	// Every period closes unless its key is still cached and served now.
-	if mode != recordClose {
-		for i := range entries {
-			entries[i].Open = false
-		}
-	}
+	transition := mode == recordChanges || mode == recordEdit
+	stillCached := map[int]bool{}
 	for _, c := range cached {
 		served, until := policies.serves(c, now)
 		k := ownerKey{c.fp, c.linux, c.github}
@@ -243,8 +249,13 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 		switch {
 		case !served && isOpen:
 			// The period ends when logins stopped accepting the key, which
-			// may be after the last recording (at a max_stale cutoff).
+			// may be after the last recording (at a max_stale cutoff). An
+			// edit ends it now: NoteChanges has already ended any period
+			// the old file had stopped serving.
 			entries[i].LastSeen = endOf(entries[i].LastSeen, until, now)
+			if mode == recordEdit {
+				entries[i].LastSeen = now
+			}
 			entries[i].Open = false
 			delete(open, k)
 		case !served && mode == recordSeed:
@@ -253,22 +264,36 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 				e.LastSeen = now
 			}
 			entries = append(entries, e)
-		case !served, mode == recordClose:
+		case !served:
 		case isOpen:
-			entries[i].LastSeen = now
-			entries[i].Open = true
+			stillCached[i] = true
+			if !transition {
+				entries[i].LastSeen = now
+			}
 		default:
 			e := HistoryEntry{Fingerprint: c.fp, LinuxUser: c.linux, GitHubUser: c.github, FirstSeen: now, LastSeen: now, Open: true}
 			if mode == recordSeed {
 				e.FirstSeen = time.Time{}
-			} else if j, ok := latest[k]; ok && !c.synced.IsZero() && !c.synced.After(entries[j].LastSeen) {
+			} else if j, ok := latest[k]; ok && mode != recordEdit && !c.synced.IsZero() && !c.synced.After(entries[j].LastSeen) {
 				// The same keys, cached before the last period ended, are
 				// served again: a policy change, at a time between that
 				// end and now that no recording saw.
 				e.MaybeSince = entries[j].LastSeen
 			}
 			open[k] = len(entries)
+			stillCached[len(entries)] = true
 			entries = append(entries, e)
+		}
+	}
+	// Periods of keys no longer in the cache end: at their last sighting
+	// for a recording or a sync's NoteChanges (the key may have gone any
+	// time since), or now for an edit, which revoked them.
+	for _, i := range open {
+		if !stillCached[i] {
+			entries[i].Open = false
+			if mode == recordEdit {
+				entries[i].LastSeen = now
+			}
 		}
 	}
 

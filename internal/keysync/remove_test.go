@@ -420,8 +420,7 @@ func TestAddWaitsForCacheLock(t *testing.T) {
 }
 
 // Add closes, under the old mapping file, the period of a key it had stopped
-// serving, and starts the period the edit restores at the edit, marked as
-// possibly earlier (a hand edit may have restored it first).
+// serving, and starts the period the edit restores exactly at the edit.
 func TestAddRecordsHistoryAroundTheEdit(t *testing.T) {
 	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 	const fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
@@ -449,7 +448,59 @@ func TestAddRecordsHistoryAroundTheEdit(t *testing.T) {
 	if want := fp + " alice octocat " + ts + " " + cutoff.Format(time.RFC3339) + " closed"; !strings.Contains(got, want) {
 		t.Errorf("history lacks %q:\n%s", want, got)
 	}
-	if want := fp + " alice octocat " + cutoff.Format(time.RFC3339) + "~"; !strings.Contains(got, want) || !strings.Contains(got, " open\n") {
-		t.Errorf("history lacks a resumed open period starting %q:\n%s", want, got)
+	if !strings.Contains(got, " open\n") || strings.Contains(got, "Z~") {
+		t.Errorf("history lacks an open period starting at the edit:\n%s", got)
+	}
+}
+
+// historyAfterAdd seeds a history with one open period for a key synced 3h
+// ago and last seen then, applies Add, and returns the history.
+func historyAfterAdd(t *testing.T, cfg string, m config.Mapping) (got, fp string, synced time.Time) {
+	t.Helper()
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	synced = time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
+	opts, _ := setupRemove(t, cfg, map[string][]string{
+		"alice": {keycache.Line(keycache.Entry{Key: key, GitHubUser: "octocat", Synced: synced})},
+	})
+	hist := filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	ts := synced.Format(time.RFC3339)
+	if err := os.WriteFile(hist, []byte(fp+" alice octocat "+ts+" "+ts+" open\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ro := removeOpts(opts)
+	ro.HistoryPath = hist
+	if _, err := Add(context.Background(), ro, m); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(hist)
+	return string(b), fp, synced
+}
+
+// An edit fetches nothing, so adding an unrelated mapping must not move a
+// served key's last sighting.
+func TestAddLeavesUnrelatedSightings(t *testing.T) {
+	got, fp, synced := historyAfterAdd(t, "alice octocat max_stale=off\n", mapping(t, "bob", "defunkt"))
+	ts := synced.Format(time.RFC3339)
+	if want := fp + " alice octocat " + ts + " " + ts + " open"; !strings.Contains(got, want) {
+		t.Errorf("history lacks %q:\n%s", want, got)
+	}
+}
+
+// Tightening max_stale stops serving a key at the edit, not at the cutoff
+// the new limit implies: the old limit served it until then.
+func TestAddTighteningEndsPeriodAtTheEdit(t *testing.T) {
+	m := mapping(t, "alice", "octocat")
+	m.MaxStale = config.MaxStale(time.Hour)
+	before := time.Now().UTC().Truncate(time.Second)
+	got, fp, synced := historyAfterAdd(t, "alice octocat max_stale=off\n", m)
+	prefix := fp + " alice octocat " + synced.Format(time.RFC3339) + " "
+	i := strings.Index(got, prefix)
+	if i < 0 || !strings.Contains(got[i:], " closed") {
+		t.Fatalf("history lacks a closed period:\n%s", got)
+	}
+	end, err := time.Parse(time.RFC3339, strings.Fields(got[i+len(prefix):])[0])
+	if err != nil || end.Before(before) {
+		t.Errorf("period ends at %v (%v), want the edit, not the 1h cutoff %v", end, err, synced.Add(time.Hour))
 	}
 }

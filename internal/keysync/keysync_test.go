@@ -905,3 +905,35 @@ func TestRunKeepsLastSightingOfRemovedKeys(t *testing.T) {
 		t.Errorf("history = %q, want the period to end at the first sync", b)
 	}
 }
+
+// A key restored by a hand edit is served from some time after its old
+// period ended; a sync that then refreshes it must keep that interval
+// uncertain instead of starting the period at the refresh.
+func TestRunNotesHandRestoredKeysBeforeRefreshing(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	opts, _ := setup(t, "deploy flaky max_stale=1h\n")
+	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	opts.Fetcher = fakeFetcher{"flaky": []string{key}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	// GitHub fails past the cutoff: the period closes at testNow+1h.
+	opts.Fetcher = fetchFunc(func(context.Context, string) ([]string, error) { return nil, errors.New("timeout") })
+	opts.Now = func() time.Time { return testNow.Add(2 * time.Hour) }
+	_ = Run(context.Background(), opts)
+	// An admin raises the limit by hand; the next sync succeeds.
+	if err := os.WriteFile(opts.ConfigPath, []byte("deploy flaky max_stale=off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"flaky": []string{key}}
+	later := testNow.Add(4 * time.Hour)
+	opts.Now = func() time.Time { return later }
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	want := fp + " deploy flaky " + testNow.Add(time.Hour).Format(time.RFC3339) + "~" + later.Format(time.RFC3339) + " " + later.Format(time.RFC3339) + " open"
+	if b, _ := os.ReadFile(opts.HistoryPath); !strings.Contains(string(b), want) {
+		t.Errorf("history lacks %q:\n%s", want, b)
+	}
+}
