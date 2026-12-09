@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -716,5 +717,95 @@ func TestRunRenewedDuringSyncIsUnverified(t *testing.T) {
 	_ = Run(context.Background(), opts)
 	if got := read(t, opts.Cache, "bob"); got != "" {
 		t.Errorf("bob = %q, want no keys accepted without a fresh check", got)
+	}
+}
+
+func TestRunRepinnedMidSyncDropsKeysGitHubNoLongerLists(t *testing.T) {
+	// Re-pinned during the sync while GitHub lists no keys at all: the
+	// cached key accepted for the new pin is revoked, not kept.
+	opts, _ := pinnedSetup(t, "alice octocat id=1\n")
+	opts.CacheLockPath = filepath.Join(filepath.Dir(opts.ConfigPath), "cache.lock")
+	if _, err := opts.Cache.Write("alice", []string{"ssh-ed25519 KEY github:octocat id=2"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = configChangingFetcher{fakeFetcher{"octocat": []string(nil)}, func() { // as the real client returns
+		if err := os.WriteFile(opts.ConfigPath, []byte("alice octocat id=2\n"), 0o644); err != nil {
+			t.Error(err)
+		}
+	}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(1)}}
+	_ = Run(context.Background(), opts)
+	if got := read(t, opts.Cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want the removed key revoked", got)
+	}
+}
+
+func TestRunFailingNamesDoNotStarveOthers(t *testing.T) {
+	// Three never-checked names always fail. A later sync must reach the
+	// fourth name instead of retrying the same three first.
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	opts, _ := pinnedSetup(t, "a bad1 id=1\nb bad2 id=2\nc bad3 id=3\nd good id=4\n")
+	opts.Now = func() time.Time { return now }
+	opts.Fetcher = fakeFetcher{"bad1": []string{"k1"}, "bad2": []string{"k2"}, "bad3": []string{"k3"}, "good": []string{"k4"}}
+	bad := errors.New("502 bad gateway")
+	ids := &fakeIDs{users: map[string]any{"bad1": bad, "bad2": bad, "bad3": bad, "good": int64(4)}}
+	opts.IDChecker = ids
+	_ = Run(context.Background(), opts)
+	now = now.Add(15 * time.Minute)
+	_ = Run(context.Background(), opts)
+	if got := read(t, opts.Cache, "d"); got != "k4 github:good id=4\n" {
+		t.Errorf("d = %q, want good checked on the second sync; calls %q", got, ids.calls)
+	}
+}
+
+func TestRunLogsFailedRenameLookups(t *testing.T) {
+	opts, logs := pinnedSetup(t, "alice octocat id=1\n")
+	opts.Fetcher = fakeFetcher{}
+	opts.IDChecker = &fakeIDs{users: map[string]any{}, byIDErr: errors.New("502 bad gateway")}
+	_ = Run(context.Background(), opts)
+	if !strings.Contains(logs.String(), "Could not look up the current name") || !strings.Contains(logs.String(), "github_id=1") {
+		t.Errorf("failed rename lookup not logged:\n%s", logs)
+	}
+}
+
+func TestRunRenameHintWhenNewNameAlreadyMapped(t *testing.T) {
+	// alice already has a permanent mapping for the new name; the hint must
+	// not re-add it with the old mapping's expiration.
+	opts, logs := pinnedSetup(t, "alice oldname id=1 expires=2999-01-01T00:00:00Z\nalice newname id=1\n")
+	opts.Fetcher = fakeFetcher{"newname": []string{"ssh-ed25519 K"}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"newname": int64(1)}, renamed: map[int64]string{1: "newname"}}
+	_ = Run(context.Background(), opts)
+	if !strings.Contains(logs.String(), "already mapped under its new name") || strings.Contains(logs.String(), "gh-sks add alice newname") {
+		t.Errorf("hint would overwrite the existing grant:\n%s", logs)
+	}
+}
+
+func TestLoadIDStateRefusesFIFOAndOversizedFiles(t *testing.T) {
+	dir := t.TempDir()
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	fifo := filepath.Join(dir, "fifo.json")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan map[string]idRecord, 1)
+	go func() { done <- loadIDState(fifo, log) }()
+	select {
+	case got := <-done:
+		if len(got) != 0 {
+			t.Errorf("fifo state = %v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("loadIDState blocked on a FIFO")
+	}
+	big := filepath.Join(dir, "big.json")
+	if err := os.WriteFile(big, bytes.Repeat([]byte(" "), maxIDStateSize+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadIDState(big, log); len(got) != 0 {
+		t.Errorf("oversized state = %v", got)
+	}
+	if !strings.Contains(logs.String(), "larger than") {
+		t.Errorf("oversized state not reported:\n%s", logs.String())
 	}
 }

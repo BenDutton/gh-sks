@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"maps"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/BenDutton/gh-sks/internal/atomicfile"
 	"github.com/BenDutton/gh-sks/internal/github"
+	"github.com/BenDutton/gh-sks/internal/keycache"
 )
 
 // DefaultIDCheckInterval is how long a successful GitHub user ID check is
@@ -45,7 +47,15 @@ type idRecord struct {
 	// recent result that rejects the same pins is reused; a changed pin
 	// (an explicit repin) is checked again at once.
 	Pins []int64 `json:"pins,omitempty"`
+	// Tried is the last failed attempt to check the username. It never
+	// counts as a check; it only moves the username back in the queue, so
+	// a few names that keep failing cannot starve the others.
+	Tried time.Time `json:"tried,omitempty"`
 }
+
+// maxIDStateSize bounds the ID state file, which lives in the
+// service-writable state directory.
+const maxIDStateSize = 4 << 20
 
 type idStateFile struct {
 	Users map[string]idRecord `json:"users"`
@@ -67,7 +77,7 @@ func loadIDState(path string, log *slog.Logger) map[string]idRecord {
 	if path == "" {
 		return users
 	}
-	data, err := os.ReadFile(path)
+	data, err := readIDState(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return users
 	}
@@ -84,6 +94,22 @@ func loadIDState(path string, log *slog.Logger) map[string]idRecord {
 		users[name] = rec
 	}
 	return users
+}
+
+// readIDState reads the state file like a cache entry: a planted symlink
+// or FIFO is refused instead of followed or blocked on (sync holds its
+// lock meanwhile), and an oversized file is refused instead of read.
+func readIDState(path string) ([]byte, error) {
+	f, err := keycache.OpenRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxIDStateSize+1))
+	if err == nil && len(data) > maxIDStateSize {
+		err = fmt.Errorf("%s is larger than %d bytes", path, maxIDStateSize)
+	}
+	return data, err
 }
 
 func saveIDState(path string, users map[string]idRecord, uid, gid int) error {
@@ -153,17 +179,18 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 			queue = append(queue, name)
 		}
 	}
+	// The last attempt, successful or not, orders the queue; a username
+	// never attempted has the zero time and goes first.
+	lastAttempt := func(name string) time.Time {
+		rec := state[name]
+		if rec.Tried.After(rec.Checked) {
+			return rec.Tried
+		}
+		return rec.Checked
+	}
 	slices.SortFunc(queue, func(a, b string) int {
-		ra, ha := state[a]
-		rb, hb := state[b]
-		switch {
-		case ha != hb:
-			if !ha {
-				return -1
-			}
-			return 1
-		case !ra.Checked.Equal(rb.Checked):
-			return ra.Checked.Compare(rb.Checked)
+		if c := lastAttempt(a).Compare(lastAttempt(b)); c != 0 {
+			return c
 		}
 		return strings.Compare(a, b)
 	})
@@ -197,6 +224,8 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 			if sharedFailure(err) || failures >= maxResponseFailures {
 				stopped = err
 			}
+			rec.Tried = now
+			state[name] = rec
 			out[name] = idStatus{err: err}
 			continue
 		case res.NotModified:
@@ -238,8 +267,11 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 				failures = 0
 			default:
 				failures++
+				log.Warn("Could not look up the current name of a pinned GitHub account; no rename hint for it this sync",
+					"github_user", name, "github_id", id, "err", err)
 				if sharedFailure(err) || failures >= maxResponseFailures {
 					stopped = err
+					log.Warn("Stopping rename lookups for this sync after a failure", "err", err)
 				}
 			}
 			if stopped != nil {

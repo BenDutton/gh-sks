@@ -188,14 +188,15 @@ func TestPinAllStopsOnNetworkFailure(t *testing.T) {
 	if err := a.pin(context.Background(), []string{"--all"}); err == nil {
 		t.Error("pin = nil, want the failure reported")
 	}
-	if len(calls) != 1 {
+	// Lookups run in random order; none may follow the network failure.
+	if len(calls) == 0 || calls[len(calls)-1] != "aaa" {
 		t.Errorf("lookups = %q, want to stop after the network failure", calls)
 	}
 	if !strings.Contains(out.String(), "pin --all' again later") {
 		t.Errorf("no retry hint:\n%s", out)
 	}
-	if b, _ := os.ReadFile(path); string(b) != "a aaa\nb bbb\nc ccc\n" {
-		t.Errorf("config = %q, want unchanged", b)
+	if b, _ := os.ReadFile(path); strings.Contains(string(b), "a aaa id=") {
+		t.Errorf("config = %q, want aaa unpinned", b)
 	}
 }
 
@@ -204,5 +205,32 @@ func TestPinAllContinuesAfterNotFound(t *testing.T) {
 	_ = a.pin(context.Background(), []string{"--all"})
 	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "d ddd id=4") {
 		t.Errorf("config = %q, want ddd pinned despite 404s", b)
+	}
+}
+
+func TestPinAllReachesLaterNamesDespiteFailures(t *testing.T) {
+	// Three names always fail with a response error. Repeated runs must
+	// still pin the name listed after them.
+	bad := errors.New("502 bad gateway")
+	cfg := "a bad1\nb bad2\nc bad3\nd good\n"
+	lookup := fakeLookup{"bad1": bad, "bad2": bad, "bad3": bad, "good": int64(4)}
+	a, path, _ := pinApp(t, cfg, lookup)
+	for i := 0; i < 50; i++ {
+		_ = a.pin(context.Background(), []string{"--all"})
+		if b, _ := os.ReadFile(path); strings.Contains(string(b), "d good id=4") {
+			return
+		}
+	}
+	t.Error("good was never pinned")
+}
+
+func TestPinAlreadyPinnedHintKeepsPermanentGrant(t *testing.T) {
+	cfg := "alice octocat id=1 expires=2999-01-01T00:00:00Z\nalice octocat id=1\n"
+	a, _, out := pinApp(t, cfg, fakeLookup{})
+	if err := a.pin(context.Background(), []string{"alice", "octocat"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "sudo gh-sks add --repin alice octocat\"") {
+		t.Errorf("hint should keep the pair permanent:\n%s", out)
 	}
 }

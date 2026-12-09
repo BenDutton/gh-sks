@@ -11,11 +11,13 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -426,8 +428,7 @@ func (a *app) pin(ctx context.Context, args []string) error {
 	var errs []error
 	found := false
 	var alreadyPinned []config.Mapping
-	failures := 0
-	var stopped error
+	var names []string
 	for _, m := range cfg.Mappings {
 		if only != nil && !m.Equal(*only) {
 			continue
@@ -437,14 +438,24 @@ func (a *app) pin(ctx context.Context, args []string) error {
 			alreadyPinned = append(alreadyPinned, m)
 			continue
 		}
-		if _, done := ids[m.GitHubUser]; done || stopped != nil {
-			continue
+		if !slices.Contains(names, m.GitHubUser) {
+			names = append(names, m.GitHubUser)
 		}
-		id, err := a.githubID(ctx, m.GitHubUser)
+	}
+	// Look names up in random order, so a few that keep failing cannot
+	// stop every run before it reaches the rest.
+	rand.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] })
+	failures := 0
+	var stopped error
+	for _, name := range names {
+		if stopped != nil {
+			break
+		}
+		id, err := a.githubID(ctx, name)
 		if err != nil {
 			errs = append(errs, err)
-			a.log.Error("Could not pin mapping", "github_user", m.GitHubUser, "err", err)
-			ids[m.GitHubUser] = 0
+			a.log.Error("Could not pin mapping", "github_user", name, "err", err)
+			ids[name] = 0
 			// A rate limit, network failure or cancellation affects every
 			// lookup, as do several failed responses in a row: leave the
 			// rest unpinned for a later run rather than wait on each.
@@ -461,7 +472,7 @@ func (a *app) pin(ctx context.Context, args []string) error {
 			continue
 		}
 		failures = 0
-		ids[m.GitHubUser] = id
+		ids[name] = id
 	}
 	if only != nil && !found {
 		return fmt.Errorf("mapping not found: %s", *only)
@@ -493,7 +504,7 @@ func (a *app) pin(ctx context.Context, args []string) error {
 	case n == 0 && len(errs) == 0 && only != nil && len(alreadyPinned) > 0:
 		m := alreadyPinned[0]
 		a.log.Info("Already pinned; to pin it to the account that holds the name now, run the fix",
-			"github_id", m.ID, "fix", config.AddCommand(m.LinuxUser, m.GitHubUser, m.Expires, true))
+			"github_id", m.ID, "fix", config.AddCommand(m.LinuxUser, m.GitHubUser, config.EffectiveExpiry(cfg.Mappings, m), true))
 	case n == 0 && len(errs) == 0 && len(alreadyPinned) > 0:
 		a.log.Info("All mappings are already pinned. To pin one to the account that holds the name now, run 'sudo gh-sks add --repin <linux_user> <github_user>', with --expires to keep an expiration")
 	case n == 0 && len(errs) == 0:

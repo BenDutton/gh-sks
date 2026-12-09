@@ -267,7 +267,9 @@ func Run(ctx context.Context, opts Options) error {
 			if r.err == nil {
 				err := errors.New("pin changed during sync; the next sync checks it")
 				errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
-				r = fetchResult{err: err, only: r.keys}
+				// Non-nil even when GitHub lists no keys, so every
+				// cached key the account removed is dropped.
+				r = fetchResult{err: err, only: append([]string{}, r.keys...)}
 			}
 		case known && !st.rec.NotFound && st.rec.ID != id:
 			// Reported even when the keys endpoint says 404: the API has
@@ -296,10 +298,18 @@ func Run(ctx context.Context, opts Options) error {
 			// Another mapping's stale name can find the account under
 			// this mapping's own name; that needs no update.
 			if login := renamed[id]; login != "" && !strings.EqualFold(login, m.GitHubUser) {
-				fix := fmt.Sprintf("sudo gh-sks remove %s %s && %s", config.ShellQuote(m.LinuxUser), m.GitHubUser,
-					config.AddCommand(m.LinuxUser, strings.ToLower(login), expiry[p], false))
-				ml.Warn("Pinned GitHub account was renamed; update the mapping to restore its access",
-					"github_id", id, "new_github_user", login, "fix", fix)
+				newName := strings.ToLower(login)
+				remove := fmt.Sprintf("sudo gh-sks remove %s %s", config.ShellQuote(m.LinuxUser), m.GitHubUser)
+				if _, mapped := pinID[pair{m.LinuxUser, newName}]; mapped {
+					// The new name is already mapped: re-adding it would
+					// overwrite that grant's expiration.
+					ml.Warn("Pinned GitHub account was renamed and is already mapped under its new name; remove the old mapping",
+						"github_id", id, "new_github_user", login, "fix", remove)
+				} else {
+					fix := remove + " && " + config.AddCommand(m.LinuxUser, newName, expiry[p], false)
+					ml.Warn("Pinned GitHub account was renamed; update the mapping to restore its access",
+						"github_id", id, "new_github_user", login, "fix", fix)
+				}
 			}
 		}
 		effective[p] = r
@@ -490,7 +500,7 @@ func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]con
 }
 
 func sameRecord(a, b idRecord) bool {
-	return a.ID == b.ID && a.NotFound == b.NotFound && a.ETag == b.ETag && a.Checked.Equal(b.Checked)
+	return a.ID == b.ID && a.NotFound == b.NotFound && a.ETag == b.ETag && a.Checked.Equal(b.Checked) && a.Tried.Equal(b.Tried)
 }
 
 func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {
