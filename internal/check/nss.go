@@ -93,3 +93,18 @@ func firstLine(b []byte) string {
 	s, _, _ := strings.Cut(string(b), "\n")
 	return s
 }
+
+// LookupUser looks name up through the system's account services, as sshd
+// does, so LDAP, SSSD and other non-local accounts are found even in
+// release (non-cgo) builds. An unknown user yields user.UnknownUserError;
+// any other error means the lookup could not be completed.
+func LookupUser(ctx context.Context, name string) (*user.User, error) {
+	return nssLookupUser(ctx, name)
+}
+
+// GroupIDs returns every group ID u belongs to, primary included, through
+// the system's account services. When it can only check the local group
+// file it returns what it found there along with an error saying so.
+func GroupIDs(ctx context.Context, u *user.User) ([]string, error) {
+	return nssGroupIDs(ctx, u)
+}

@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -57,7 +59,7 @@ func newFixture(t *testing.T, config string) *fixture {
 		IsRoot:      true,
 		SSHD:        "sshd",
 		Now:         func() time.Time { return now },
-		UserExists:  func(string) bool { return true },
+		LookupUser:  func(string) error { return nil },
 		CheckBinary: func(string) []string { return nil },
 		Uptime:      func() (time.Duration, error) { return 51 * time.Hour, nil },
 		ServiceAccount: func() (*Account, error) {
@@ -215,7 +217,12 @@ func TestBeforeFirstSync(t *testing.T) {
 func TestMappingProblems(t *testing.T) {
 	f := newFixture(t, "alice octocat\nalice ghost\nalice empty\nalice newbie\nbob octocat\nnobody octocat\n")
 	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
-	f.opts.UserExists = func(name string) bool { return name != "nobody" }
+	f.opts.LookupUser = func(name string) error {
+		if name == "nobody" {
+			return user.UnknownUserError(name)
+		}
+		return nil
+	}
 	f.sshdT["nobody"] = f.sshdT["alice"]
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{
 		"octocat": ok(time.Minute, 1),
@@ -854,5 +861,59 @@ func TestExpiredGrantKeepsFetchHistory(t *testing.T) {
 	}
 	if out := render(t, r); !strings.Contains(out, "2h0m ago") {
 		t.Errorf("last successful fetch not shown:\n%s", out)
+	}
+}
+
+// An account service that cannot be reached (LDAP down, getent failing)
+// must not make status claim the user is missing.
+func TestUnverifiedLinuxUser(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+	f.opts.LookupUser = func(string) error { return errors.New("getent passwd: exit status 1") }
+
+	r := Check(context.Background(), f.opts)
+	if !r.Healthy() {
+		t.Errorf("unverified user reported as a problem: %q", r.Problems)
+	}
+	if !slices.ContainsFunc(r.Unchecked, func(s string) bool {
+		return strings.Contains(s, "Could not look up Linux user alice: getent passwd: exit status 1")
+	}) {
+		t.Errorf("unchecked = %q, want the failed lookup", r.Unchecked)
+	}
+}
+
+// chmod o+x does nothing for an account that owns the directory or is in
+// its group, and 'gh-sks install' only resets the directories it manages.
+func TestAccessHints(t *testing.T) {
+	dir := t.TempDir()
+	uid, gid := os.Getuid(), os.Getgid()
+	owner := &Account{Name: "gh-sks", UID: uid, GIDs: []int{65534}}
+	member := &Account{Name: "gh-sks", UID: 65534, GIDs: []int{gid}}
+	for _, c := range []struct {
+		acct *Account
+		perm os.FileMode
+		want string
+	}{
+		{owner, permSearch, "sudo chmod u+x " + dir},
+		{member, permSearch, "sudo chmod g+x " + dir},
+		{nobody, permSearch, "sudo chmod o+x " + dir},
+		{member, permRead, "sudo chmod g+r " + dir},
+	} {
+		if got := c.acct.grantHint(dir, c.perm); got != c.want {
+			t.Errorf("grantHint(uid %d, gids %v, %o) = %q, want %q", c.acct.UID, c.acct.GIDs, c.perm, got, c.want)
+		}
+	}
+
+	p := setup.Paths{StateDir: filepath.Join(dir, "state"), CacheDir: filepath.Join(dir, "state", "keys")}
+	if err := os.MkdirAll(p.CacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	real := func(s string) string { r, _ := filepath.EvalSymlinks(s); return r }
+	if got := nobody.dirHint(p, real(p.CacheDir), permRead); got != "sudo gh-sks install" {
+		t.Errorf("dirHint(cache dir) = %q, want install", got)
+	}
+	if got := nobody.dirHint(p, real(dir), permSearch); got != "sudo chmod o+x "+real(dir) {
+		t.Errorf("dirHint(parent) = %q, want a chmod on the parent", got)
 	}
 }

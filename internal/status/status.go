@@ -23,6 +23,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/check"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/keycache"
 	"github.com/BenDutton/gh-sks/internal/keysync"
@@ -44,7 +45,10 @@ type Options struct {
 	SSHD       string
 	Now        func() time.Time
 	RunOutput  func(ctx context.Context, name string, args ...string) ([]byte, error)
-	UserExists func(name string) bool
+	// LookupUser checks that a Linux user exists. It returns
+	// user.UnknownUserError for a missing user; any other error means the
+	// lookup could not be completed and is reported as unchecked.
+	LookupUser func(name string) error
 	// CheckBinary reports permission problems that would make sshd refuse
 	// the AuthorizedKeysCommand.
 	CheckBinary func(path string) []string
@@ -67,8 +71,11 @@ type Account struct {
 	GIDs []int // primary and supplementary groups
 }
 
-func lookupServiceAccount() (*Account, error) {
-	u, err := user.Lookup(setup.ServiceUser)
+// lookupServiceAccount resolves the gh-sks account and its groups through
+// the system's account services (getent and id), as sshd does, so group
+// memberships from LDAP or SSSD count even in release (non-cgo) builds.
+func lookupServiceAccount(ctx context.Context) (*Account, error) {
+	u, err := check.LookupUser(ctx, setup.ServiceUser)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +84,8 @@ func lookupServiceAccount() (*Account, error) {
 		return nil, fmt.Errorf("non-numeric uid %q", u.Uid)
 	}
 	a := &Account{Name: setup.ServiceUser, UID: uid}
-	ids, _ := u.GroupIds()
+	// When only the local group file could be checked, use what it lists.
+	ids, _ := check.GroupIDs(ctx, u)
 	for _, s := range append([]string{u.Gid}, ids...) {
 		if g, err := strconv.Atoi(s); err == nil && !slices.Contains(a.GIDs, g) {
 			a.GIDs = append(a.GIDs, g)
@@ -140,17 +148,17 @@ func Check(ctx context.Context, opts Options) *Report {
 	if opts.RunOutput == nil {
 		opts.RunOutput = runOutput
 	}
-	if opts.UserExists == nil {
-		opts.UserExists = func(name string) bool {
-			_, err := user.Lookup(name)
-			return err == nil
+	if opts.LookupUser == nil {
+		opts.LookupUser = func(name string) error {
+			_, err := check.LookupUser(ctx, name)
+			return err
 		}
 	}
 	if opts.Uptime == nil {
 		opts.Uptime = monotonicNow
 	}
 	if opts.ServiceAccount == nil {
-		opts.ServiceAccount = lookupServiceAccount
+		opts.ServiceAccount = func() (*Account, error) { return lookupServiceAccount(ctx) }
 	}
 	if opts.CheckBinary == nil {
 		opts.CheckBinary = func(path string) []string {
@@ -292,8 +300,12 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 
 		if !checkedUser[m.LinuxUser] {
 			checkedUser[m.LinuxUser] = true
-			if !opts.UserExists(m.LinuxUser) {
+			var unknown user.UnknownUserError
+			switch err := opts.LookupUser(m.LinuxUser); {
+			case errors.As(err, &unknown):
 				r.problem("Linux user %s does not exist on this system", m.LinuxUser)
+			case err != nil:
+				r.unchecked("Could not look up Linux user %s: %v", m.LinuxUser, err)
 			}
 		}
 

@@ -46,6 +46,43 @@ func (acct *Account) allows(fi os.FileInfo, perm os.FileMode) bool {
 	}
 }
 
+// grantHint returns a command that gives acct perm on path. chmod o+x is
+// no help when acct owns path or is in its group, since the kernel then
+// checks only the owner or group bits, so the class acct actually falls in
+// is named.
+func (acct *Account) grantHint(path string, perm os.FileMode) string {
+	letter := "x"
+	if perm == permRead {
+		letter = "r"
+	}
+	class := "o"
+	if fi, err := os.Stat(path); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			switch {
+			case int(st.Uid) == acct.UID:
+				class = "u"
+			case slices.Contains(acct.GIDs, int(st.Gid)):
+				class = "g"
+			}
+		}
+	}
+	return fmt.Sprintf("sudo chmod %s+%s %s", class, letter, path)
+}
+
+// dirHint is grantHint, except for the directories 'gh-sks install' owns
+// and resets to 0755: for those, reinstalling is the fix.
+func (acct *Account) dirHint(p setup.Paths, dir string, perm os.FileMode) string {
+	for _, managed := range []string{p.StateDir, p.CacheDir} {
+		if managed == "" {
+			continue
+		}
+		if real, err := filepath.EvalSymlinks(managed); err == nil && real == dir {
+			return "sudo gh-sks install"
+		}
+	}
+	return acct.grantHint(dir, perm)
+}
+
 // reach resolves path the way the kernel does when acct opens it: component
 // by component, following symlinks, and requiring search permission on every
 // directory it passes through, including those only reached via a symlink
@@ -110,7 +147,7 @@ func binaryAccessIssues(path string, acct *Account) []string {
 	case !ok:
 		return nil // reported by CheckBinaryPermissions
 	case blocked != "":
-		return []string{fmt.Sprintf("%s cannot traverse %s, so sshd cannot run %s as AuthorizedKeysCommandUser; run 'sudo chmod o+x %s'", acct.Name, blocked, path, blocked)}
+		return []string{fmt.Sprintf("%s cannot traverse %s, so sshd cannot run %s as AuthorizedKeysCommandUser; run '%s'", acct.Name, blocked, path, acct.grantHint(blocked, permSearch))}
 	}
 	fi, err := os.Stat(final)
 	if err != nil {
@@ -148,13 +185,13 @@ func (r *Report) checkCacheAccess(opts Options) {
 		}
 	}
 	if blocked != "" {
-		r.problem("%s cannot traverse %s, so 'gh-sks keys' cannot read any cached keys and gh-sks logins fail; run 'sudo gh-sks install'", acct.Name, blocked)
+		r.problem("%s cannot traverse %s, so 'gh-sks keys' cannot read any cached keys and gh-sks logins fail; run '%s'", acct.Name, blocked, acct.dirHint(opts.Paths, blocked, permSearch))
 		return
 	}
 	// keycache opens the directory itself (O_RDONLY|O_DIRECTORY) before
 	// reading an entry, so the account needs read as well as search on it.
 	if fi, err := os.Stat(final); err == nil && !acct.allows(fi, permRead) {
-		r.problem("%s cannot read the cache directory %s (mode %04o), so 'gh-sks keys' and gh-sks logins fail; run 'sudo gh-sks install'", acct.Name, final, fi.Mode().Perm())
+		r.problem("%s cannot read the cache directory %s (mode %04o), so 'gh-sks keys' and gh-sks logins fail; run '%s'", acct.Name, final, fi.Mode().Perm(), acct.dirHint(opts.Paths, final, permRead))
 		return
 	}
 	users, err := keycache.Cache{Dir: dir, UID: -1, GID: -1}.Users()
