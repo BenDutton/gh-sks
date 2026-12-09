@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/BenDutton/gh-sks/internal/colour"
 )
 
 // consoleHandler formats slog records for human reading in terminals and
@@ -20,17 +22,23 @@ type consoleHandler struct {
 	w       io.Writer
 	level   slog.Leveler
 	journal bool
+	colour  colour.Palette
 	attrs   []slog.Attr
 	groups  []string
 }
 
 func newLogger(w io.Writer) *slog.Logger {
-	return slog.New(&consoleHandler{
+	h := &consoleHandler{
 		mu:      &sync.Mutex{},
 		w:       w,
 		level:   slog.LevelInfo,
 		journal: os.Getenv("JOURNAL_STREAM") != "",
-	})
+	}
+	// journalctl colours by priority itself.
+	if !h.journal {
+		h.colour = colour.For(w)
+	}
+	return slog.New(h)
 }
 
 func (h *consoleHandler) Enabled(_ context.Context, level slog.Level) bool {
@@ -42,7 +50,7 @@ func (h *consoleHandler) Handle(_ context.Context, r slog.Record) error {
 	if h.journal {
 		b.WriteString(journalPrefix(r.Level))
 	}
-	b.WriteString(levelLabel(r.Level))
+	b.WriteString(h.colour.Paint(levelStyle(r.Level), levelLabel(r.Level)))
 	b.WriteString("  ")
 	b.WriteString(r.Message)
 
@@ -73,7 +81,7 @@ func (h *consoleHandler) Handle(_ context.Context, r slog.Record) error {
 
 	if len(fields) > 0 {
 		b.WriteString("  ")
-		b.WriteString(strings.Join(fields, " "))
+		b.WriteString(h.colour.Dim(strings.Join(fields, " ")))
 	}
 	if errVal != "" {
 		b.WriteString(": ")
@@ -112,6 +120,19 @@ func levelLabel(l slog.Level) string {
 		return "INFO "
 	default:
 		return "DEBUG"
+	}
+}
+
+func levelStyle(l slog.Level) colour.Style {
+	switch {
+	case l >= slog.LevelError:
+		return colour.Red
+	case l >= slog.LevelWarn:
+		return colour.Yellow
+	case l >= slog.LevelInfo:
+		return colour.Cyan
+	default:
+		return colour.Dim
 	}
 }
 

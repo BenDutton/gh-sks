@@ -16,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/BenDutton/gh-sks/internal/colour"
 	"github.com/BenDutton/gh-sks/internal/config"
 )
 
@@ -48,6 +49,16 @@ type Problem struct {
 // Linux username, are escaped so they can't rewrite a terminal.
 func (p Problem) Format(name string) string {
 	return escape(fmt.Sprintf("%s:%d: %s: %s", name, p.Line, p.Severity, p.Message))
+}
+
+// FormatColour is Format with the severity coloured by c: red for errors,
+// yellow for warnings.
+func (p Problem) FormatColour(name string, c colour.Palette) string {
+	sev := c.Yellow(p.Severity.String())
+	if p.Severity == Error {
+		sev = c.Red(p.Severity.String())
+	}
+	return escape(fmt.Sprintf("%s:%d: ", name, p.Line)) + sev + escape(": "+p.Message)
 }
 
 func escape(s string) string {
