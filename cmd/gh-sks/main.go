@@ -323,8 +323,17 @@ func (a *app) add(ctx context.Context, args []string) error {
 	var res config.AddResult
 	err = a.withCacheLock(ctx, func() error {
 		var err error
-		res, err = addFn(a.paths.ConfigFile, m)
-		return err
+		if res, err = addFn(a.paths.ConfigFile, m); err != nil || !repin {
+			return err
+		}
+		// An explicit repin overrides any recent rejection, even when the
+		// pin value is unchanged: have the next sync check again.
+		if err := a.asCacheOwner(func() error {
+			return keysync.ForgetIDCheck(a.idStatePath(), m.GitHubUser, a.cache().UID, a.cache().GID)
+		}); err != nil {
+			a.log.Warn("Could not clear the stored GitHub user ID check; the next sync may reuse it for up to an hour", "err", err)
+		}
+		return nil
 	})
 	var pce *config.PinChangedError
 	if errors.As(err, &pce) {
@@ -687,22 +696,33 @@ func (a *app) withCacheLock(ctx context.Context, fn func() error) error {
 	defer cancel()
 	c := a.cache()
 	var unlock func()
-	take := func() error {
+	err := a.asCacheOwner(func() error {
 		var err error
 		unlock, err = keysync.LockCache(ctx, a.paths.CacheLock, c.UID, c.GID)
 		return err
-	}
-	var err error
-	if c.UID >= 0 && c.GID >= 0 {
-		err = asUser(c.UID, c.GID, take)
-	} else {
-		err = take()
-	}
+	})
 	if err != nil {
 		return fmt.Errorf("waiting for a running sync to finish: %w", err)
 	}
 	defer unlock()
 	return fn()
+}
+
+// asCacheOwner runs fn with the credentials of the account that owns the
+// service-writable state tree, so root never follows links planted there.
+func (a *app) asCacheOwner(fn func() error) error {
+	if c := a.cache(); c.UID >= 0 && c.GID >= 0 {
+		return asUser(c.UID, c.GID, fn)
+	}
+	return fn()
+}
+
+// idStatePath is where sync stores GitHub user ID checks.
+func (a *app) idStatePath() string {
+	if a.paths.StateDir == "" {
+		return ""
+	}
+	return filepath.Join(a.paths.StateDir, "github_ids.json")
 }
 
 func (a *app) cache() keycache.Cache {
@@ -758,7 +778,7 @@ func (a *app) sync(ctx context.Context, args []string) error {
 		StatePath:     a.paths.StateFile,
 		Fetcher:       client,
 		IDChecker:     client,
-		IDStatePath:   filepath.Join(a.paths.StateDir, "github_ids.json"),
+		IDStatePath:   a.idStatePath(),
 		Logger:        a.log,
 		Out:           a.stdout,
 	})

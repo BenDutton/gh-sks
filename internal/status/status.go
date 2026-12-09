@@ -404,7 +404,12 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			// write, a hand-edited cache, or a mapping added since); more
 			// means keys GitHub no longer lists, such as a removed key,
 			// still authorize logins.
-			switch {
+			switch why := st.WithheldReason(m.LinuxUser, m.GitHubUser); {
+			case why != "":
+				// The keys were fetched but not accepted: another sync
+				// alone does not fix that.
+				ms.Status = "keys withheld"
+				r.problem("%s: the last sync did not accept the %d key(s) GitHub lists because %s; %d cached key(s) in use (see 'journalctl -u gh-sks')", label, u.Keys, why, max(ms.CachedKeys, 0))
 			case !consistent:
 			case ms.CachedKeys == 0:
 				ms.Status = "missing keys"

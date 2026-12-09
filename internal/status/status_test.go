@@ -1133,3 +1133,24 @@ func TestMalformedCachedKey(t *testing.T) {
 		}
 	}
 }
+
+func TestWithheldKeysExplained(t *testing.T) {
+	// Sync fetched octocat's key but did not accept it for alice, because
+	// the username now belongs to another account. Status must say so,
+	// not suggest another sync.
+	f := newFixture(t, "alice octocat id=1\n")
+	st := synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)})
+	st.SetWithheld("alice", "octocat", "the GitHub username now belongs to account 2, but the mapping is pinned to 1")
+	f.state(t, st)
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: the last sync did not accept the 1 key(s) GitHub lists because the GitHub username now belongs to account 2")
+	if m := findMapping(t, r, "octocat"); m.Status != "keys withheld" {
+		t.Errorf("status = %q, want keys withheld", m.Status)
+	}
+	for _, p := range r.Problems {
+		if strings.Contains(p, "run 'sudo gh-sks sync'") {
+			t.Errorf("problem suggests a sync: %q", p)
+		}
+	}
+}

@@ -51,6 +51,10 @@ type State struct {
 	LastRun           *Run             `json:"last_run,omitempty"`
 	LastSuccessfulRun *time.Time       `json:"last_successful_run,omitempty"`
 	Users             map[string]*User `json:"github_users"`
+	// Withheld maps "<linux_user> <github_user>" to why the last sync did
+	// not accept the keys it fetched for that mapping, such as a pinned
+	// GitHub account that no longer holds the username.
+	Withheld map[string]string `json:"withheld,omitempty"`
 }
 
 const currentVersion = 1
@@ -124,6 +128,23 @@ func (st *State) Record(githubUser string, now time.Time, result Result, keys in
 		u.Error = fetchErr.Error()
 	}
 	st.Users[githubUser] = u
+}
+
+// SetWithheld records why the keys fetched for a mapping were not accepted.
+func (st *State) SetWithheld(linuxUser, githubUser, reason string) {
+	if st.Withheld == nil {
+		st.Withheld = map[string]string{}
+	}
+	st.Withheld[linuxUser+" "+githubUser] = reason
+}
+
+// WithheldReason returns why the last sync did not accept the keys fetched
+// for a mapping, or "" if it accepted them.
+func (st *State) WithheldReason(linuxUser, githubUser string) string {
+	if st == nil {
+		return ""
+	}
+	return st.Withheld[linuxUser+" "+githubUser]
 }
 
 // Retain drops users that are not in keep, so removed mappings do not linger.

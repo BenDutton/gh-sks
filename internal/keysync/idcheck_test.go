@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/BenDutton/gh-sks/internal/github"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
 
 // fakeIDs answers GitHub API lookups. Values are an int64 account ID or an
@@ -832,5 +833,56 @@ func TestRunRenameHintWhenNewNameMappingExpired(t *testing.T) {
 	_ = Run(context.Background(), opts)
 	if !strings.Contains(logs.String(), "expired or pinned to another account") || strings.Contains(logs.String(), "remove the old mapping") {
 		t.Errorf("want a review hint:\n%s", logs)
+	}
+}
+
+func TestRunRepinnedMidSyncWith404IsNotAMismatch(t *testing.T) {
+	// Re-pinned 1 -> 2 during the sync while the keys endpoint says 404 and
+	// the lookup (for the old pin) found account 1. That old result must not
+	// be reported as account 1 holding a name pinned to 2.
+	opts, logs := pinnedSetup(t, "alice octocat id=1\n")
+	opts.CacheLockPath = filepath.Join(filepath.Dir(opts.ConfigPath), "cache.lock")
+	opts.Fetcher = configChangingFetcher{fakeFetcher{}, func() {
+		if err := os.WriteFile(opts.ConfigPath, []byte("alice octocat id=2\n"), 0o644); err != nil {
+			t.Error(err)
+		}
+	}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(1)}}
+	_ = Run(context.Background(), opts)
+	if strings.Contains(logs.String(), "different account") {
+		t.Errorf("old pin's check reported as a mismatch:\n%s", logs)
+	}
+}
+
+func TestRunRecordsWithheldKeys(t *testing.T) {
+	opts, _ := pinnedSetup(t, "alice octocat id=1\nbob defunkt\n")
+	opts.StatePath = filepath.Join(filepath.Dir(opts.ConfigPath), "state.json")
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 NEW"}, "defunkt": []string{"ssh-rsa D"}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(2)}}
+	_ = Run(context.Background(), opts)
+	st, err := syncstate.Load(opts.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why := st.WithheldReason("alice", "octocat"); !strings.Contains(why, "belongs to account 2") {
+		t.Errorf("alice withheld = %q", why)
+	}
+	if why := st.WithheldReason("bob", "defunkt"); why != "" {
+		t.Errorf("bob withheld = %q, want none", why)
+	}
+}
+
+func TestForgetIDCheck(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ids.json")
+	state := map[string]idRecord{"octocat": {ID: 2, Checked: time.Now(), Pins: []int64{1}}, "other": {ID: 3, Checked: time.Now()}}
+	if err := saveIDState(path, state, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ForgetIDCheck(path, "octocat", -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	got := loadIDState(path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, ok := got["octocat"]; ok || len(got) != 1 {
+		t.Errorf("state = %v, want only other", got)
 	}
 }

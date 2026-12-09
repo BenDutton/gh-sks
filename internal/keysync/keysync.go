@@ -306,8 +306,10 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 		activePair[pair{m.LinuxUser, m.GitHubUser}] = true
 	}
 
-	// Combine each mapping's key fetch with its ID check.
+	// Combine each mapping's key fetch with its ID check. withheld says
+	// why fetched keys were not accepted, for 'gh-sks status'.
 	effective := make(map[pair]fetchResult, len(active))
+	withheld := map[pair]string{}
 	for _, m := range active {
 		p := pair{m.LinuxUser, m.GitHubUser}
 		r := results[m.GitHubUser]
@@ -322,11 +324,14 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 			ml.Error("Mapping is listed with conflicting GitHub user IDs; not syncing its keys. To pin it to the account that holds the name now, run the fix",
 				"fix", repin)
 			errs = append(errs, fmt.Errorf("%s %s: conflicting github user ids", m.LinuxUser, m.GitHubUser))
+			withheld[p] = "the mapping is pinned to conflicting GitHub user IDs"
 			r = fetchResult{err: errIDMismatch}
-		case checked && fetchPin[p] != id && !errors.Is(r.err, github.ErrNotFound):
+		case checked && fetchPin[p] != id:
 			// Re-pinned while keys were being fetched: the fetch and check
 			// were for the old pin, so they neither confirm nor refute the
-			// new one. The next sync checks it.
+			// new one. The next sync checks it. A failed fetch (a 404
+			// included) is left as it is and handled below.
+			withheld[p] = "the pin changed during the sync; the next sync checks it"
 			if r.err == nil {
 				err := errors.New("pin changed during sync; the next sync checks it")
 				errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
@@ -340,6 +345,7 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 			ml.Error("GitHub username now belongs to a different account; not syncing its keys. If the new account should have access, run the fix",
 				"pinned_id", id, "current_id", st.rec.ID, "fix", repin)
 			errs = append(errs, fmt.Errorf("%s %s: github username belongs to id %d, pinned to %d", m.LinuxUser, m.GitHubUser, st.rec.ID, id))
+			withheld[p] = fmt.Sprintf("the GitHub username now belongs to account %d, but the mapping is pinned to %d", st.rec.ID, id)
 			r = fetchResult{err: errIDMismatch}
 		case errors.Is(r.err, github.ErrNotFound):
 			// GitHub confirmed the name is gone; nothing to keep.
@@ -351,10 +357,12 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 			// Pinned after this run checked IDs; the next sync checks it.
 			err := errors.New("github user id not checked yet; the next sync checks it")
 			errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
+			withheld[p] = "the GitHub user ID was not checked yet; the next sync checks it"
 			r = fetchResult{err: err, only: r.keys}
 		case st.err != nil:
 			// Accept nothing new, but never restore a key the account
 			// itself has removed.
+			withheld[p] = "the GitHub user ID check failed: " + st.err.Error()
 			r = fetchResult{err: fmt.Errorf("checking user id: %w", st.err), only: r.keys}
 		}
 		if id > 0 {
@@ -386,6 +394,16 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 			}
 		}
 		effective[p] = r
+	}
+	if rec != nil {
+		// Only keys GitHub actually listed can be withheld; a failed
+		// fetch is already reported as such.
+		rec.st.Withheld = nil
+		for p, why := range withheld {
+			if r := results[p.gh]; r.err == nil && len(r.keys) > 0 {
+				rec.st.SetWithheld(p.linux, p.gh, why)
+			}
+		}
 	}
 
 	var updated, unchanged, removed, failed int
@@ -570,6 +588,19 @@ func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]con
 		}
 	}
 	return active, expiry, pinID
+}
+
+// ForgetIDCheck drops the stored ID check of githubUser, so the next sync
+// checks it again instead of reusing a recent result. 'add --repin' uses it:
+// a rejection recorded before the repin must not outlive it, even when the
+// pin value itself did not change.
+func ForgetIDCheck(path, githubUser string, uid, gid int) error {
+	state := loadIDState(path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, ok := state[githubUser]; !ok {
+		return nil
+	}
+	delete(state, githubUser)
+	return saveIDState(path, state, uid, gid)
 }
 
 // LockCache takes the cache lock that sync holds while it re-reads the

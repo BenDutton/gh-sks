@@ -260,3 +260,22 @@ func TestPinWaitsForCacheLock(t *testing.T) {
 		t.Errorf("config = %q", b)
 	}
 }
+
+func TestAddRepinClearsStoredCheck(t *testing.T) {
+	// A recent check rejected account 1; the admin confirms account 1 with
+	// --repin, which leaves the pin value unchanged. The stored rejection
+	// must not be reused by the next sync.
+	a, path, _ := pinApp(t, "root octocat id=1\n", fakeLookup{"octocat": int64(1)})
+	a.paths.StateDir = filepath.Dir(path)
+	ids := filepath.Join(a.paths.StateDir, "github_ids.json")
+	if err := os.WriteFile(ids, []byte(`{"users":{"octocat":{"id":2,"checked":"2999-01-01T00:00:00Z","pins":[1]},"other":{"id":3,"checked":"2999-01-01T00:00:00Z"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.add(context.Background(), []string{"--repin", "root", "octocat"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(ids)
+	if strings.Contains(string(b), `"octocat"`) || !strings.Contains(string(b), `"other"`) {
+		t.Errorf("state = %s, want octocat's check dropped", b)
+	}
+}
