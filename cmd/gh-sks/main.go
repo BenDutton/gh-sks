@@ -30,6 +30,8 @@ import (
 	"github.com/BenDutton/gh-sks/internal/keysync"
 	"github.com/BenDutton/gh-sks/internal/selfupdate"
 	"github.com/BenDutton/gh-sks/internal/setup"
+	"github.com/BenDutton/gh-sks/internal/status"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -52,6 +54,7 @@ Commands:
                                       Validate a mapping file without applying it
   sync [--dry-run]                    Refresh cached keys from GitHub now
   keys <linux_user>                   Print cached keys (used by sshd)
+  status                              Show sync, cached key, timer and sshd health
   who <fingerprint>                   Show who owns a SHA256 key fingerprint
   logins [--since <time>]             Show recent SSH logins with their GitHub users
   install                             Install or repair the system integration
@@ -121,6 +124,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = a.sync(ctx, rest)
 	case "keys":
 		err = a.keys(rest)
+	case "status":
+		err = a.status(ctx, rest)
 	case "who":
 		err = a.who(ctx, rest)
 	case "logins":
@@ -154,7 +159,7 @@ func exitCode(a *app, err error) int {
 	case errors.As(err, &ue):
 		fmt.Fprintf(a.stderr, "gh-sks: %v\n", err)
 		return 2
-	case errors.Is(err, errNoMatch):
+	case errors.Is(err, errUnhealthy), errors.Is(err, errNoMatch):
 		return 1
 	case errors.Is(err, keysync.ErrLocked):
 		a.log.Warn(err.Error())
@@ -367,6 +372,13 @@ func (a *app) list(args []string) error {
 	settings := loadSettings(a.paths.SettingsFile)
 	cache := keycache.Cache{Dir: a.paths.CacheDir, UID: -1, GID: -1}
 	synced := map[string]map[string]time.Time{} // linux user -> github user -> oldest sync
+	// The sync state records each GitHub user's last successful fetch even
+	// when nothing is cached for it (no keys on GitHub, or the keys were
+	// removed), so LAST SYNC is shown then too. It is optional.
+	var state *syncstate.State
+	if a.paths.StateFile != "" {
+		state, _ = syncstate.Load(a.paths.StateFile)
+	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	now := a.now()
 	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES\tMAX STALE\tLAST SYNC")
@@ -394,6 +406,8 @@ func (a *app) list(args []string) error {
 			lastText = config.FormatExpiry(last) + " (max_stale cutoff " + config.FormatExpiry(last.Add(limit.Duration())) + ")"
 		case known:
 			lastText = config.FormatExpiry(last)
+		case state != nil && state.Users[m.GitHubUser] != nil && state.Users[m.GitHubUser].LastSuccess != nil:
+			lastText = config.FormatExpiry(*state.Users[m.GitHubUser].LastSuccess) + " (no keys cached)"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp, limitText, lastText)
 	}
@@ -404,23 +418,11 @@ func (a *app) list(args []string) error {
 // linuxUser, the oldest time those keys were synced. A zero time means the
 // keys predate sync tracking. Unreadable caches yield no entries.
 func cachedSyncTimes(c keycache.Cache, linuxUser string) map[string]time.Time {
-	out := map[string]time.Time{}
 	data, err := c.Read(linuxUser)
 	if err != nil {
-		return out
+		return map[string]time.Time{}
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		e, ok, err := keycache.ParseLine(line)
-		if !ok || err != nil {
-			continue
-		}
-		cur, seen := out[e.GitHubUser]
-		switch {
-		case !seen, e.Synced.IsZero(), !cur.IsZero() && e.Synced.Before(cur):
-			out[e.GitHubUser] = e.Synced
-		}
-	}
-	return out
+	return keycache.SyncTimes(data)
 }
 
 const checkUsage = usageError("usage: gh-sks check [--strict] [--quiet] [--no-local] [<file>|-]")
@@ -584,6 +586,7 @@ func (a *app) sync(ctx context.Context, args []string) error {
 		CacheLockPath: a.paths.CacheLock,
 		HistoryPath:   a.paths.HistoryFile,
 		DryRun:        *dryRun,
+		StatePath:     a.paths.StateFile,
 		Fetcher:       github.New("gh-sks/" + version),
 		Logger:        a.log,
 		Out:           a.stdout,
@@ -677,6 +680,26 @@ func loadSettings(path string) config.Settings {
 		return config.Settings{}
 	}
 	return s
+}
+
+// errUnhealthy makes 'gh-sks status' exit non-zero after printing problems,
+// so it can be used from monitoring scripts.
+var errUnhealthy = errors.New("problems found")
+
+// status reports local health. It reads only local state so it works when
+// GitHub is unreachable; checks that need root are reported as not checked.
+func (a *app) status(ctx context.Context, args []string) error {
+	if err := noArgs("status", args); err != nil {
+		return err
+	}
+	r := status.Check(ctx, status.Options{Paths: a.paths, IsRoot: os.Geteuid() == 0})
+	if err := r.Write(a.stdout); err != nil {
+		return err
+	}
+	if !r.Healthy() {
+		return errUnhealthy
+	}
+	return nil
 }
 
 func selfPath() (string, error) {

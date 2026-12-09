@@ -40,17 +40,19 @@ gh-sks check [<file>|-]                         # validate a mapping file
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
 gh-sks keys <linux_user>                        # show cached keys for a user
+sudo gh-sks status                              # show sync, cached key, timer and sshd health
 gh-sks who <fingerprint>                        # show who owns a key fingerprint
 sudo gh-sks logins [--since <time>]             # show recent logins and their GitHub users
 sudo gh-sks update                              # update to the latest release
 sudo gh-sks uninstall                           # remove gh-sks, timer, sshd config, and cache
 ```
 
-To check sync logs or timer status:
+To check health at a glance, run `sudo gh-sks status`. It reports when each mapping's keys were last fetched successfully and its effective `max_stale`, mappings with missing keys or failed or stale syncs, cached keys past their `max_stale` cutoff (or past half of it, with the cutoff time), whether `gh-sks.timer` is enabled and running, and whether `sshd` is effectively using gh-sks. It only reads local state, so it works while GitHub is unreachable. It exits with status 1 when it finds a problem, so you can use it in monitoring. Without `sudo`, the effective `sshd` check is skipped and listed as not checked.
+
+For full sync logs:
 
 ```bash
 journalctl -u gh-sks
-systemctl status gh-sks.timer
 ```
 
 You can also edit `/etc/gh-sks/github_authorized_users` directly, using one `<linux_user> <github_user>` pair per line (`#` comments and blank lines are ignored):
@@ -141,7 +143,7 @@ If sync keeps failing (GitHub unreachable, DNS or proxy broken, timer disabled),
 - **Values:** a whole number of days followed by hours, minutes or seconds, e.g. `7d`, `1d12h`, `36h` or `90m`; or `off` to disable the check at that level. `gh-sks add` rejects invalid values. During sync, a mapping line with an invalid value is skipped with a warning (like any malformed line), and an invalid global value is ignored with a warning in favor of the 7d default. The minimum is `1m`. Keep the limit well above the sync interval (15 minutes); `add` warns about values under an hour.
 - **When it applies:** `gh-sks keys` checks each key's last sync time against the server clock on every login, and reads the settings directly, so the cutoff doesn't depend on sync running and a changed limit takes effect at the next login. Keys for a pair that the mapping file no longer grants are not served at all, so removing a mapping can't bring its keys back under a looser global limit. If the mapping file can't be read at login, keys are judged by the global limit alone; if the settings file can't be read, by the 7d default.
 - **Per GitHub user:** sync records when it last fetched each GitHub user's keys (a `synced=` field on each cached line). A sync that fetches some users and fails on others only refreshes the ones it fetched.
-- **Visibility:** sync logs an error for every failed fetch, a warning once a mapping's cached keys pass half their `max_stale` (with the cutoff time), and an error once the cutoff passes. It keeps those keys in the cache with their sync time, and logins refuse them; raising the limit or the next successful sync puts them back in use, and editing `max_stale` by hand can never race a sync into deleting them. `gh-sks list` shows each mapping's effective `max_stale`, last successful sync, and when its keys stop being served. A mapping whose keys are past the cutoff shows as `(stale, not served)`. The sync time is stored on the cached keys, so `list` shows `-` for a user with no keys on GitHub.
+- **Visibility:** sync logs an error for every failed fetch, a warning once a mapping's cached keys pass half their `max_stale` (with the cutoff time), and an error once the cutoff passes. It keeps those keys in the cache with their sync time, and logins refuse them; raising the limit or the next successful sync puts them back in use, and editing `max_stale` by hand can never race a sync into deleting them. `gh-sks list` shows each mapping's effective `max_stale`, last successful sync, and when its keys stop being served. A mapping whose keys are past the cutoff shows as `(stale, not served)`. For a mapping with no cached keys (none on GitHub, or removed), `list` takes its last successful fetch from `/var/lib/gh-sks/status.json` and marks it `(no keys cached)`; `sudo gh-sks status` adds the same cutoffs to its health report.
 - **Fallback:** keys in `~/.ssh/authorized_keys` are not managed by gh-sks and keep working, so keep an emergency key there on servers where losing gh-sks access would lock you out.
 
 **Upgrading:** this check is on by default, so a server whose sync has been broken for 7 days will stop accepting gh-sks keys after upgrading. Check `journalctl -u gh-sks` before upgrading, or set `max_stale = off` in `/etc/gh-sks/gh-sks.conf` to keep the old behavior. Keys cached by an older version have no sync time: they keep working until the first sync after the upgrade, which either refreshes them or, if GitHub can't be reached, starts their clock at that moment.

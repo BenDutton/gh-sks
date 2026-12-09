@@ -138,6 +138,25 @@ func Active(data []byte, now time.Time, policy Policy) []byte {
 	return out
 }
 
+// SyncTimes returns, for each GitHub user with keys in data, the oldest time
+// those keys were synced: the one 'gh-sks keys' judges them by. A zero time
+// means some of them predate sync tracking (never stale).
+func SyncTimes(data []byte) map[string]time.Time {
+	out := map[string]time.Time{}
+	for _, line := range strings.Split(string(data), "\n") {
+		e, ok, err := ParseLine(line)
+		if !ok || err != nil {
+			continue
+		}
+		cur, seen := out[e.GitHubUser]
+		switch {
+		case !seen, e.Synced.IsZero(), !cur.IsZero() && e.Synced.Before(cur):
+			out[e.GitHubUser] = e.Synced
+		}
+	}
+	return out
+}
+
 // Cache is a directory with one file per Linux user.
 type Cache struct {
 	Dir string

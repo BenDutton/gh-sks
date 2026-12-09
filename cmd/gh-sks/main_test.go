@@ -18,6 +18,7 @@ import (
 
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/setup"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
 
 func TestRunUsageAndVersion(t *testing.T) {
@@ -108,6 +109,13 @@ func TestConsoleHandler(t *testing.T) {
 	wantJ := "<4>WARN   Check config  path=/etc/ssh/sshd_config\n"
 	if buf.String() != wantJ {
 		t.Errorf("journal got:\n%q\nwant:\n%q", buf.String(), wantJ)
+	}
+}
+
+func TestStatusRejectsArguments(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run(context.Background(), []string{"status", "extra"}, &out, &errBuf); code != 2 {
+		t.Errorf("status extra exit = %d, want 2", code)
 	}
 }
 
@@ -337,6 +345,38 @@ func TestListShowsMaxStale(t *testing.T) {
 		if !strings.Contains(lines[i], want) {
 			t.Errorf("list line %d = %q, want it to contain %q", i, lines[i], want)
 		}
+	}
+}
+
+// With no keys cached for a mapping (none on GitHub, or removed), list takes
+// LAST SYNC from the sync state that 'gh-sks status' reads.
+func TestListFallsBackToSyncState(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	cacheDir := filepath.Join(dir, "keys")
+	stateFile := filepath.Join(dir, "status.json")
+	if err := os.WriteFile(cfg, []byte("alice nokeys\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	last := time.Date(2025, 6, 30, 14, 0, 0, 0, time.UTC)
+	st := &syncstate.State{Users: map[string]*syncstate.User{"nokeys": {Result: syncstate.ResultNoKeys, LastAttempt: last, LastSuccess: &last}}}
+	if err := syncstate.Save(stateFile, st, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, CacheDir: cacheDir, StateFile: stateFile},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC) },
+	}
+	if err := a.list(nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := "2025-06-30T14:00:00Z (no keys cached)"; !strings.Contains(out.String(), want) {
+		t.Errorf("list = %q, want it to contain %q", out.String(), want)
 	}
 }
 
