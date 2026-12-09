@@ -322,9 +322,19 @@ func (a *app) add(ctx context.Context, args []string) error {
 	}
 	var res config.AddResult
 	err = a.withCacheLock(ctx, func() error {
+		prev := a.currentPin(m)
 		var err error
 		if res, err = addFn(a.paths.ConfigFile, m); err != nil || !repin {
 			return err
+		}
+		if prev != 0 && prev != m.ID && a.paths.CacheDir != "" {
+			// The pin moved to another account: the previous account's
+			// cached keys, tagged or accepted before pinning, must stop
+			// working now, not only after the next successful sync.
+			if err := a.asCacheOwner(func() error { return keysync.RevokeOtherAccounts(a.cache(), m) }); err != nil {
+				return fmt.Errorf("repinned %s, but revoking the previous account's cached keys failed: %w; run 'sudo gh-sks sync' or delete %s",
+					m, err, filepath.Join(a.paths.CacheDir, m.LinuxUser))
+			}
 		}
 		// An explicit repin overrides any recent rejection, even when the
 		// pin value is unchanged: have the next sync check again.
@@ -706,6 +716,21 @@ func (a *app) withCacheLock(ctx context.Context, fn func() error) error {
 	}
 	defer unlock()
 	return fn()
+}
+
+// currentPin returns the GitHub user ID m's pair is pinned to in the
+// config, or 0 if it is not pinned (or the config cannot be read).
+func (a *app) currentPin(m config.Mapping) int64 {
+	cfg, err := config.Load(a.paths.ConfigFile)
+	if err != nil {
+		return 0
+	}
+	for _, c := range cfg.Mappings {
+		if c.Equal(m) && c.Pinned() {
+			return c.ID
+		}
+	}
+	return 0
 }
 
 // asCacheOwner runs fn with the credentials of the account that owns the

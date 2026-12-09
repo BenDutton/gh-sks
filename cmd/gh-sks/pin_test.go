@@ -14,6 +14,7 @@ import (
 
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
+	"github.com/BenDutton/gh-sks/internal/keycache"
 	"github.com/BenDutton/gh-sks/internal/keysync"
 	"github.com/BenDutton/gh-sks/internal/setup"
 )
@@ -277,5 +278,32 @@ func TestAddRepinClearsStoredCheck(t *testing.T) {
 	b, _ := os.ReadFile(ids)
 	if strings.Contains(string(b), `"octocat"`) || !strings.Contains(string(b), `"other"`) {
 		t.Errorf("state = %s, want octocat's check dropped", b)
+	}
+}
+
+func TestAddRepinRevokesPreviousAccountKeys(t *testing.T) {
+	// The pair was pinned to account 1 but its cached key is still
+	// untagged (no successful sync since pinning). Repinning to account 2
+	// must revoke it now, not leave it to a sync that may keep failing.
+	a, path, _ := pinApp(t, "root octocat id=1\n", fakeLookup{"octocat": int64(2)})
+	a.paths.CacheDir = filepath.Join(filepath.Dir(path), "keys")
+	cache := keycache.Cache{Dir: a.paths.CacheDir, UID: -1, GID: -1}
+	if _, err := cache.Write("root", []string{
+		"ssh-ed25519 OLD github:octocat",
+		"ssh-ed25519 OLDTAGGED github:octocat id=1",
+		"ssh-ed25519 NEW github:octocat id=2",
+		"ssh-rsa OTHER github:defunkt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.add(context.Background(), []string{"--repin", "root", "octocat"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := cache.Read("root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(b), "ssh-ed25519 NEW github:octocat id=2\nssh-rsa OTHER github:defunkt\n"; got != want {
+		t.Errorf("cache = %q, want %q", got, want)
 	}
 }

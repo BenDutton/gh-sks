@@ -126,3 +126,39 @@ func revoke(c keycache.Cache, m config.Mapping) error {
 	_, err = c.Write(m.LinuxUser, keep)
 	return err
 }
+
+// RevokeOtherAccounts drops m.GitHubUser's cached keys for m.LinuxUser that
+// were not accepted for the account m is pinned to: keys tagged with
+// another ID and untagged keys accepted before the mapping was pinned. 'add
+// --repin' uses it when the pin moves to a different account, so the
+// previous account loses access even while later fetches fail. Keys already
+// accepted for m.ID stay.
+func RevokeOtherAccounts(c keycache.Cache, m config.Mapping) error {
+	data, err := c.Read(m.LinuxUser)
+	if errors.Is(err, keycache.ErrNotRegular) {
+		return c.Remove(m.LinuxUser)
+	}
+	if err != nil || data == nil {
+		return err
+	}
+	gh := strings.ToLower(m.GitHubUser)
+	var keep []string
+	changed := false
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		_, owner, id, _, ok, err := keycache.ParseLineID(line)
+		if err != nil || (ok && owner == gh && id != m.ID) {
+			changed = true
+			continue
+		}
+		keep = append(keep, line)
+	}
+	if !changed {
+		return nil
+	}
+	_, err = c.Write(m.LinuxUser, keep)
+	return err
+}
