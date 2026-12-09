@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,6 +33,10 @@ const ExpiresPrefix = "expires="
 // IDPrefix introduces the optional GitHub user ID field of a mapping line.
 const IDPrefix = "id="
 
+// FromPrefix introduces the optional source address restriction of a
+// mapping line.
+const FromPrefix = "from="
+
 // Mapping grants a GitHub user's public keys access to a Linux account.
 type Mapping struct {
 	LinuxUser  string
@@ -42,6 +47,9 @@ type Mapping struct {
 	// Expires, when non-zero, is the instant the grant stops authorizing
 	// logins. It is always stored in UTC with second precision.
 	Expires time.Time
+	// From, when non-empty, limits the grant to clients connecting from these
+	// addresses. It is a canonical address list as returned by ParseFrom.
+	From string
 }
 
 // String formats m as a mapping file line.
@@ -52,6 +60,9 @@ func (m Mapping) String() string {
 	}
 	if !m.Expires.IsZero() {
 		s += " " + ExpiresPrefix + FormatExpiry(m.Expires)
+	}
+	if m.From != "" {
+		s += " " + FromPrefix + m.From
 	}
 	return s
 }
@@ -107,10 +118,11 @@ func ParseID(s string) (int64, error) {
 }
 
 // AddCommand returns the "gh-sks add" command that grants githubUser access
-// to linuxUser with the given expiration, so suggested fixes never turn a
-// temporary grant into a permanent one. repin adds --repin, which lets the
+// to linuxUser with the given expiration and source address restriction, so
+// suggested fixes never turn a temporary or restricted grant into a
+// permanent or unrestricted one. repin adds --repin, which lets the
 // command move an existing pin to a different account.
-func AddCommand(linuxUser, githubUser string, expires time.Time, repin bool) string {
+func AddCommand(linuxUser, githubUser string, expires time.Time, from string, repin bool) string {
 	s := "sudo gh-sks add "
 	if repin {
 		s += "--repin "
@@ -119,7 +131,48 @@ func AddCommand(linuxUser, githubUser string, expires time.Time, repin bool) str
 	if !expires.IsZero() {
 		s += " --expires " + FormatExpiry(expires)
 	}
+	if from != "" {
+		s += " --from " + ShellQuote(from)
+	}
 	return s
+}
+
+// PairGrant returns the expiration and source address restriction that an
+// 'add' command must carry to keep the grants for m's pair among ms as they
+// are. 'add' writes one expiration and restriction to every line of a pair,
+// so ok is false when the lines have different restrictions: no single
+// command keeps them, and a suggested fix must not quietly widen one.
+func PairGrant(ms []Mapping, m Mapping) (expires time.Time, from string, ok bool) {
+	first := true
+	for _, o := range ms {
+		if !o.Equal(m) {
+			continue
+		}
+		if !first && o.From != from {
+			return time.Time{}, "", false
+		}
+		first = false
+		from = o.From
+	}
+	return EffectiveExpiry(ms, m), from, true
+}
+
+// KeepGrantCommand returns the 'gh-sks add' command that grants githubUser
+// to m's Linux user with the expiration and source address restriction of
+// m's pair among ms. ok is false, and the command empty, when the pair's
+// lines have different restrictions; see PairGrant.
+func KeepGrantCommand(ms []Mapping, m Mapping, githubUser string, repin bool) (cmd string, ok bool) {
+	exp, from, ok := PairGrant(ms, m)
+	if !ok {
+		return "", false
+	}
+	return AddCommand(m.LinuxUser, githubUser, exp, from, repin), true
+}
+
+// MixedFromFix is the fix to suggest instead of a command when
+// KeepGrantCommand finds no single one.
+func MixedFromFix(m Mapping) string {
+	return fmt.Sprintf("edit the mapping file by hand: the lines for %s %s have different from= values, which one 'gh-sks add' command cannot keep", m.LinuxUser, m.GitHubUser)
 }
 
 // ShellQuote quotes s as one POSIX shell word, so a suggested command can be
@@ -157,6 +210,97 @@ func (m Mapping) Pinned() bool { return m.ID != 0 }
 
 // FormatExpiry formats t as stored in the mapping file and key cache.
 func FormatExpiry(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+// MaxFromEntries caps a source address list so a mapping line stays far
+// below the line length the mapping file reader accepts (64 KiB).
+const MaxFromEntries = 256
+
+// ParseFrom parses a comma-separated list of IPv4/IPv6 addresses and CIDR
+// ranges, such as 10.8.0.0/16,203.0.113.7, and returns it in canonical form:
+// each entry normalized, single-address ranges (/32, /128) written as plain
+// addresses, duplicates removed and entries sorted, so equal restrictions
+// compare equal as strings.
+//
+// Validation is strict so the result is always accepted by OpenSSH's from=
+// key option and never depends on DNS: hostnames, wildcards, negation,
+// zones, IPv4-mapped IPv6 addresses and ranges with host bits set are
+// rejected.
+func ParseFrom(s string) (string, error) {
+	if s == "" {
+		return "", errors.New("empty source address list: want IPv4/IPv6 addresses or CIDR ranges such as 10.8.0.0/16,203.0.113.7")
+	}
+	entries := strings.Split(s, ",")
+	if len(entries) > MaxFromEntries {
+		return "", fmt.Errorf("too many source addresses (%d): at most %d are allowed; use wider CIDR ranges", len(entries), MaxFromEntries)
+	}
+	var prefixes []netip.Prefix
+	for _, entry := range entries {
+		p, err := parseFromEntry(entry)
+		if err != nil {
+			return "", err
+		}
+		if !slices.Contains(prefixes, p) {
+			prefixes = append(prefixes, p)
+		}
+	}
+	slices.SortFunc(prefixes, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	out := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		if p.IsSingleIP() {
+			out[i] = p.Addr().String()
+		} else {
+			out[i] = p.String()
+		}
+	}
+	return strings.Join(out, ","), nil
+}
+
+func parseFromEntry(entry string) (netip.Prefix, error) {
+	invalid := func(why string) error {
+		return fmt.Errorf("invalid source address %q: %s", entry, why)
+	}
+	switch {
+	case entry == "":
+		return netip.Prefix{}, invalid("empty entry in comma-separated list")
+	case strings.HasPrefix(entry, "!"):
+		return netip.Prefix{}, invalid("negation is not supported")
+	case strings.ContainsAny(entry, "*?"):
+		return netip.Prefix{}, invalid("wildcards are not supported; use a CIDR range")
+	case strings.Contains(entry, "%"):
+		return netip.Prefix{}, invalid("IPv6 zones are not supported")
+	}
+	var p netip.Prefix
+	if strings.Contains(entry, "/") {
+		var err error
+		if p, err = netip.ParsePrefix(entry); err != nil {
+			return netip.Prefix{}, invalid("want an IPv4/IPv6 CIDR range such as 10.8.0.0/16 or 2001:db8::/32")
+		}
+		if m := p.Masked(); m != p {
+			return netip.Prefix{}, invalid(fmt.Sprintf("host bits are set; did you mean %s?", m))
+		}
+	} else {
+		a, err := netip.ParseAddr(entry)
+		if err != nil {
+			return netip.Prefix{}, invalid("want an IPv4/IPv6 address or CIDR range; hostnames are not supported")
+		}
+		p = netip.PrefixFrom(a, a.BitLen())
+	}
+	if p.Addr().Is4In6() {
+		// A masked prefix with an IPv4-mapped address has at least 96 bits.
+		v4 := netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		hint := v4.String()
+		if v4.IsSingleIP() {
+			hint = v4.Addr().String()
+		}
+		return netip.Prefix{}, invalid(fmt.Sprintf("IPv4-mapped IPv6 addresses never match; use the IPv4 form %s", hint))
+	}
+	return p, nil
+}
 
 // Equal reports whether two mappings refer to the same pair. Linux usernames
 // are case-sensitive; GitHub usernames are not.
@@ -201,6 +345,10 @@ var Fields = []Field{
 	}},
 	{Key: "expires", Set: func(m *Mapping, v string) (err error) {
 		m.Expires, err = ParseExpiry(v)
+		return err
+	}},
+	{Key: "from", Set: func(m *Mapping, v string) (err error) {
+		m.From, err = ParseFrom(v)
 		return err
 	}},
 }
@@ -301,13 +449,13 @@ func Load(path string) (File, error) {
 type AddResult int
 
 const (
-	// Unchanged means an equivalent mapping with the same ID and expiration
-	// exists.
+	// Unchanged means an equivalent mapping with the same ID, expiration
+	// and source address restriction exists.
 	Unchanged AddResult = iota
 	// Added means a new mapping line was appended.
 	Added
-	// Updated means existing lines for the pair now carry m's ID and
-	// expiration.
+	// Updated means existing lines for the pair now carry m's ID,
+	// expiration and source address restriction.
 	Updated
 )
 
@@ -324,10 +472,11 @@ func (e *PinChangedError) Error() string {
 }
 
 // Add appends m to the file at path, creating it if needed. If the pair is
-// already mapped, its lines are rewritten with m's ID and expiration
-// instead, so re-adding a pair pins it and extends, shortens or clears its
-// expiration. If the pair is already pinned to a different account, Add
-// changes nothing and returns a *PinChangedError; use Repin to move it.
+// already mapped, its lines are rewritten with m's ID, expiration and
+// source address restriction instead, so re-adding a pair pins it and
+// changes or clears them. If the pair is already pinned to a different
+// account, Add changes nothing and returns a *PinChangedError; use Repin
+// to move it.
 func Add(path string, m Mapping) (AddResult, error) {
 	return add(path, m, false)
 }
@@ -361,7 +510,7 @@ func add(path string, m Mapping, repin bool) (AddResult, error) {
 			if !repin && existing.Pinned() && m.Pinned() && existing.ID != m.ID {
 				return Unchanged, &PinChangedError{Mapping: m, PinnedID: existing.ID}
 			}
-			if existing.ID != m.ID || !existing.Expires.Equal(m.Expires) {
+			if existing.ID != m.ID || !existing.Expires.Equal(m.Expires) || existing.From != m.From {
 				changed = true
 				line = m.String()
 			}
@@ -386,7 +535,7 @@ func add(path string, m Mapping, repin bool) (AddResult, error) {
 }
 
 // Remove deletes every line matching m's pair from the file at path,
-// whatever its expiration, preserving comments and other lines. It returns
+// whatever its expiration and source address restriction, preserving comments and other lines. It returns
 // false if no matching line was found.
 func Remove(path string, m Mapping) (bool, error) {
 	if _, err := os.Stat(path); err != nil {

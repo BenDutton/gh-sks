@@ -928,3 +928,56 @@ func TestRunKeepsCheckClearedByRepinDuringSync(t *testing.T) {
 		t.Errorf("cleared rejection reported as a mismatch:\n%s", logs)
 	}
 }
+
+func TestRunPinnedWithSourceRestriction(t *testing.T) {
+	// A pinned pair with a from= restriction: accepted keys carry both,
+	// a second line of the pair with another restriction shares the pin
+	// and its check, and the repin hint keeps the restriction.
+	opts, logs := pinnedSetup(t, "alice octocat id=1 from=10.0.0.0/8\n")
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}
+	ids := &fakeIDs{users: map[string]any{"octocat": int64(1)}}
+	opts.IDChecker = ids
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(t, opts.Cache, "alice"), `from="10.0.0.0/8" ssh-ed25519 A github:octocat id=1`+"\n"; got != want {
+		t.Errorf("alice = %q, want %q", got, want)
+	}
+
+	// The name changes hands: keys are dropped, and the fix keeps from=.
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 ATTACKER"}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(666)}}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Error("Run = nil, want mismatch error")
+	}
+	if got := read(t, opts.Cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want empty", got)
+	}
+	if want := "sudo gh-sks add --repin alice octocat --from '10.0.0.0/8'"; !strings.Contains(logs.String(), want) {
+		t.Errorf("logs missing %q:\n%s", want, logs)
+	}
+	if n := strings.Count(logs.String(), "now belongs to a different account"); n != 1 {
+		t.Errorf("mismatch logged %d times, want 1:\n%s", n, logs)
+	}
+}
+
+func TestRunPinnedPairWithMixedRestrictions(t *testing.T) {
+	// Two lines of one pinned pair with different restrictions: the pair
+	// is checked once, and no single add command keeps both restrictions,
+	// so the hint asks for a hand edit instead of widening one.
+	opts, logs := pinnedSetup(t, "alice octocat id=1 from=10.0.0.0/8\nalice octocat from=192.0.2.0/24\n")
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 ATTACKER"}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(666)}}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Error("Run = nil, want mismatch error")
+	}
+	if got := read(t, opts.Cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want empty", got)
+	}
+	if n := strings.Count(logs.String(), "now belongs to a different account"); n != 1 {
+		t.Errorf("mismatch logged %d times, want 1:\n%s", n, logs)
+	}
+	if strings.Contains(logs.String(), "add --repin") || !strings.Contains(logs.String(), "edit the mapping file by hand") {
+		t.Errorf("hint should ask for a hand edit:\n%s", logs)
+	}
+}

@@ -112,11 +112,31 @@ func TestPin(t *testing.T) {
 
 func TestAddCommandQuotes(t *testing.T) {
 	exp := time.Date(2025, 6, 30, 17, 0, 0, 0, time.UTC)
-	if got, want := AddCommand("deploy", "octocat", exp, true), "sudo gh-sks add --repin deploy octocat --expires 2025-06-30T17:00:00Z"; got != want {
+	if got, want := AddCommand("deploy", "octocat", exp, "", true), "sudo gh-sks add --repin deploy octocat --expires 2025-06-30T17:00:00Z"; got != want {
 		t.Errorf("AddCommand = %q, want %q", got, want)
 	}
-	if got, want := AddCommand(`DOMAIN\o'brien`, "octocat", time.Time{}, false), `sudo gh-sks add 'DOMAIN\o'\''brien' octocat`; got != want {
+	if got, want := AddCommand(`DOMAIN\o'brien`, "octocat", time.Time{}, "", false), `sudo gh-sks add 'DOMAIN\o'\''brien' octocat`; got != want {
 		t.Errorf("AddCommand = %q, want %q", got, want)
+	}
+	if got, want := AddCommand("deploy", "octocat", time.Time{}, "10.8.0.0/16,203.0.113.7", true), "sudo gh-sks add --repin deploy octocat --from '10.8.0.0/16,203.0.113.7'"; got != want {
+		t.Errorf("AddCommand = %q, want %q", got, want)
+	}
+}
+
+func TestPairGrant(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 17, 0, 0, 0, time.UTC)
+	m := Mapping{LinuxUser: "deploy", GitHubUser: "octocat"}
+	same := []Mapping{
+		{LinuxUser: "deploy", GitHubUser: "octocat", Expires: exp, From: "10.0.0.0/8"},
+		{LinuxUser: "deploy", GitHubUser: "OctoCat", From: "10.0.0.0/8"},
+		{LinuxUser: "other", GitHubUser: "octocat"},
+	}
+	if e, f, ok := PairGrant(same, m); !ok || !e.IsZero() || f != "10.0.0.0/8" {
+		t.Errorf("PairGrant = %v, %q, %v; want zero, 10.0.0.0/8, true", e, f, ok)
+	}
+	differ := append(same, Mapping{LinuxUser: "deploy", GitHubUser: "octocat"})
+	if _, _, ok := PairGrant(differ, m); ok {
+		t.Error("PairGrant ok with different restrictions")
 	}
 }
 

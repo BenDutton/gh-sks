@@ -382,3 +382,47 @@ func TestRemoveClosesHistoryPeriod(t *testing.T) {
 		t.Errorf("history after re-add = %+v, %v; want 2 periods", hist, err)
 	}
 }
+
+func TestRevokeDropsWithheldAndRestrictedLines(t *testing.T) {
+	c := keycache.Cache{Dir: t.TempDir(), UID: -1, GID: -1}
+	if _, err := c.Write("carol", []string{
+		`#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:octocat`,
+		`from="10.9.0.0/16" ssh-rsa R github:octocat`,
+		"#gh-sks-withheld ssh-ed25519 K github:shared",
+		"ssh-rsa OWN github:shared",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := revoke(c, config.Mapping{LinuxUser: "carol", GitHubUser: "OctoCat"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := c.Read("carol")
+	if want := "#gh-sks-withheld ssh-ed25519 K github:shared\nssh-rsa OWN github:shared\n"; string(b) != want {
+		t.Errorf("carol = %q, want %q", b, want)
+	}
+}
+
+// Removing an unrelated mapping must not drop another user's damaged
+// withheld line, which still holds back the shared key at login.
+func TestRevokeKeepsOthersDamagedLines(t *testing.T) {
+	c := keycache.Cache{Dir: t.TempDir(), UID: -1, GID: -1}
+	lines := []string{
+		`#gh-sks-withheld from="bad" ssh-ed25519 K github:octocat`,
+		"#gh-sks-withheld ssh-ed25519 K github:shared",
+		"ssh-rsa BOB github:bob",
+		`from="bad" ssh-rsa BOB2 github:bob`,
+	}
+	if _, err := c.Write("carol", lines); err != nil {
+		t.Fatal(err)
+	}
+	if err := revoke(c, config.Mapping{LinuxUser: "carol", GitHubUser: "bob"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := c.Read("carol")
+	if want := lines[0] + "\n" + lines[1] + "\n"; string(b) != want {
+		t.Errorf("carol = %q, want %q", b, want)
+	}
+	if served := keycache.Active(b, time.Now()); len(served) != 0 {
+		t.Errorf("served = %q, want nothing", served)
+	}
+}

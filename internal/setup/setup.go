@@ -78,18 +78,21 @@ const configTemplate = `# /etc/gh-sks/github_authorized_users
 # Maps Linux users to GitHub usernames whose public SSH keys may be used
 # to log in as that Linux user.
 #
-# Format: <linux_user> <github_username> [id=<github_user_id>] [expires=<RFC 3339 time>]
+# Format: <linux_user> <github_username> [id=<github_user_id>] [expires=<RFC 3339 time>] [from=<addresses>]
 # One mapping per line. Blank lines and comments (lines starting with #)
 # are ignored. A GitHub user can be mapped to multiple Linux users and
 # vice versa. id= pins the mapping to one GitHub account, so whoever takes
 # over the username if it is renamed or deleted never gets access;
 # "gh-sks add" fills it in. A mapping with expires= stops authorizing new
-# logins at that time, e.g. expires=2025-06-30T17:00:00Z.
+# logins at that time, e.g. expires=2025-06-30T17:00:00Z. A mapping with
+# from= only accepts logins from the listed IPv4/IPv6 addresses and CIDR
+# ranges, e.g. from=10.8.0.0/16,203.0.113.7.
 #
 # Examples:
 # azureuser octocat id=583231
 # azureuser defunkt id=2
 # deploy torvalds id=1024025 expires=2025-06-30T17:00:00Z
+# deploy contractor id=7654321 from=10.8.0.0/16,203.0.113.7
 `
 
 // SSHDDropIn returns the sshd configuration that delegates key lookup to
