@@ -32,60 +32,259 @@ var ErrTooLarge = errors.New("larger than 4 MiB")
 // ownerPrefix tags each cached key with the GitHub user it came from.
 const ownerPrefix = "github:"
 
-// Line formats a cached key line: "<key> github:<user> [expires=<RFC 3339>]".
-// The trailing fields form the key's comment, so sshd ignores them.
-func Line(key, githubUser string, expires time.Time) string {
-	s := key + " " + ownerPrefix + githubUser
-	if !expires.IsZero() {
-		s += " " + config.ExpiresPrefix + config.FormatExpiry(expires)
+// fromOption is the OpenSSH key option that limits a key to source addresses.
+const fromOption = "from="
+
+// withheldPrefix starts the line of a key that sync withholds because one
+// Linux user is granted it under conflicting source address restrictions.
+// The line is an authorized_keys comment, so sshd never accepts the key,
+// and 'gh-sks keys' drops it; sync reads it back to keep detecting the
+// conflict while GitHub is unreachable.
+const withheldPrefix = "#gh-sks-withheld "
+
+// Entry is one cached key and the grant that authorizes it.
+type Entry struct {
+	Key        string    // the bare public key, e.g. "ssh-ed25519 AAAA..."
+	GitHubUser string    // the GitHub user the key came from
+	Expires    time.Time // zero when the grant does not expire
+	From       string    // canonical source address list; empty for any address
+	Withheld   bool      // stored as a comment line that never authorizes a login
+}
+
+// String formats e as a cached key line:
+// "[from="<addresses>"] <key> github:<user> [expires=<RFC 3339>]",
+// prefixed with "#gh-sks-withheld " when e is withheld.
+//
+// The source restriction is written as a leading OpenSSH key option, so
+// sshd enforces it on the line exactly as cached, including by older
+// gh-sks versions that serve the cache without understanding it. The
+// trailing fields form the key's comment, so sshd ignores them.
+func (e Entry) String() string {
+	s := e.Key + " " + ownerPrefix + e.GitHubUser
+	if e.From != "" {
+		s = fromOption + `"` + e.From + `" ` + s
+	}
+	if !e.Expires.IsZero() {
+		s += " " + config.ExpiresPrefix + config.FormatExpiry(e.Expires)
+	}
+	if e.Withheld {
+		s = withheldPrefix + s
 	}
 	return s
 }
 
-// ParseLine splits a cached key line produced by Line. ok is false when the
-// line carries no owner tag. err is non-nil when it carries an expiration
-// that cannot be parsed.
-func ParseLine(line string) (key, githubUser string, expires time.Time, ok bool, err error) {
+// Line formats a cached key line without a source address restriction.
+func Line(key, githubUser string, expires time.Time) string {
+	return Entry{Key: key, GitHubUser: githubUser, Expires: expires}.String()
+}
+
+// ParseLine splits a cached key line produced by Entry.String. ok is false
+// when the line carries no owner tag. err is non-nil when it carries an
+// expiration or source address restriction that cannot be parsed.
+func ParseLine(line string) (e Entry, ok bool, err error) {
+	if rest, found := strings.CutPrefix(strings.TrimLeft(line, " \t"), withheldPrefix); found {
+		line, e.Withheld = rest, true
+	}
 	fields := strings.Fields(line)
-	n := len(fields)
+	start, n := 0, len(fields)
 	if n > 0 {
+		if v, found := strings.CutPrefix(fields[0], fromOption); found {
+			inner, opened := strings.CutPrefix(v, `"`)
+			inner, closed := strings.CutSuffix(inner, `"`)
+			if !opened || !closed {
+				return Entry{}, false, fmt.Errorf("malformed from= option %q", fields[0])
+			}
+			if e.From, err = config.ParseFrom(inner); err != nil {
+				return Entry{}, false, err
+			}
+			start = 1
+		}
+	}
+	if n > start {
 		if v, found := strings.CutPrefix(fields[n-1], config.ExpiresPrefix); found {
-			if expires, err = config.ParseExpiry(v); err != nil {
-				return "", "", time.Time{}, false, err
+			if e.Expires, err = config.ParseExpiry(v); err != nil {
+				return Entry{}, false, err
 			}
 			n--
 		}
 	}
-	if n < 3 {
-		return "", "", expires, false, nil
+	if n-start < 3 {
+		return e, false, nil
 	}
 	user, found := strings.CutPrefix(fields[n-1], ownerPrefix)
 	if !found || user == "" {
-		return "", "", expires, false, nil
+		return e, false, nil
 	}
-	return strings.Join(fields[:n-1], " "), strings.ToLower(user), expires, true, nil
+	e.Key = strings.Join(fields[start:n-1], " ")
+	e.GitHubUser = strings.ToLower(user)
+	return e, true, nil
+}
+
+// Owner returns the bare key and GitHub user of a cached key line, without
+// validating its expiration or source restriction, so a line damaged in
+// those fields can still be attributed. ok is false when the line carries
+// no owner tag.
+func Owner(line string) (key, githubUser string, ok bool) {
+	line = strings.TrimLeft(line, " \t")
+	line = strings.TrimPrefix(line, withheldPrefix)
+	fields := strings.Fields(line)
+	if len(fields) > 0 && strings.HasPrefix(fields[0], fromOption) {
+		fields = fields[1:]
+	}
+	if n := len(fields); n > 0 && strings.HasPrefix(fields[n-1], config.ExpiresPrefix) {
+		fields = fields[:n-1]
+	}
+	n := len(fields)
+	if n < 3 {
+		return "", "", false
+	}
+	user, found := strings.CutPrefix(fields[n-1], ownerPrefix)
+	if !found || user == "" {
+		return "", "", false
+	}
+	return strings.Join(fields[:n-1], " "), strings.ToLower(user), true
+}
+
+// Clean reports whether every non-blank line of cached data is a line
+// that Entry.String could have written: tagged with its owner, with a valid
+// expiration and source restriction, and with a key that starts with an
+// SSH key type, so a damaged option or marker can't pass as part of the
+// key. Only sync writes the cache, so any
+// other line means it was damaged, and decisions that depend on knowing
+// every grant in it must fail closed.
+func Clean(data []byte) bool {
+	for _, text := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		e, ok, err := ParseLine(text)
+		if !ok || err != nil || !validKeyType(e.Key) {
+			return false
+		}
+	}
+	return true
+}
+
+// validKeyType reports whether key starts with an SSH public key type, as
+// the keys GitHub serves do (see internal/github).
+func validKeyType(key string) bool {
+	t, _, _ := strings.Cut(key, " ")
+	return strings.HasPrefix(t, "ssh-") || strings.HasPrefix(t, "ecdsa-") || strings.HasPrefix(t, "sk-")
 }
 
 // Active returns the lines of cached data that still authorize logins at
-// now. Lines whose expiration has passed, or cannot be parsed, are dropped,
-// so expiry is enforced at login without contacting GitHub or waiting for
-// the next sync.
+// now. Lines whose expiration has passed, or whose expiration or source
+// address restriction cannot be parsed, are dropped, so expiry is enforced
+// at login without contacting GitHub or waiting for the next sync and a
+// damaged restriction never turns into unrestricted access.
+//
+// Withheld lines are dropped while their key still has unexpired lines
+// with different source restrictions. Once only one restriction is left
+// for the key, because the conflicting grant expired or 'gh-sks remove'
+// revoked it, they are served again without the withheld marker, so the
+// remaining grant does not wait for the next sync. That needs every grant
+// in the file to be known, so withheld lines are only ever released from
+// a Clean file; any damage keeps them all back until the next sync. While
+// a key's unexpired lines still carry different restrictions, none of its
+// lines is served, marked as withheld or not.
 func Active(data []byte, now time.Time) []byte {
+	clean := Clean(data)
+	live, restrictions := scanLive(data, now)
 	var out []byte
-	for _, line := range strings.SplitAfter(string(data), "\n") {
-		if strings.TrimSpace(line) == "" {
+	for _, l := range live {
+		text := l.text
+		id := l.id
+		if id != "" && len(restrictions[id]) > 1 {
 			continue
 		}
-		_, _, expires, _, err := ParseLine(line)
-		if err != nil || (!expires.IsZero() && !now.Before(expires)) {
-			continue
+		if l.entry.Withheld {
+			if !clean || len(restrictions[id]) != 1 {
+				continue
+			}
+			text = strings.TrimPrefix(strings.TrimLeft(text, " \t"), withheldPrefix)
 		}
-		out = append(out, line...)
-		if !strings.HasSuffix(line, "\n") {
+		out = append(out, text...)
+		if !strings.HasSuffix(text, "\n") {
 			out = append(out, '\n')
 		}
 	}
 	return out
+}
+
+// Conflicting returns the key IDs that data grants under more than one
+// distinct unexpired from= restriction (no restriction counts as one).
+// Active serves none of their lines. A withheld key that is not in this
+// set is held back only because data is not Clean.
+func Conflicting(data []byte, now time.Time) map[string]bool {
+	_, restrictions := scanLive(data, now)
+	out := map[string]bool{}
+	for id, r := range restrictions {
+		if id != "" && len(r) > 1 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+type liveLine struct {
+	text  string
+	entry Entry
+	id    string // key ID, also for untagged lines; "" if unknown
+}
+
+// scanLive returns the unexpired lines of data that may authorize a login,
+// withheld ones included, and the distinct restrictions of each key ID.
+func scanLive(data []byte, now time.Time) ([]liveLine, map[string][]string) {
+	var live []liveLine
+	restrictions := map[string][]string{} // key ID -> distinct From values
+	for _, text := range strings.SplitAfter(string(data), "\n") {
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		e, ok, err := ParseLine(text)
+		if err != nil || (e.Withheld && !ok) || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
+			continue
+		}
+		// Other comment lines never authorize a login; don't pass them on.
+		if !e.Withheld && strings.HasPrefix(strings.TrimLeft(text, " \t"), "#") {
+			continue
+		}
+		// Untagged lines take part in conflicts too, so an untagged copy
+		// of a key can't be served beside a differently restricted one.
+		id := KeyID(e.Key)
+		if !ok {
+			id = untaggedKeyID(text)
+		}
+		if id != "" && !slices.Contains(restrictions[id], e.From) {
+			restrictions[id] = append(restrictions[id], e.From)
+		}
+		live = append(live, liveLine{text, e, id})
+	}
+	return live, restrictions
+}
+
+// untaggedKeyID returns the key ID of a line without an owner tag, such as
+// a hand-added "[from="..."] <type> <base64>" line, or "" if the line does
+// not start with an SSH key type after its optional from= option.
+func untaggedKeyID(text string) string {
+	fields := strings.Fields(text)
+	if len(fields) > 0 && strings.HasPrefix(fields[0], fromOption) {
+		fields = fields[1:]
+	}
+	if len(fields) < 2 || !validKeyType(fields[0]) {
+		return ""
+	}
+	return fields[0] + " " + fields[1]
+}
+
+// KeyID identifies a public key by its type and base64 blob, ignoring any
+// comment, so the same key from different GitHub users compares equal.
+func KeyID(key string) string {
+	f := strings.Fields(key)
+	if len(f) > 2 {
+		f = f[:2]
+	}
+	return strings.Join(f, " ")
 }
 
 // Cache is a directory with one file per Linux user.

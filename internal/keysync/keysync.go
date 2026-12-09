@@ -3,6 +3,8 @@ package keysync
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -204,11 +206,11 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 		}
 	}
 
-	userMappings := map[string][]string{}
+	userMappings := map[string][]config.Mapping{}
 	fetched := map[string]bool{}
 	for _, m := range active {
 		fetched[m.GitHubUser] = true
-		userMappings[m.LinuxUser] = append(userMappings[m.LinuxUser], m.GitHubUser)
+		userMappings[m.LinuxUser] = append(userMappings[m.LinuxUser], m)
 	}
 
 	var errs []error
@@ -220,12 +222,12 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 
 	var updated, unchanged, removed, failed int
 	for _, name := range slices.Sorted(maps.Keys(userMappings)) {
-		ghUsers := userMappings[name]
+		mappings := userMappings[name]
 		l := log.With("linux_user", name)
 
 		var hadFailure bool
-		for _, gh := range ghUsers {
-			if err := results[gh].err; err != nil && !errors.Is(err, github.ErrNotFound) {
+		for _, m := range mappings {
+			if err := results[m.GitHubUser].err; err != nil && !errors.Is(err, github.ErrNotFound) {
 				hadFailure = true
 				break
 			}
@@ -242,32 +244,62 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 				errs = append(errs, fmt.Errorf("%s: %w", name, err))
 				continue
 			}
+			// Preserving keys means rebuilding every grant from the cache,
+			// withheld conflicts included. If the file is damaged, some of
+			// them can't be known: a rebuild could drop the record that
+			// keeps a conflicting key withheld, and keeping the file as it
+			// is would keep grants the config has since removed or
+			// tightened. Neither can be done safely, so clear the entry.
+			// The Linux user's GitHub logins stop until a sync reaches
+			// GitHub for all of its mappings and rebuilds it.
+			if !keycache.Clean(have) {
+				failed++
+				l.Error("Cached keys are damaged and GitHub is unreachable for some mappings; clearing them until a full sync succeeds")
+				errs = append(errs, fmt.Errorf("%s: cached keys are damaged", name))
+				if opts.DryRun {
+					l.Info("[dry-run] Would clear damaged cached keys")
+				} else if _, err := opts.Cache.Write(name, nil); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", name, err))
+				}
+				continue
+			}
 			cachedByUser = parseCachedKeys(have)
 		}
 
-		var keys []string
-		for _, gh := range ghUsers {
+		var entries []keycache.Entry
+		for _, m := range mappings {
+			gh := m.GitHubUser
 			r := results[gh]
-			exp := expiry[pair{name, gh}]
+			exp := expiry[grant{name, gh, m.From}]
 			ml := l.With("github_user", gh)
+			if m.From != "" {
+				ml = ml.With("from", m.From)
+			}
+			var src []string
 			switch {
 			case errors.Is(r.err, github.ErrNotFound):
 				ml.Warn("GitHub user not found (HTTP 404)")
 			case r.err != nil:
 				ml.Error("Failed to fetch keys; keeping cached keys", "err", r.err)
-				// Re-tag preserved keys with the current expiration so a
-				// changed expiry takes effect even while GitHub is down.
-				for _, k := range cachedByUser[gh] {
-					keys = append(keys, keycache.Line(k, gh, exp))
-				}
+				// Re-tag preserved keys with the current expiration and
+				// source restriction so a change takes effect even while
+				// GitHub is down. This includes keys withheld for a
+				// conflict, so a conflict stays detected during an outage.
+				src = cachedByUser[gh]
 			case len(r.keys) == 0:
 				ml.Warn("GitHub user has no public SSH keys")
 			default:
 				ml.Debug("Fetched keys", "keys", len(r.keys))
-				for _, k := range r.keys {
-					keys = append(keys, keycache.Line(k, gh, exp))
-				}
+				src = r.keys
 			}
+			for _, k := range src {
+				entries = append(entries, keycache.Entry{Key: k, GitHubUser: gh, Expires: exp, From: m.From})
+			}
+		}
+		markConflicts(entries, l)
+		keys := make([]string, 0, len(entries))
+		for _, e := range entries {
+			keys = append(keys, e.String())
 		}
 
 		if opts.DryRun {
@@ -275,6 +307,12 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 				have, _ = opts.Cache.Read(name)
 			}
 			want := keycache.Render(keys)
+			if len(want) > keycache.MaxEntrySize {
+				failed++
+				l.Error("[dry-run] Cached keys would exceed the size limit; would clear them", "keys", len(keys))
+				errs = append(errs, fmt.Errorf("%s: %w", name, keycache.ErrTooLarge))
+				continue
+			}
 			if string(have) == string(want) {
 				if !hadFailure {
 					unchanged++
@@ -293,6 +331,14 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 			continue
 		}
 		changed, err := opts.Cache.Write(name, keys)
+		if errors.Is(err, keycache.ErrTooLarge) {
+			// Keeping the old entry would keep grants the config has
+			// since removed or tightened. Clear it instead.
+			l.Error("Cached keys would exceed the size limit; clearing them", "keys", len(keys))
+			if _, rmErr := opts.Cache.Write(name, nil); rmErr != nil {
+				err = errors.Join(err, rmErr)
+			}
+		}
 		if err != nil {
 			failed++
 			l.Error("Failed to update cached keys", "err", err)
@@ -349,14 +395,18 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 	return errors.Join(errs...)
 }
 
-type pair struct{ linux, gh string }
+// grant identifies a mapping by its pair and source address restriction.
+type grant struct{ linux, gh, from string }
 
-// activeMappings drops expired grants and repeated pairs, returning each
-// remaining pair once with its effective expiration. When a pair is listed
-// more than once, the latest expiration wins and a non-expiring line wins
-// over any expiring one. Skipped grants are logged when log is non-nil.
-func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]config.Mapping, map[pair]time.Time) {
-	expiry := map[pair]time.Time{}
+// activeMappings drops expired grants and repeated grants, returning each
+// remaining grant once with its effective expiration. When a pair is listed
+// more than once with the same source address restriction, the latest
+// expiration wins and a non-expiring line wins over any expiring one. Lines
+// with different restrictions stay separate grants; markConflicts keeps
+// them from widening each other. Skipped grants are logged when log is
+// non-nil.
+func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]config.Mapping, map[grant]time.Time) {
+	expiry := map[grant]time.Time{}
 	var active []config.Mapping
 	for _, m := range ms {
 		if m.Expired(now) {
@@ -365,15 +415,15 @@ func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]con
 			}
 			continue
 		}
-		p := pair{m.LinuxUser, m.GitHubUser}
-		cur, dup := expiry[p]
+		g := grant{m.LinuxUser, m.GitHubUser, m.From}
+		cur, dup := expiry[g]
 		switch {
 		case !dup:
 			active = append(active, m)
-			expiry[p] = m.Expires
+			expiry[g] = m.Expires
 		case cur.IsZero():
 		case m.Expires.IsZero() || m.Expires.After(cur):
-			expiry[p] = m.Expires
+			expiry[g] = m.Expires
 		}
 	}
 	return active, expiry
@@ -437,16 +487,82 @@ func record(st *syncstate.State, results map[string]fetchResult, configured []co
 }
 
 // parseCachedKeys returns the bare keys in cached data grouped by the GitHub
-// user they came from. Lines with an unparseable expiration are dropped.
+// user they came from, without their expiration or source restriction.
+// Keys withheld for a conflict are included. Run only calls it on a
+// keycache.Clean file, so every line is attributed.
 func parseCachedKeys(data []byte) map[string][]string {
 	byUser := map[string][]string{}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if key, user, _, ok, err := keycache.ParseLine(line); ok && err == nil {
-			byUser[user] = append(byUser[user], key)
+		if e, ok, err := keycache.ParseLine(line); ok && err == nil && !slices.Contains(byUser[e.GitHubUser], e.Key) {
+			byUser[e.GitHubUser] = append(byUser[e.GitHubUser], e.Key)
 		}
 	}
 	return byUser
+}
+
+// markConflicts withholds every entry for a key that one Linux user would
+// be granted under different source address restrictions, including no
+// restriction at all. sshd accepts a key if any of its lines permits the
+// connection, so serving such a key would let the least restrictive grant
+// silently widen the others. Withheld entries stay in the cache as comment
+// lines that sshd and 'gh-sks keys' ignore, so the conflict is still known
+// when a later sync cannot reach GitHub for one of the owners. A warning
+// lets the admin make the restrictions agree.
+func markConflicts(entries []keycache.Entry, l *slog.Logger) {
+	type seen struct {
+		from     []string
+		ghUsers  []string
+		conflict bool
+	}
+	byKey := map[string]*seen{}
+	var order []string
+	for _, e := range entries {
+		id := keycache.KeyID(e.Key)
+		s := byKey[id]
+		if s == nil {
+			s = &seen{}
+			byKey[id] = s
+			order = append(order, id)
+		}
+		if !slices.Contains(s.from, e.From) {
+			s.from = append(s.from, e.From)
+			s.conflict = len(s.from) > 1
+		}
+		if !slices.Contains(s.ghUsers, e.GitHubUser) {
+			s.ghUsers = append(s.ghUsers, e.GitHubUser)
+		}
+	}
+	for _, id := range order {
+		s := byKey[id]
+		if !s.conflict {
+			continue
+		}
+		from := make([]string, len(s.from))
+		for i, f := range s.from {
+			from[i] = f
+			if f == "" {
+				from[i] = "any"
+			}
+		}
+		l.Warn("Not serving key granted with different source address restrictions; make the from= values of these mappings agree",
+			"key", fingerprint(id), "github_users", strings.Join(s.ghUsers, ","), "from", strings.Join(from, " | "))
+	}
+	for i := range entries {
+		entries[i].Withheld = byKey[keycache.KeyID(entries[i].Key)].conflict
+	}
+}
+
+// fingerprint formats a key ID like ssh-keygen -l does, falling back to the
+// key itself when its blob is not valid base64.
+func fingerprint(id string) string {
+	typ, blob, _ := strings.Cut(id, " ")
+	raw, err := base64.StdEncoding.DecodeString(blob)
+	if err != nil {
+		return id
+	}
+	sum := sha256.Sum256(raw)
+	return typ + " SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }

@@ -41,10 +41,12 @@ const usage = `Usage: gh-sks <command> [arguments]
 Let GitHub users log in over SSH using the public keys on their GitHub account.
 
 Commands:
-  add <linux_user> <github_user> [--expires <time>]
+  add <linux_user> <github_user> [--expires <time>] [--from <addresses>]
                                       Allow a GitHub user to log in as a Linux user,
                                       optionally until an RFC 3339 time such as
-                                      2025-06-30T17:00:00Z
+                                      2025-06-30T17:00:00Z, and only from IPv4/IPv6
+                                      addresses or CIDR ranges such as
+                                      10.8.0.0/16,203.0.113.7
   remove <linux_user> <github_user>   Remove a mapping
   list                                List configured mappings
   check [--strict] [--quiet] [--no-local] [<file>|-]
@@ -198,28 +200,27 @@ func mappingArgs(cmd string, args []string) (config.Mapping, error) {
 	return m, nil
 }
 
-const addUsage = usageError("usage: gh-sks add <linux_user> <github_user> [--expires <RFC 3339 time>]")
+const addUsage = usageError("usage: gh-sks add <linux_user> <github_user> [--expires <RFC 3339 time>] [--from <addresses>]")
 
-// addArgs parses add's arguments. --expires may appear before or after the
-// positional arguments, as "--expires X" or "--expires=X".
+// addArgs parses add's arguments. --expires and --from may appear before or
+// after the positional arguments, as "--flag X" or "--flag=X".
 func (a *app) addArgs(args []string) (config.Mapping, error) {
 	var pos []string
-	var expires string
-	haveExpires := false
+	flags := map[string]string{}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		name, val, hasVal := strings.Cut(arg, "=")
-		if name != "--expires" && name != "-expires" {
+		name = strings.TrimPrefix(strings.TrimPrefix(name, "-"), "-")
+		if !strings.HasPrefix(arg, "-") || (name != "expires" && name != "from") {
 			if strings.HasPrefix(arg, "-") {
 				return config.Mapping{}, addUsage
 			}
 			pos = append(pos, arg)
 			continue
 		}
-		if haveExpires {
+		if _, dup := flags[name]; dup {
 			return config.Mapping{}, addUsage
 		}
-		haveExpires = true
 		if !hasVal {
 			if i+1 >= len(args) {
 				return config.Mapping{}, addUsage
@@ -227,7 +228,7 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 			i++
 			val = args[i]
 		}
-		expires = val
+		flags[name] = val
 	}
 	if len(pos) != 2 {
 		return config.Mapping{}, addUsage
@@ -236,7 +237,12 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 	if err != nil {
 		return config.Mapping{}, usageError(err.Error())
 	}
-	if haveExpires {
+	if from, ok := flags["from"]; ok {
+		if m.From, err = config.ParseFrom(from); err != nil {
+			return config.Mapping{}, usageError(err.Error())
+		}
+	}
+	if expires, ok := flags["expires"]; ok {
 		if m.Expires, err = config.ParseExpiry(expires); err != nil {
 			return config.Mapping{}, usageError(err.Error())
 		}
@@ -262,13 +268,13 @@ func (a *app) add(args []string) error {
 	if err != nil {
 		return err
 	}
-	attrs := []any{"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expires", expiresText(m.Expires)}
+	attrs := []any{"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expires", expiresText(m.Expires), "from", fromText(m.From)}
 	switch res {
 	case config.Unchanged:
 		a.log.Warn("Mapping already exists", attrs...)
 		return nil
 	case config.Updated:
-		a.log.Info("Updated mapping expiration", attrs...)
+		a.log.Info("Updated mapping", attrs...)
 	default:
 		a.log.Info("Added mapping", attrs...)
 	}
@@ -348,15 +354,22 @@ func (a *app) list(args []string) error {
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	now := a.now()
-	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES")
+	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES\tFROM")
 	for _, m := range cfg.Mappings {
 		exp := expiresText(m.Expires)
 		if m.Expired(now) {
 			exp += " (expired)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp, fromText(m.From))
 	}
 	return tw.Flush()
+}
+
+func fromText(from string) string {
+	if from == "" {
+		return "any"
+	}
+	return from
 }
 
 const checkUsage = usageError("usage: gh-sks check [--strict] [--quiet] [--no-local] [<file>|-]")
@@ -529,6 +542,8 @@ func (a *app) sync(ctx context.Context, args []string) error {
 // keys is invoked by sshd for every public-key login attempt. It only reads
 // the local cache so logins never depend on GitHub being reachable, and it
 // drops keys whose grant has expired so expiry does not wait for a sync.
+// Keys from source-restricted grants carry a from="..." option that sshd
+// enforces.
 func (a *app) keys(args []string) error {
 	if len(args) != 1 {
 		return usageError("usage: gh-sks keys <linux_user>")

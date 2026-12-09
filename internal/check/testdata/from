@@ -1,0 +1,8 @@
+# Source address restrictions.
+vpn octocat from=10.8.0.0/16,203.0.113.7
+vpn defunkt expires=2030-01-01T00:00:00Z from=2001:db8::/32
+vpn torvalds from=203.0.113.7/32 expires=2030-01-01T00:00:00Z
+vpn ghost from=bastion.example.com
+vpn mona from=10.8.0.1/16
+vpn hubot from=10.8.0.0/16 from=10.9.0.0/16
+vpn contractor from=

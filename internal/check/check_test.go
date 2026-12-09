@@ -361,3 +361,69 @@ func countMappingLines(s string) int {
 	}
 	return n
 }
+
+func TestRunReportsFromProblems(t *testing.T) {
+	in := strings.Join([]string{
+		"vpn octocat from=10.8.0.0/16,203.0.113.7", // 1
+		"vpn octocat from=203.0.113.7,10.8.0.0/16", // 2 same restriction, reordered
+		"vpn octocat from=10.9.0.0/16",             // 3 different restriction
+		"vpn defunkt",                              // 4
+		"vpn defunkt from=10.8.0.0/16",             // 5 restricted vs unrestricted
+		"vpn ghost from=bastion.example.com",       // 6
+		"vpn mona from=10.8.0.1/16",                // 7
+		"",
+	}, "\n")
+	res, err := Run(context.Background(), strings.NewReader(in), Options{Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"f:2: warning: vpn octocat is already mapped on line 1",
+		"f:3: warning: vpn octocat is already mapped on line 1 with a different from= restriction; sync serves neither line's keys",
+		"f:5: warning: vpn defunkt is already mapped on line 4 with a different from= restriction; sync serves neither line's keys",
+		`f:6: error: invalid source address "bastion.example.com": want an IPv4/IPv6 address or CIDR range; hostnames are not supported`,
+		`f:7: error: invalid source address "10.8.0.1/16": host bits are set; did you mean 10.8.0.0/16?`,
+	}
+	var got []string
+	for _, p := range res.Problems {
+		got = append(got, p.Format("f"))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Sync drops expired lines before comparing restrictions, so an expired
+// duplicate is an ordinary duplicate, in either order.
+func TestRunFromConflictsIgnoreExpiredLines(t *testing.T) {
+	in := strings.Join([]string{
+		"a x from=10.8.0.0/16 expires=2025-06-01T00:00:00Z", // 1 expired
+		"a x", // 2 live, unrestricted
+		"b y", // 3 live
+		"b y expires=2025-06-01T00:00:00Z from=10.8.0.0/16", // 4 expired
+		"c z expires=2025-06-01T00:00:00Z",                  // 5 expired
+		"c z from=10.8.0.0/16",                              // 6 live
+		"c z",                                               // 7 live, conflicts with 6
+		"",
+	}, "\n")
+	res, err := Run(context.Background(), strings.NewReader(in), Options{Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"f:1: warning: grant for a x expired at 2025-06-01T00:00:00Z",
+		"f:2: warning: a x is already mapped on line 1",
+		"f:4: warning: b y is already mapped on line 3",
+		"f:4: warning: grant for b y expired at 2025-06-01T00:00:00Z",
+		"f:5: warning: grant for c z expired at 2025-06-01T00:00:00Z",
+		"f:6: warning: c z is already mapped on line 5",
+		"f:7: warning: c z is already mapped on line 6 with a different from= restriction; sync serves neither line's keys",
+	}
+	var got []string
+	for _, p := range res.Problems {
+		got = append(got, p.Format("f"))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

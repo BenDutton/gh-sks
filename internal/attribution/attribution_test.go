@@ -544,3 +544,74 @@ func TestSameSecondRecordingClosesRemovedPeriod(t *testing.T) {
 		t.Error("login in the gap attributed with certainty")
 	}
 }
+
+func TestIndexWithheldAndCoalescedEntries(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	soon := now.Add(time.Hour)
+	later := now.Add(48 * time.Hour)
+	restricted := keycache.Entry{Key: keyA, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	open := keycache.Entry{Key: keyA, GitHubUser: "contractor", Withheld: true}
+	// The same owner twice with different restrictions and expiries.
+	b1 := keycache.Entry{Key: keyB, GitHubUser: "octocat", From: "10.8.0.0/16", Expires: soon}
+	b2 := keycache.Entry{Key: keyB, GitHubUser: "octocat", From: "10.8.0.0/16", Expires: later}
+	c := writeCache(t, map[string]string{
+		"deploy": restricted.String() + "\n" + open.String() + "\n" + b1.String() + "\n" + b2.String() + "\n",
+	})
+	idx, err := NewIndexAt(c, filepath.Join(t.TempDir(), "fingerprints"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := idx.Lookup(fpA)
+	if len(got) != 2 {
+		t.Fatalf("Lookup(A) = %+v, want 2 matches", got)
+	}
+	for _, m := range got {
+		if !m.Cached || !m.Withheld {
+			t.Errorf("Lookup(A) match %+v: want cached and withheld", m)
+		}
+	}
+	got = idx.Lookup(fpB)
+	if len(got) != 1 || got[0].Withheld || !got[0].Expires.Equal(later) {
+		t.Errorf("Lookup(B) = %+v, want one served match expiring %v", got, later)
+	}
+}
+
+func TestIndexMarksKeysWithheldByDamage(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	held := keycache.Entry{Key: keyA, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	conflict := keycache.Entry{Key: keyB, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	other := keycache.Entry{Key: keyB, GitHubUser: "contractor", Withheld: true}
+	c := writeCache(t, map[string]string{
+		"deploy": held.String() + "\n" + conflict.String() + "\n" + other.String() + "\n" + `from="bad" ssh-ed25519 X github:z` + "\n",
+	})
+	idx, err := NewIndexAt(c, "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 || !got[0].Withheld || !got[0].Damaged {
+		t.Errorf("Lookup(A) = %+v, want withheld by damage", got)
+	}
+	for _, m := range idx.Lookup(fpB) {
+		if !m.Withheld || m.Damaged {
+			t.Errorf("Lookup(B) match %+v, want withheld by conflict", m)
+		}
+	}
+}
+
+func TestIndexKeepsReasonOfSelectedExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	// An expired unmarked line, then a live withheld one held back only by
+	// the damaged last line.
+	old := keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: now.Add(-time.Hour)}
+	held := keycache.Entry{Key: keyA, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	c := writeCache(t, map[string]string{
+		"deploy": old.String() + "\n" + held.String() + "\n" + `from="bad" ssh-ed25519 X github:z` + "\n",
+	})
+	idx, err := NewIndexAt(c, "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 || !got[0].Withheld || !got[0].Damaged || !got[0].Expires.IsZero() {
+		t.Errorf("Lookup(A) = %+v, want live, withheld by damage", got)
+	}
+}

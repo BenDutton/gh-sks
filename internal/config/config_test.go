@@ -235,3 +235,168 @@ func TestParseKeepsLineNumbers(t *testing.T) {
 		t.Errorf("duplicate expires: %v", f.Malformed)
 	}
 }
+
+func TestParseFrom(t *testing.T) {
+	for in, want := range map[string]string{
+		"10.8.0.0/16":                    "10.8.0.0/16",
+		"203.0.113.7":                    "203.0.113.7",
+		"203.0.113.7/32":                 "203.0.113.7",
+		"203.0.113.7,10.8.0.0/16":        "10.8.0.0/16,203.0.113.7",
+		"10.8.0.0/16,10.8.0.0/16":        "10.8.0.0/16",
+		"2001:DB8::/32":                  "2001:db8::/32",
+		"2001:db8:0:0:0:0:0:1":           "2001:db8::1",
+		"2001:db8::1/128,10.0.0.0/8":     "10.0.0.0/8,2001:db8::1",
+		"0.0.0.0/0":                      "0.0.0.0/0",
+		"::/0":                           "::/0",
+		"192.0.2.0/24,192.0.2.0/25":      "192.0.2.0/24,192.0.2.0/25",
+		"198.51.100.1,2001:db8::/48,::1": "198.51.100.1,::1,2001:db8::/48",
+	} {
+		got, err := ParseFrom(in)
+		if err != nil || got != want {
+			t.Errorf("ParseFrom(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{
+		"", ",", "10.8.0.0/16,", ",10.8.0.0/16", "10.8.0.0/16,,203.0.113.7",
+		"bastion.example.com", "localhost", "*", "10.8.*.*", "10.8.0.?",
+		"!10.8.0.0/16", "10.8.0.0/16,!10.8.1.0/24",
+		"10.8.0.1/16",    // host bits set
+		"2001:db8::1/32", // host bits set
+		"10.8.0.0/33", "2001:db8::/129", "10.8.0.0/", "10.8.0.0/-1", "10.8.0.0/016",
+		"010.8.0.1", "10.8.0", "256.0.0.1", "10.8.0.0/16 ", " 10.8.0.0/16",
+		"fe80::1%eth0", "fe80::%eth0/64",
+		"::ffff:10.0.0.1", "::ffff:10.0.0.0/104",
+		`"10.8.0.0/16"`,
+	} {
+		if got, err := ParseFrom(bad); err == nil {
+			t.Errorf("ParseFrom(%q) = %q, want error", bad, got)
+		}
+	}
+	if _, err := ParseFrom("10.8.0.1/16"); err == nil || !strings.Contains(err.Error(), "10.8.0.0/16") {
+		t.Errorf("host bits error should suggest the network: %v", err)
+	}
+}
+
+func TestParseMappingsWithFrom(t *testing.T) {
+	in := "deploy contractor from=10.8.0.0/16,203.0.113.7\n" +
+		"ops alice expires=2025-06-30T17:00:00+02:00 from=2001:db8::/32\n" +
+		"ops bob from=203.0.113.7/32 expires=2025-06-30T15:00:00Z\n" +
+		"ops carol from=bastion.example.com\n" +
+		"ops dave from=10.8.0.1/16\n" +
+		"ops erin from=10.8.0.0/16 from=10.9.0.0/16\n" +
+		"ops frank expires=2025-06-30T15:00:00Z expires=2025-07-30T15:00:00Z\n" +
+		"ops grace from=\n" +
+		"ops heidi from=10.8.0.0/16 expires=2025-06-30T15:00:00Z extra\n"
+	f, err := Parse(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Mappings) != 3 || len(f.Malformed) != 6 {
+		t.Fatalf("mappings = %v, malformed = %v", f.Mappings, f.Malformed)
+	}
+	for _, bad := range f.Malformed {
+		if bad.Err == nil || bad.Text == "" || bad.Line == 0 {
+			t.Errorf("malformed line without reason: %+v", bad)
+		}
+	}
+	for i, want := range []string{
+		"deploy contractor from=10.8.0.0/16,203.0.113.7",
+		"ops alice expires=2025-06-30T15:00:00Z from=2001:db8::/32",
+		"ops bob expires=2025-06-30T15:00:00Z from=203.0.113.7",
+	} {
+		if got := f.Mappings[i].String(); got != want {
+			t.Errorf("mapping %d = %q, want %q", i, got, want)
+		}
+	}
+	if !strings.Contains(f.Malformed[0].Err.Error(), "hostnames are not supported") {
+		t.Errorf("hostname error = %v", f.Malformed[0].Err)
+	}
+}
+
+func TestAddUpdatesFrom(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "users")
+	if err := os.WriteFile(path, []byte("# keep\nalice octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	m := Mapping{LinuxUser: "alice", GitHubUser: "octocat", Expires: exp, From: "10.8.0.0/16"}
+	if res, err := Add(path, m); err != nil || res != Updated {
+		t.Fatalf("Add with from = %v, %v; want Updated", res, err)
+	}
+	if res, err := Add(path, m); err != nil || res != Unchanged {
+		t.Fatalf("Add same from = %v, %v; want Unchanged", res, err)
+	}
+	m.From = "203.0.113.7"
+	if res, err := Add(path, m); err != nil || res != Updated {
+		t.Fatalf("Add changed from = %v, %v; want Updated", res, err)
+	}
+	data, _ := os.ReadFile(path)
+	if want := "# keep\nalice octocat expires=2025-06-30T15:00:00Z from=203.0.113.7\n"; string(data) != want {
+		t.Errorf("file = %q, want %q", data, want)
+	}
+	// Re-adding without from removes the restriction (and here the expiry).
+	if res, err := Add(path, Mapping{LinuxUser: "alice", GitHubUser: "octocat"}); err != nil || res != Updated {
+		t.Fatalf("Add clearing from = %v, %v; want Updated", res, err)
+	}
+	data, _ = os.ReadFile(path)
+	if want := "# keep\nalice octocat\n"; string(data) != want {
+		t.Errorf("file = %q, want %q", data, want)
+	}
+	if res, err := Add(path, Mapping{LinuxUser: "alice", GitHubUser: "octocat", From: "10.8.0.0/16"}); err != nil || res != Updated {
+		t.Fatalf("Add = %v, %v", res, err)
+	}
+	if removed, err := Remove(path, Mapping{LinuxUser: "alice", GitHubUser: "octocat"}); err != nil || !removed {
+		t.Fatalf("Remove restricted = %v, %v", removed, err)
+	}
+}
+
+func TestParseFromLimitsEntries(t *testing.T) {
+	ips := make([]string, MaxFromEntries+1)
+	for i := range ips {
+		ips[i] = fmt.Sprintf("10.0.%d.%d", i/256, i%256)
+	}
+	if _, err := ParseFrom(strings.Join(ips, ",")); err == nil {
+		t.Errorf("ParseFrom accepted %d entries", len(ips))
+	}
+	// The largest accepted list, written as a mapping line, must load back.
+	for i := range ips {
+		ips[i] = fmt.Sprintf("2001:db8:%x:%x::/64", i, i)
+	}
+	from, err := ParseFrom(strings.Join(ips[:MaxFromEntries], ","))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "users")
+	m := Mapping{LinuxUser: "alice", GitHubUser: "octocat", Expires: time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC), From: from}
+	if _, err := Add(path, m); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Load(path)
+	if err != nil || len(f.Mappings) != 1 || f.Mappings[0] != m {
+		t.Errorf("Load = %+v, %v", f, err)
+	}
+}
+
+func TestParseOverlongFrom(t *testing.T) {
+	// A hand-edited list beyond MaxFromEntries that still fits the line
+	// limit is skipped as malformed; the rest of the file still loads.
+	in := "alice octocat from=" + strings.TrimSuffix(strings.Repeat("10.0.0.0/8,", 4096), ",") + "\nbob defunkt\n"
+	f, err := Parse(strings.NewReader(in))
+	if err != nil || len(f.Mappings) != 1 || len(f.Malformed) != 1 || !strings.Contains(f.Malformed[0].Err.Error(), "too many source addresses") {
+		t.Errorf("Parse = %d mappings, %v, %v", len(f.Mappings), f.Malformed, err)
+	}
+}
+
+func TestParseFromSuggestsIPv4Form(t *testing.T) {
+	for in, want := range map[string]string{
+		"::ffff:10.0.0.0/104":  "use the IPv4 form 10.0.0.0/8",
+		"::ffff:10.0.0.1":      "use the IPv4 form 10.0.0.1",
+		"::ffff:10.0.0.1/128":  "use the IPv4 form 10.0.0.1",
+		"::ffff:0.0.0.0/96":    "use the IPv4 form 0.0.0.0/0",
+		"::ffff:192.0.2.0/120": "use the IPv4 form 192.0.2.0/24",
+	} {
+		if _, err := ParseFrom(in); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("ParseFrom(%q) err = %v, want %q", in, err, want)
+		}
+	}
+}
