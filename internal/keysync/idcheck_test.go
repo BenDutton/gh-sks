@@ -690,3 +690,31 @@ func TestRunRenameLookupsStopAfterFailures(t *testing.T) {
 		t.Errorf("UserByID calls = %d, want %d", ids.byID, maxResponseFailures)
 	}
 }
+
+func TestRunRenewedDuringSyncIsUnverified(t *testing.T) {
+	// bob's grant for account 2 has expired, so this run checks octocat
+	// only for alice's pin 1. A recent record says account 2 holds the
+	// name, which only rejects alice. bob is renewed while keys are being
+	// fetched: the reused record must not authorize the fetched keys for
+	// him without a fresh check.
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	cfg := "alice octocat id=1\nbob octocat id=2 expires=2025-06-30T11:00:00Z\n"
+	opts, _ := pinnedSetup(t, cfg)
+	opts.Now = func() time.Time { return now }
+	opts.CacheLockPath = filepath.Join(filepath.Dir(opts.ConfigPath), "cache.lock")
+	state := map[string]idRecord{"octocat": {ID: 2, Checked: now.Add(-time.Minute), ETag: `"octocat-2"`, Pins: []int64{1}}}
+	if err := saveIDState(opts.IDStatePath, state, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = configChangingFetcher{fakeFetcher{"octocat": []string{"ssh-ed25519 TAKEOVER"}}, func() {
+		renewed := "alice octocat id=1\nbob octocat id=2 expires=2025-07-30T11:00:00Z\n"
+		if err := os.WriteFile(opts.ConfigPath, []byte(renewed), 0o644); err != nil {
+			t.Error(err)
+		}
+	}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(2)}}
+	_ = Run(context.Background(), opts)
+	if got := read(t, opts.Cache, "bob"); got != "" {
+		t.Errorf("bob = %q, want no keys accepted without a fresh check", got)
+	}
+}

@@ -125,7 +125,15 @@ func Run(ctx context.Context, opts Options) error {
 	// Drop expired grants before fetching so they never reach the cache.
 	now := opts.now()
 	active, expiry, pinID := activeMappings(cfg.Mappings, now, log)
-	fetchPin := pinID // the pins the keys were fetched and checked for
+	// The pins the keys were fetched and checked for. Only pairs active now
+	// are checked, so a pair whose grant is renewed during the sync has no
+	// entry here and is treated as unverified rather than accepted on a
+	// check made for other mappings.
+	fetchPin := map[pair]int64{}
+	for _, m := range active {
+		p := pair{m.LinuxUser, m.GitHubUser}
+		fetchPin[p] = pinID[p]
+	}
 
 	var errs []error
 
