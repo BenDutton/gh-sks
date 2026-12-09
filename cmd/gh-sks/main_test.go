@@ -109,6 +109,13 @@ func TestConsoleHandler(t *testing.T) {
 	}
 }
 
+func TestStatusRejectsArguments(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run(context.Background(), []string{"status", "extra"}, &out, &errBuf); code != 2 {
+		t.Errorf("status extra exit = %d, want 2", code)
+	}
+}
+
 func TestKeysEnforcesExpiryOffline(t *testing.T) {
 	dir := t.TempDir()
 	cacheDir := filepath.Join(dir, "keys")

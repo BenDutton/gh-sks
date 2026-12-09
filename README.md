@@ -40,17 +40,19 @@ gh-sks check [<file>|-]                         # validate a mapping file
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
 gh-sks keys <linux_user>                        # show cached keys for a user
+sudo gh-sks status                              # show sync, cached key, timer and sshd health
 gh-sks who <fingerprint>                        # show who owns a key fingerprint
 sudo gh-sks logins [--since <time>]             # show recent logins and their GitHub users
 sudo gh-sks update                              # update to the latest release
 sudo gh-sks uninstall                           # remove gh-sks, timer, sshd config, and cache
 ```
 
-To check sync logs or timer status:
+To check health at a glance, run `sudo gh-sks status`. It reports when each mapping's keys were last fetched successfully, mappings with missing keys or failed or stale syncs, whether `gh-sks.timer` is enabled and running, and whether `sshd` is effectively using gh-sks. It only reads local state, so it works while GitHub is unreachable. It exits with status 1 when it finds a problem, so you can use it in monitoring. Without `sudo`, the effective `sshd` check is skipped and listed as not checked.
+
+For full sync logs:
 
 ```bash
 journalctl -u gh-sks
-systemctl status gh-sks.timer
 ```
 
 You can also edit `/etc/gh-sks/github_authorized_users` directly, using one `<linux_user> <github_user>` pair per line (`#` comments and blank lines are ignored):
@@ -132,7 +134,7 @@ sudo gh-sks add deploy contractor --from 10.8.0.0/16,203.0.113.7
 - **With expirations:** `expires=` and `from=` can be combined on one line, in either order, e.g. `deploy contractor expires=2025-06-30T17:00:00Z from=10.8.0.0/16`.
 - **Changing it:** run `gh-sks add` again for the same pair to replace the restriction, or without `--from` to remove it. Like `--expires`, re-adding sets both options at once, so pass both if you want to keep both. `gh-sks list` shows each mapping's restriction (`any` when unrestricted).
 - **Applying changes:** the restriction is stored with the cached keys, so a change takes effect at the next successful sync, or right away with `sudo gh-sks sync`. If GitHub is unreachable during a sync, the cached keys are kept and updated with the new restriction.
-- **The same key in several mappings:** sshd accepts a key if *any* of its lines permits the connection, so an unrestricted (or differently restricted) copy of a key would silently widen a restricted one. If one Linux user would receive the same public key from mappings with different restrictions (no restriction counts as one), gh-sks serves **none** of that key's lines and logs a warning naming the key's fingerprint, the GitHub users and the restrictions. The withheld lines stay in the cache as `#gh-sks-withheld` comments, which sshd ignores, so the key stays withheld even if a later sync can't reach GitHub for one of its owners. If a conflicting grant expires or is revoked with `gh-sks remove`, `gh-sks keys` serves the remaining grant's lines again at the next login, without waiting for a sync. If the cache file has been damaged, withheld keys stay withheld until a sync that reaches GitHub rewrites it. If a sync finds a Linux user's cache damaged while GitHub is unreachable for one of its mappings, it clears that user's cached keys and reports an error, because it can't safely rebuild them; that user's GitHub logins resume at the next sync that reaches GitHub. This covers the same pair listed twice with different `from=` values and two GitHub accounts that share a key. Make the `from=` values agree, or remove one mapping, to restore access. A key that only appears under mappings with identical restrictions is served normally, and an expired mapping does not count.
+- **The same key in several mappings:** sshd accepts a key if *any* of its lines permits the connection, so an unrestricted (or differently restricted) copy of a key would silently widen a restricted one. If one Linux user would receive the same public key from mappings with different restrictions (no restriction counts as one), gh-sks serves **none** of that key's lines and logs a warning naming the key's fingerprint, the GitHub users and the restrictions. `gh-sks status` reports the affected mappings as `withheld keys`. The withheld lines stay in the cache as `#gh-sks-withheld` comments, which sshd ignores, so the key stays withheld even if a later sync can't reach GitHub for one of its owners. If a conflicting grant expires or is revoked with `gh-sks remove`, `gh-sks keys` serves the remaining grant's lines again at the next login, without waiting for a sync. If the cache file has been damaged, withheld keys stay withheld until a sync that reaches GitHub rewrites it. If a sync finds a Linux user's cache damaged while GitHub is unreachable for one of its mappings, it clears that user's cached keys and reports an error, because it can't safely rebuild them; that user's GitHub logins resume at the next sync that reaches GitHub. This covers the same pair listed twice with different `from=` values and two GitHub accounts that share a key. Make the `from=` values agree, or remove one mapping, to restore access. A key that only appears under mappings with identical restrictions is served normally, and an expired mapping does not count.
 - **Manual keys:** the restriction only covers keys gh-sks serves. A copy of the same key in `~/.ssh/authorized_keys` without `from=` still lets it log in from anywhere, so remove or restrict such copies yourself.
 - **Invalid values:** `gh-sks add` refuses them, and `gh-sks check` reports them. A line with an invalid `from=` in the file is skipped during sync with a warning that says why, so that mapping grants no access.
 
