@@ -873,3 +873,18 @@ func TestRetentionKeepsOpenPeriods(t *testing.T) {
 		t.Errorf("history lacks %q:\n%s", want, readHist(t, hist))
 	}
 }
+
+// When a sync closes one period and opens the next at the same second, the
+// open one is the owner's latest.
+func TestLatestPrefersOpenPeriodOnTie(t *testing.T) {
+	ts := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for _, entries := range [][]HistoryEntry{
+		{{Fingerprint: fpA, LinuxUser: "d", GitHubUser: "u", LastSeen: ts}, {Fingerprint: fpA, LinuxUser: "d", GitHubUser: "u", LastSeen: ts, Open: true}},
+		{{Fingerprint: fpA, LinuxUser: "d", GitHubUser: "u", LastSeen: ts, Open: true}, {Fingerprint: fpA, LinuxUser: "d", GitHubUser: "u", LastSeen: ts}},
+	} {
+		i := latestEntries(entries)[ownerKey{fpA, "d", "u"}]
+		if !entries[i].Open {
+			t.Errorf("latestEntries picked the closed period of %+v", entries)
+		}
+	}
+}

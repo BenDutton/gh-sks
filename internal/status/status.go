@@ -235,6 +235,7 @@ func Check(ctx context.Context, opts Options) *Report {
 	r.checkMappings(opts, mappings, pol, st, consistent)
 	r.checkUnconfiguredCache(opts, mappings, pol, consistent)
 	r.checkCacheAccess(opts)
+	r.checkPolicyAccess(opts)
 	if release != nil {
 		release()
 	}
@@ -423,11 +424,30 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, pol poli
 			continue
 		}
 
+		// Keys that have not synced within max_stale stay cached, but
+		// logins refuse them, whatever the fetch history says or whether
+		// there is one: the cached sync times alone decide.
+		pastMaxStale := haveSynced && ms.MaxStale.Stale(synced, r.Now)
+		cacheAge := func() {
+			if !haveSynced || synced.IsZero() || !ms.MaxStale.Enabled() {
+				return
+			}
+			cutoff := synced.Add(ms.MaxStale.Duration())
+			switch {
+			case pastMaxStale:
+				ms.Status += " (past max_stale, not served)"
+				r.problem("%s: cached keys last synced %s are past max_stale %s and no longer authorize logins (cutoff %s); fix the sync or raise max_stale", label, ago(r.Now, synced), ms.MaxStale, stamp(r.Now, cutoff))
+			case r.Now.Sub(synced) >= ms.MaxStale.Duration()/2:
+				r.problem("%s: cached keys last synced %s stop authorizing logins at %s (max_stale %s) unless a sync succeeds", label, ago(r.Now, synced), stamp(r.Now, cutoff), ms.MaxStale)
+			}
+		}
+
 		if u == nil {
 			ms.Status = "not synced"
 			if st != nil {
 				r.problem("%s: not fetched yet; run 'sudo gh-sks sync'", label)
 			}
+			cacheAge()
 			r.Mappings = append(r.Mappings, ms)
 			continue
 		}
@@ -445,7 +465,9 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, pol poli
 			// means keys GitHub no longer lists, such as a removed key,
 			// still authorize logins.
 			switch {
-			case !consistent:
+			case !consistent, pastMaxStale:
+				// Keys withheld for max_stale are reported below,
+				// not as missing.
 			case ms.CachedKeys == 0:
 				ms.Status = "missing keys"
 				r.problem("%s: %d key(s) on GitHub but none cached; run 'sudo gh-sks sync'", label, u.Keys)
@@ -472,18 +494,7 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, pol poli
 			}
 			r.problem("%s: last fetch failed (%s); %d cached key(s) still in use, %s", label, u.Error, max(ms.CachedKeys, 0), last)
 		}
-		// Keys that have not synced within max_stale stay cached, but
-		// logins refuse them, whatever the last fetch said.
-		if haveSynced && !synced.IsZero() && ms.MaxStale.Enabled() {
-			cutoff := synced.Add(ms.MaxStale.Duration())
-			switch {
-			case ms.MaxStale.Stale(synced, r.Now):
-				ms.Status += " (past max_stale, not served)"
-				r.problem("%s: cached keys last synced %s are past max_stale %s and no longer authorize logins (cutoff %s); fix the sync or raise max_stale", label, ago(r.Now, synced), ms.MaxStale, stamp(r.Now, cutoff))
-			case r.Now.Sub(synced) >= ms.MaxStale.Duration()/2:
-				r.problem("%s: cached keys last synced %s stop authorizing logins at %s (max_stale %s) unless a sync succeeds", label, ago(r.Now, synced), stamp(r.Now, cutoff), ms.MaxStale)
-			}
-		}
+		cacheAge()
 		if stale && u.Result != syncstate.ResultNotFound {
 			ms.Status += " (stale)"
 			if u.Result == syncstate.ResultOK || u.Result == syncstate.ResultNoKeys {

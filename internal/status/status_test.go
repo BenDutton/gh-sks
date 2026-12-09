@@ -1171,3 +1171,54 @@ func TestMaxStale(t *testing.T) {
 		t.Errorf("output lacks a MAX STALE column:\n%s", out.String())
 	}
 }
+
+// A successful fetch whose keys have since passed max_stale leaves them
+// cached but withheld: they are reported as past max_stale, not missing.
+// The cache's sync times alone decide, so the report does not depend on
+// the fetch history.
+func TestMaxStaleWithoutMissingOrHistory(t *testing.T) {
+	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	f := newFixture(t, "alice octocat max_stale=1h\nbob ghost max_stale=1h\n")
+	syncedAt := now.Add(-3 * time.Hour).Format(time.RFC3339)
+	f.cache(t, "alice", key+" synced="+syncedAt+" github:octocat\n")
+	f.cache(t, "bob", key+" synced="+syncedAt+" github:ghost\n")
+	// octocat's last fetch succeeded (3h ago); ghost has no fetch history.
+	f.state(t, synced(3*time.Hour, map[string]*syncstate.User{"octocat": ok(3*time.Hour, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: cached keys last synced 3h0m ago are past max_stale 1h")
+	assertProblem(t, r, "bob <- ghost: cached keys last synced 3h0m ago are past max_stale 1h")
+	for _, p := range r.Problems {
+		if strings.Contains(p, "none cached") || strings.Contains(p, "are cached") {
+			t.Errorf("withheld keys reported as missing: %q", p)
+		}
+	}
+}
+
+// 'gh-sks keys' reads the mapping file and settings as the service account,
+// so status reports files that account cannot read.
+func TestPolicyFilesUnreadableByServiceAccount(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	settings := filepath.Join(filepath.Dir(f.opts.Paths.ConfigFile), "gh-sks.conf")
+	write(t, settings, "max_stale = 1h\n")
+	f.opts.Paths.SettingsFile = settings
+	for _, p := range []string{f.opts.Paths.ConfigFile, settings} {
+		if err := os.Chmod(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// t.TempDir creates 0700 directories; let any account traverse them,
+	// so only the files' own modes are in question.
+	for d := filepath.Dir(f.opts.Paths.ConfigFile); d != os.TempDir() && d != "/"; d = filepath.Dir(d) {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An account that neither owns the files nor shares their group.
+	f.opts.ServiceAccount = func() (*Account, error) {
+		return &Account{Name: "gh-sks", UID: os.Getuid() + 1000, GIDs: []int{os.Getgid() + 1000}}, nil
+	}
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "gh-sks cannot read "+f.opts.Paths.ConfigFile)
+	assertProblem(t, r, "gh-sks cannot read "+settings)
+}

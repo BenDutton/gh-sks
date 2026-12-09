@@ -159,7 +159,9 @@ func latestEntries(entries []HistoryEntry) map[ownerKey]int {
 	latest := map[ownerKey]int{}
 	for i, e := range entries {
 		k := ownerKey{e.Fingerprint, e.LinuxUser, e.GitHubUser}
-		if j, ok := latest[k]; !ok || e.LastSeen.After(entries[j].LastSeen) {
+		// On a tie (a sync closed one period and opened the next at the
+		// same second) the open period is the latest.
+		if j, ok := latest[k]; !ok || e.LastSeen.After(entries[j].LastSeen) || (e.LastSeen.Equal(entries[j].LastSeen) && e.Open && !entries[j].Open) {
 			latest[k] = i
 		}
 	}
