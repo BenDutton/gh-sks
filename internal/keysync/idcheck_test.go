@@ -886,3 +886,45 @@ func TestForgetIDCheck(t *testing.T) {
 		t.Errorf("state = %v, want only other", got)
 	}
 }
+
+// hookIDs runs hook before answering a lookup for name.
+type hookIDs struct {
+	*fakeIDs
+	name string
+	hook func()
+}
+
+func (h hookIDs) LookupUser(ctx context.Context, name, etag string) (github.UserLookup, error) {
+	if name == h.name {
+		h.hook()
+	}
+	return h.fakeIDs.LookupUser(ctx, name, etag)
+}
+
+func TestRunKeepsCheckClearedByRepinDuringSync(t *testing.T) {
+	// A recent check rejected alice's pin 1 (account 2 held octocat). While
+	// this sync runs, the admin confirms account 1 with 'add --repin',
+	// which clears that check. The sync must not write it back, nor report
+	// the stale rejection as a mismatch.
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	opts, logs := pinnedSetup(t, "alice octocat id=1\nbob other id=5\n")
+	opts.Now = func() time.Time { return now }
+	opts.CacheLockPath = filepath.Join(filepath.Dir(opts.ConfigPath), "cache.lock")
+	state := map[string]idRecord{"octocat": {ID: 2, Checked: now.Add(-time.Minute), Pins: []int64{1}}}
+	if err := saveIDState(opts.IDStatePath, state, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}, "other": []string{"ssh-ed25519 B"}}
+	opts.IDChecker = hookIDs{&fakeIDs{users: map[string]any{"octocat": int64(1), "other": int64(5)}}, "other", func() {
+		if err := ForgetIDCheck(opts.IDStatePath, "octocat", -1, -1); err != nil {
+			t.Error(err)
+		}
+	}}
+	_ = Run(context.Background(), opts)
+	if got := loadIDState(opts.IDStatePath, slog.New(slog.NewTextHandler(io.Discard, nil))); func() bool { _, ok := got["octocat"]; return ok }() {
+		t.Errorf("state = %+v, want octocat's cleared check to stay cleared", got)
+	}
+	if strings.Contains(logs.String(), "different account") {
+		t.Errorf("cleared rejection reported as a mismatch:\n%s", logs)
+	}
+}

@@ -3,6 +3,7 @@ package keysync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -238,9 +239,38 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 	idState := loadIDState(opts.IDStatePath, log)
 	before := maps.Clone(idState)
 	ids, renamed := checkIDs(ctx, opts.IDChecker, want, idState, now, opts.IDCheckInterval, log)
-	if !opts.DryRun && opts.IDStatePath != "" && !maps.EqualFunc(before, idState, sameRecord) {
-		if err := saveIDState(opts.IDStatePath, idState, opts.Cache.UID, opts.Cache.GID); err != nil {
-			errs = append(errs, fmt.Errorf("saving GitHub user ID state: %w", err))
+	// saveIDs writes the ID state. With a cache lock it runs under that
+	// lock, which 'add --repin' also holds when it clears a username's
+	// check: a check cleared since this run loaded the state stays
+	// cleared, and this run treats it as unverified rather than reusing it.
+	saveIDs := func() {
+		if opts.DryRun || opts.IDStatePath == "" {
+			return
+		}
+		changed := !maps.EqualFunc(before, idState, sameRecord)
+		if data, err := readIDState(opts.IDStatePath); err == nil {
+			var disk idStateFile
+			if json.Unmarshal(data, &disk) == nil {
+				for name := range before {
+					if _, kept := disk.Users[name]; kept {
+						continue
+					}
+					if _, ok := idState[name]; ok {
+						delete(idState, name)
+						changed = true
+					}
+					if _, ok := ids[name]; ok {
+						err := errors.New("GitHub user ID check cleared by 'gh-sks add --repin' during this sync; the next sync checks it")
+						ids[name] = idStatus{err: err}
+						errs = append(errs, fmt.Errorf("github %s: %w", name, err))
+					}
+				}
+			}
+		}
+		if changed {
+			if err := saveIDState(opts.IDStatePath, idState, opts.Cache.UID, opts.Cache.GID); err != nil {
+				errs = append(errs, fmt.Errorf("saving GitHub user ID state: %w", err))
+			}
 		}
 	}
 	for _, gh := range slices.Sorted(maps.Keys(ids)) {
@@ -259,6 +289,7 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 		// Deferred after unlock, so it runs first: the state is saved while
 		// the cache lock is still held.
 		defer func() { rec.save(retErr) }()
+		saveIDs()
 		// The config may have changed while keys were being fetched. Commit
 		// only what it says now, so a concurrent 'gh-sks remove' cannot be
 		// undone and a changed expiration is honoured. Pairs whose GitHub
@@ -275,6 +306,8 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 			_, ok := results[m.GitHubUser]
 			return !ok
 		})
+	} else {
+		saveIDs()
 	}
 
 	// On the first sync with history enabled (such as right after an
