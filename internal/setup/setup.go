@@ -43,6 +43,7 @@ type Paths struct {
 	StateDir    string
 	CacheDir    string
 	LockFile    string
+	StateFile   string
 	HistoryFile string
 	CacheLock   string
 	SystemdDir  string
@@ -61,6 +62,7 @@ var Default = Paths{
 	StateDir:    "/var/lib/gh-sks",
 	CacheDir:    "/var/lib/gh-sks/keys",
 	LockFile:    "/var/lib/gh-sks/sync.lock",
+	StateFile:   "/var/lib/gh-sks/status.json",
 	HistoryFile: "/var/lib/gh-sks/fingerprints",
 	CacheLock:   "/var/lib/gh-sks/cache.lock",
 	SystemdDir:  "/etc/systemd/system",
@@ -574,7 +576,7 @@ func (in *Installer) installSSHD(ctx context.Context) (ok bool, err error) {
 	if err := atomicfile.Write(p.SSHDDropIn, []byte(SSHDDropIn(p.Binary)), 0o644, -1, -1, nil); err != nil {
 		return false, err
 	}
-	if err := in.Run(ctx, sshdPath(), "-t"); err != nil {
+	if err := in.Run(ctx, SSHDPath(), "-t"); err != nil {
 		if hadPrev {
 			_ = atomicfile.Write(p.SSHDDropIn, prevDropIn, 0o644, -1, -1, nil)
 			return false, fmt.Errorf("sshd rejected the gh-sks config (previous drop-in restored): %w", err)
@@ -594,7 +596,7 @@ func (in *Installer) installSSHD(ctx context.Context) (ok bool, err error) {
 
 func (in *Installer) verifyEffectiveSSHD(ctx context.Context) bool {
 	p := in.Paths
-	sshd := sshdPath()
+	sshd := SSHDPath()
 	ok := true
 	checked := false
 
@@ -638,7 +640,8 @@ func (in *Installer) verifyEffectiveSSHD(ctx context.Context) bool {
 	return ok
 }
 
-func sshdPath() string {
+// SSHDPath returns the sshd binary to query.
+func SSHDPath() string {
 	if p, err := exec.LookPath("sshd"); err == nil {
 		return p
 	}
