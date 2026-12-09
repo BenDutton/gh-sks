@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/attribution"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/keycache"
 )
@@ -343,5 +344,41 @@ func TestRunCommitsExpiryChangedDuringFetch(t *testing.T) {
 	}
 	if got, want := read(t, cache, "alice"), "ssh-ed25519 A github:octocat expires=2030-06-01T00:00:00Z\n"; got != want {
 		t.Errorf("alice = %q, want %q", got, want)
+	}
+}
+
+// Remove closes the revoked key's history period, so re-adding and syncing
+// the mapping before the next scheduled sync starts a new period instead of
+// covering the time access was revoked.
+func TestRemoveClosesHistoryPeriod(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	opts, _ := setupRemove(t, "deploy contractor\n", map[string][]string{
+		"deploy": {keycache.Line(key, "contractor", time.Time{})},
+	})
+	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	opts.Fetcher = fakeFetcher{"contractor": []string{key}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+
+	ro := removeOpts(opts)
+	ro.HistoryPath = opts.HistoryPath
+	if removed, err := Remove(context.Background(), ro, mapping(t, "deploy", "contractor")); err != nil || !removed {
+		t.Fatalf("Remove = %v, %v", removed, err)
+	}
+	hist, err := attribution.ReadHistory(opts.HistoryPath)
+	if err != nil || len(hist) != 1 || hist[0].Open {
+		t.Fatalf("history after remove = %+v, %v; want one closed period", hist, err)
+	}
+
+	// Re-add and sync right away: a second period, not an extended one.
+	if err := os.WriteFile(opts.ConfigPath, []byte("deploy contractor\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if hist, err := attribution.ReadHistory(opts.HistoryPath); err != nil || len(hist) != 2 {
+		t.Errorf("history after re-add = %+v, %v; want 2 periods", hist, err)
 	}
 }

@@ -107,10 +107,8 @@ func (a *app) logins(ctx context.Context, args []string) error {
 	if err := fset.Parse(args); err != nil || fset.NArg() != 0 || strings.TrimSpace(*since) == "" {
 		return loginsUsage
 	}
-	idx, err := a.index(ctx)
-	if err != nil {
-		return err
-	}
+	// Read the journal before the cache and history, so ownership changes
+	// that preceded any login read here are already in the index.
 	logins, err := attribution.ReadLogins(ctx, a.journal, *since)
 	if err != nil {
 		return err
@@ -118,6 +116,10 @@ func (a *app) logins(ctx context.Context, args []string) error {
 	if len(logins) == 0 {
 		fmt.Fprintf(a.stdout, "No SSH public-key logins in the journal (--since %s).\n", *since)
 		return nil
+	}
+	idx, err := a.index(ctx)
+	if err != nil {
+		return err
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "TIME\tLINUX USER\tGITHUB USER\tFROM")

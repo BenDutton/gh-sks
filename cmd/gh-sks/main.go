@@ -286,6 +286,8 @@ func (a *app) remove(ctx context.Context, args []string) error {
 		ConfigPath:    a.paths.ConfigFile,
 		Cache:         a.cache(),
 		CacheLockPath: a.paths.CacheLock,
+		HistoryPath:   a.paths.HistoryFile,
+		Logger:        a.log,
 	}
 	// The cache tree is writable by the service account, so never touch it
 	// with root credentials: a compromised service account could plant
