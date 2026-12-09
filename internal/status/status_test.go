@@ -1150,3 +1150,51 @@ func TestWithheldKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestWithheldKeysDuringOutage(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	f := newFixture(t, "alice octocat from=10.8.0.0/16\nalice defunkt\n")
+	f.cache(t, "alice", `#gh-sks-withheld from="10.8.0.0/16" `+key+" github:octocat\n"+
+		"#gh-sks-withheld "+key+" github:defunkt\n")
+	failed := func() *syncstate.User {
+		return &syncstate.User{Result: syncstate.ResultError, LastAttempt: *at(time.Minute), LastSuccess: at(time.Hour), Error: "timeout"}
+	}
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": failed(), "defunkt": failed()}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: 1 cached key(s) withheld because alice is also granted the same key under a different from= restriction")
+	assertProblem(t, r, "alice <- defunkt: 1 cached key(s) withheld")
+}
+
+func TestWithheldKeysCountDistinctKeys(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	f := newFixture(t, "alice octocat from=10.8.0.0/16\nalice defunkt\n")
+	// The same withheld key twice under one grant, and a second GitHub key
+	// that is missing from the cache.
+	f.cache(t, "alice", `#gh-sks-withheld from="10.8.0.0/16" `+key+" github:octocat\n"+
+		`#gh-sks-withheld from="10.8.0.0/16" `+key+" other-comment github:octocat\n"+
+		"#gh-sks-withheld "+key+" github:defunkt\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 2), "defunkt": ok(time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: 2 key(s) on GitHub but none cached")
+	for _, m := range r.Mappings {
+		want := map[string]string{"octocat": "missing keys", "defunkt": "withheld keys"}[m.GitHubUser]
+		if m.Status != want {
+			t.Errorf("%s <- %s status = %q, want %q", m.LinuxUser, m.GitHubUser, m.Status, want)
+		}
+	}
+}
+
+func TestChangedRestrictionNotYetSynced(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	f := newFixture(t, "alice octocat from=10.8.0.0/16\n")
+	f.cache(t, "alice", key+" github:octocat\n") // synced before from= was added
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: 1 cached key(s) still authorize logins from any address, but the config now has a different from= restriction; run 'sudo gh-sks sync'")
+	if len(r.Mappings) != 1 || r.Mappings[0].Status != "missing keys" || r.Mappings[0].CachedKeys != 0 {
+		t.Errorf("mappings = %+v, want alice <- octocat missing keys", r.Mappings)
+	}
+}

@@ -8,6 +8,7 @@ package status
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -334,8 +335,8 @@ func (r *Report) checkLinuxUsers(opts Options, mappings []config.Mapping) {
 func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *syncstate.State, consistent bool) {
 	cache := keycache.Cache{Dir: opts.Paths.CacheDir, UID: -1, GID: -1}
 	type cached struct {
-		byUser   map[string]int // keys that still authorize logins
-		withheld map[string]int // live keys held back by conflicting from= restrictions
+		byGrant  map[grant]int // keys that still authorize logins
+		withheld map[grant]int // live keys held back by conflicting from= restrictions
 		err      error
 	}
 	cachedFor := map[string]cached{}
@@ -347,7 +348,7 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 		c, ok := cachedFor[m.LinuxUser]
 		if !ok {
 			data, err := cache.Read(m.LinuxUser)
-			c = cached{byUser: activeKeysByGitHubUser(data, r.Now), withheld: withheldKeysByGitHubUser(data, r.Now), err: err}
+			c = cached{byGrant: activeKeysByGrant(data, r.Now), withheld: withheldKeysByGrant(data, r.Now), err: err}
 			cachedFor[m.LinuxUser] = c
 			if err != nil {
 				r.problem("Cannot read cached keys for %s: %v", m.LinuxUser, err)
@@ -356,7 +357,10 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 		if c.err != nil {
 			ms.CachedKeys = -1
 		} else {
-			ms.CachedKeys = c.byUser[m.GitHubUser]
+			// Keys cached under another from= value do not count: they
+			// carry a restriction the config no longer has, which
+			// checkUnconfiguredCache reports.
+			ms.CachedKeys = c.byGrant[grant{m.GitHubUser, m.From}]
 		}
 
 		var u *syncstate.User
@@ -407,7 +411,7 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			// still authorize logins.
 			switch {
 			case !consistent:
-			case ms.CachedKeys < u.Keys && ms.CachedKeys+c.withheld[m.GitHubUser] >= u.Keys:
+			case ms.CachedKeys < u.Keys && ms.CachedKeys+c.withheld[grant{m.GitHubUser, m.From}] >= u.Keys:
 				// Sync withheld them on purpose; another sync does not help.
 				ms.Status = "withheld keys"
 				r.problem("%s: %d key(s) withheld because %s is also granted the same key under a different from= restriction; give every mapping that shares the key the same from= value", label, u.Keys-ms.CachedKeys, m.LinuxUser)
@@ -436,6 +440,9 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 				last = "last successful fetch " + ago(r.Now, *u.LastSuccess)
 			}
 			r.problem("%s: last fetch failed (%s); %d cached key(s) still in use, %s", label, u.Error, max(ms.CachedKeys, 0), last)
+		}
+		if w := c.withheld[grant{m.GitHubUser, m.From}]; w > 0 && u.Result != syncstate.ResultOK {
+			r.problem("%s: %d cached key(s) withheld because %s is also granted the same key under a different from= restriction", label, w, m.LinuxUser)
 		}
 		if stale && u.Result != syncstate.ResultNotFound {
 			ms.Status += " (stale)"
@@ -780,41 +787,61 @@ func until(now, t time.Time) string {
 	}
 }
 
-// activeKeysByGitHubUser counts cached keys per GitHub user, ignoring keys
-// whose grant has expired since 'gh-sks keys' no longer serves them.
-func activeKeysByGitHubUser(data []byte, now time.Time) map[string]int {
-	counts := map[string]int{}
+// grant identifies the cached keys of one mapping: the GitHub user and its
+// canonical from= value ("" if unrestricted).
+type grant struct{ gh, from string }
+
+// activeKeysByGrant counts cached keys per grant, ignoring keys whose grant
+// has expired since 'gh-sks keys' no longer serves them.
+func activeKeysByGrant(data []byte, now time.Time) map[grant]int {
+	counts := map[grant]int{}
 	for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
 		if ignoredBySSHD(line) || !validKey(line) {
 			continue
 		}
 		if e, ok, err := keycache.ParseLine(line); ok && err == nil {
-			counts[e.GitHubUser]++
+			counts[grant{e.GitHubUser, e.From}]++
 		}
 	}
 	return counts
 }
 
-// withheldKeysByGitHubUser counts unexpired keys per GitHub user that sync
+// withheldKeysByGrant counts distinct unexpired keys per grant that sync
 // withheld because the Linux user is granted the same key under
 // conflicting from= restrictions, and that 'gh-sks keys' does not serve.
-func withheldKeysByGitHubUser(data []byte, now time.Time) map[string]int {
+func withheldKeysByGrant(data []byte, now time.Time) map[grant]int {
 	served := map[string]bool{}
 	for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
 		served[line] = true
 	}
-	counts := map[string]int{}
+	type withheldKey struct {
+		g  grant
+		id string
+	}
+	seen := map[withheldKey]bool{}
+	counts := map[grant]int{}
 	for _, line := range strings.Split(string(data), "\n") {
 		e, ok, err := keycache.ParseLine(line)
 		if !ok || err != nil || !e.Withheld || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
 			continue
 		}
 		e.Withheld = false
-		if !served[e.String()] {
-			counts[e.GitHubUser]++
+		k := withheldKey{grant{e.GitHubUser, e.From}, keycache.KeyID(e.Key)}
+		if served[e.String()] || seen[k] {
+			continue
 		}
+		seen[k] = true
+		counts[k.g]++
 	}
 	return counts
+}
+
+// fromText describes a cached from= value for a problem message.
+func fromText(from string) string {
+	if from == "" {
+		return "from any address"
+	}
+	return "only from " + from
 }
 
 // ignoredBySSHD reports whether sshd skips line when reading the keys
@@ -843,6 +870,7 @@ func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping,
 	mapped := map[string]bool{}
 	for _, m := range mappings {
 		configured[m.LinuxUser+"\x00"+m.GitHubUser] = true
+		configured[m.LinuxUser+"\x00"+m.GitHubUser+"\x00"+m.From] = true
 		mapped[m.LinuxUser] = true
 	}
 	for _, linuxUser := range users {
@@ -856,6 +884,7 @@ func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping,
 			continue
 		}
 		counts := map[string]int{}
+		outdated := map[grant]int{}
 		untagged := 0
 		for _, line := range strings.Split(string(keycache.Active(data, r.Now)), "\n") {
 			if ignoredBySSHD(line) || !validKey(line) {
@@ -867,10 +896,18 @@ func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping,
 				untagged++
 			case !configured[linuxUser+"\x00"+e.GitHubUser]:
 				counts[e.GitHubUser]++
+			case !configured[linuxUser+"\x00"+e.GitHubUser+"\x00"+e.From]:
+				// The mapping's from= changed since the last sync.
+				outdated[grant{e.GitHubUser, e.From}]++
 			}
 		}
 		for _, gh := range slices.Sorted(maps.Keys(counts)) {
 			r.problem("%s <- %s: not in the config but %d cached key(s) still authorize logins; run 'sudo gh-sks sync' to revoke them", linuxUser, gh, counts[gh])
+		}
+		for _, g := range slices.SortedFunc(maps.Keys(outdated), func(a, b grant) int {
+			return cmp.Or(cmp.Compare(a.gh, b.gh), cmp.Compare(a.from, b.from))
+		}) {
+			r.problem("%s <- %s: %d cached key(s) still authorize logins %s, but the config now has a different from= restriction; run 'sudo gh-sks sync' to apply it", linuxUser, g.gh, outdated[g], fromText(g.from))
 		}
 		if untagged > 0 {
 			r.problem("%s: %d cached key(s) not added by gh-sks still authorize logins; run 'sudo gh-sks sync' to remove them", linuxUser, untagged)
