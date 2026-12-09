@@ -1,8 +1,10 @@
 // Package config reads and edits the gh-sks mapping file.
 //
-// The file contains one
-// "<linux_user> <github_username> [id=<github_user_id>] [expires=<RFC 3339>]"
-// mapping per line. Blank lines and lines starting with # are ignored.
+// The file contains one "<linux_user> <github_username> [key=value ...]"
+// mapping per line, such as "deploy octocat id=583231
+// expires=2025-06-30T17:00:00Z". Blank lines and lines starting with # are
+// ignored. The optional key=value fields may appear in any order; Fields
+// lists the keys that are recognised.
 package config
 
 import (
@@ -145,8 +147,52 @@ func (m Mapping) Equal(o Mapping) bool {
 
 // File is the parsed content of a mapping file.
 type File struct {
-	Mappings  []Mapping
-	Malformed []string
+	Mappings []Mapping
+	// Lines[i] is the 1-based line number of Mappings[i].
+	Lines []int
+	// Malformed lists the lines that are neither a mapping, a comment nor
+	// blank. They grant nothing.
+	Malformed []LineError
+}
+
+// LineError describes a malformed line of a mapping file.
+type LineError struct {
+	Line int    // 1-based line number
+	Text string // the line as written
+	Err  error
+}
+
+func (e LineError) Error() string { return fmt.Sprintf("line %d: %v", e.Line, e.Err) }
+
+func (e LineError) Unwrap() error { return e.Err }
+
+// Field describes an optional key=value field of a mapping line.
+type Field struct {
+	Key string
+	// Set validates value and stores it in m.
+	Set func(m *Mapping, value string) error
+}
+
+// Fields is the registry of optional key=value fields. A line with any other
+// key is malformed.
+var Fields = []Field{
+	{Key: "id", Set: func(m *Mapping, v string) (err error) {
+		m.ID, err = ParseID(v)
+		return err
+	}},
+	{Key: "expires", Set: func(m *Mapping, v string) (err error) {
+		m.Expires, err = ParseExpiry(v)
+		return err
+	}},
+}
+
+func lookupField(key string) (Field, bool) {
+	for _, f := range Fields {
+		if f.Key == key {
+			return f, true
+		}
+	}
+	return Field{}, false
 }
 
 var githubUserRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
@@ -173,47 +219,50 @@ func parseLine(line string) (m Mapping, skip bool, err error) {
 		return Mapping{}, true, nil
 	}
 	fields := strings.Fields(trimmed)
-	if len(fields) < 2 || len(fields) > 4 {
-		return Mapping{}, false, fmt.Errorf("expected 2 to 4 fields, got %d", len(fields))
+	if len(fields) < 2 {
+		return Mapping{}, false, fmt.Errorf("expected <linux_user> <github_user> [key=value ...], got 1 field")
 	}
 	m, err = NewMapping(fields[0], fields[1])
 	if err != nil {
 		return Mapping{}, false, err
 	}
-	var haveID, haveExpires bool
-	for _, f := range fields[2:] {
-		if v, ok := strings.CutPrefix(f, IDPrefix); ok && !haveID {
-			haveID = true
-			if m.ID, err = ParseID(v); err != nil {
-				return Mapping{}, false, err
-			}
-			continue
+	seen := map[string]bool{}
+	for _, kv := range fields[2:] {
+		key, val, ok := strings.Cut(kv, "=")
+		if !ok {
+			return Mapping{}, false, fmt.Errorf("unexpected field %q: want key=value", kv)
 		}
-		if v, ok := strings.CutPrefix(f, ExpiresPrefix); ok && !haveExpires {
-			haveExpires = true
-			if m.Expires, err = ParseExpiry(v); err != nil {
-				return Mapping{}, false, err
-			}
-			continue
+		f, known := lookupField(key)
+		if !known {
+			return Mapping{}, false, fmt.Errorf("unknown field %q", key)
 		}
-		return Mapping{}, false, fmt.Errorf("unexpected field %q", f)
+		if seen[key] {
+			return Mapping{}, false, fmt.Errorf("duplicate field %q", key)
+		}
+		seen[key] = true
+		if err := f.Set(&m, val); err != nil {
+			return Mapping{}, false, err
+		}
 	}
 	return m, false, nil
 }
 
-// Parse reads mappings from r.
+// Parse reads mappings from r. Malformed lines are recorded in
+// File.Malformed rather than returned as an error, so one bad line never
+// stops the other mappings from working; the error is only for reading r.
 func Parse(r io.Reader) (File, error) {
 	var f File
 	sc := bufio.NewScanner(r)
-	for sc.Scan() {
+	for n := 1; sc.Scan(); n++ {
 		line := sc.Text()
 		m, skip, err := parseLine(line)
 		switch {
 		case skip:
 		case err != nil:
-			f.Malformed = append(f.Malformed, line)
+			f.Malformed = append(f.Malformed, LineError{Line: n, Text: line, Err: err})
 		default:
 			f.Mappings = append(f.Mappings, m)
+			f.Lines = append(f.Lines, n)
 		}
 	}
 	return f, sc.Err()

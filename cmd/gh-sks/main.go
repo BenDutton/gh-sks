@@ -22,6 +22,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/check"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/keycache"
@@ -48,6 +49,8 @@ Commands:
   pin <linux_user> <github_user> | --all
                                       Pin existing mappings to their GitHub user ID
   list                                List configured mappings
+  check [--strict] [--quiet] [--no-local] [<file>|-]
+                                      Validate a mapping file without applying it
   sync [--dry-run]                    Refresh cached keys from GitHub now
   keys <linux_user>                   Print cached keys (used by sshd)
   install                             Install or repair the system integration
@@ -70,6 +73,12 @@ type app struct {
 	log    *slog.Logger
 	clock  func() time.Time // defaults to time.Now
 	github userLookup       // defaults to the GitHub API
+
+	// Used by check; nil means os.Stdin and os/user.
+	stdin       io.Reader
+	lookupUser  func(string) (*user.User, error)
+	lookupGroup func(string) (*user.Group, error)
+	groupIDs    func(*user.User) ([]string, error)
 }
 
 // userLookup finds the account that holds a GitHub username.
@@ -132,6 +141,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = a.pin(ctx, rest)
 	case "list":
 		err = a.list(rest)
+	case "check":
+		err = a.check(ctx, rest)
 	case "sync":
 		err = a.sync(ctx, rest)
 	case "keys":
@@ -150,12 +161,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = usageError(fmt.Sprintf("unknown command %q\n\n%s", cmd, usage))
 	}
 
+	return exitCode(a, err)
+}
+
+// exitCode reports err and returns the process exit status for it.
+func exitCode(a *app, err error) int {
 	var ue usageError
+	var es exitStatus
 	switch {
 	case err == nil:
 		return 0
+	case errors.As(err, &es):
+		return int(es)
 	case errors.As(err, &ue):
-		fmt.Fprintf(stderr, "gh-sks: %v\n", err)
+		fmt.Fprintf(a.stderr, "gh-sks: %v\n", err)
 		return 2
 	case errors.Is(err, keysync.ErrLocked):
 		a.log.Warn(err.Error())
@@ -165,6 +184,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 }
+
+// exitStatus ends the command with that status. The command has already
+// reported whatever it needed to.
+type exitStatus int
+
+func (e exitStatus) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
 
 // geteuid is replaced in tests.
 var geteuid = os.Geteuid
@@ -471,6 +496,110 @@ func (a *app) list(args []string) error {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, id, exp)
 	}
 	return tw.Flush()
+}
+
+const checkUsage = usageError("usage: gh-sks check [--strict] [--quiet] [--no-local] [<file>|-]")
+
+// check validates a mapping file with the same parser as sync. It exits 1
+// for errors (and for warnings with --strict) and 2 if the file can't be
+// read. It needs no root and touches nothing but the file it reads.
+func (a *app) check(ctx context.Context, args []string) error {
+	var strict, quiet, noLocal, badArgs bool
+	var pos []string
+	for _, arg := range args {
+		switch arg {
+		case "--strict", "-strict":
+			strict = true
+		case "--quiet", "-quiet", "-q":
+			quiet = true
+		case "--no-local", "-no-local":
+			noLocal = true
+		default:
+			if arg != "-" && strings.HasPrefix(arg, "-") {
+				badArgs = true
+			}
+			pos = append(pos, arg)
+		}
+	}
+	if badArgs || len(pos) > 1 {
+		if quiet {
+			return exitStatus(2)
+		}
+		return checkUsage
+	}
+	path := a.paths.ConfigFile
+	if len(pos) == 1 {
+		path = pos[0]
+	}
+
+	name, in := path, io.Reader(nil)
+	if path == "-" {
+		name, in = "<stdin>", a.stdin
+		if in == nil {
+			in = os.Stdin
+		}
+	} else {
+		fh, err := os.Open(path)
+		if err != nil {
+			if !quiet {
+				fmt.Fprintf(a.stderr, "gh-sks: %v\n", err)
+			}
+			return exitStatus(2)
+		}
+		defer fh.Close()
+		in = fh
+	}
+
+	// main catches SIGINT and SIGTERM to cancel ctx, so a read blocked on a
+	// terminal or pipe must give way to it rather than wait for EOF. The
+	// input is parsed as it is read, so the parser's line-length limit
+	// still applies to an endless stream.
+	res, err := runCancellable(ctx, func() (check.Result, error) {
+		return check.Run(ctx, in, check.Options{
+			Now:         a.now,
+			Local:       !noLocal,
+			LookupUser:  a.lookupUser,
+			LookupGroup: a.lookupGroup,
+			GroupIDs:    a.groupIDs,
+		})
+	})
+	if err != nil {
+		if !quiet {
+			fmt.Fprintf(a.stderr, "gh-sks: reading %s: %v\n", name, err)
+		}
+		return exitStatus(2)
+	}
+	if !quiet {
+		for _, p := range res.Problems {
+			fmt.Fprintln(a.stdout, p.Format(name))
+		}
+	}
+	if res.Errors() || (strict && len(res.Problems) > 0) {
+		return exitStatus(1)
+	}
+	return nil
+}
+
+// runCancellable runs f, or returns ctx's error as soon as it is done. If
+// f is still blocked in a read then, it is abandoned; the process is about
+// to exit.
+func runCancellable[T any](ctx context.Context, f func() (T, error)) (T, error) {
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := f()
+		ch <- result{v, err}
+	}()
+	select {
+	case res := <-ch:
+		return res.v, res.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
 }
 
 func expiresText(t time.Time) string {
