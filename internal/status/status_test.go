@@ -838,3 +838,21 @@ func TestReportTimeTakenAfterLockWait(t *testing.T) {
 		t.Errorf("problems = %q, output:\n%s", r.Problems, out)
 	}
 }
+
+// An expired grant still shows the last successful fetch recorded for its
+// GitHub user, for example one fetched before the grant expired.
+func TestExpiredGrantKeepsFetchHistory(t *testing.T) {
+	// now is 2026-06-01T12:00:00Z; the grant expired at 11:00, after the
+	// last sync at 11:00 - 2h.
+	f := newFixture(t, "bob temp expires=2026-06-01T11:00:00Z\n")
+	f.state(t, synced(2*time.Hour, map[string]*syncstate.User{"temp": ok(2*time.Hour, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	m := findMapping(t, r, "temp")
+	if m.Status != "expired" || m.LastSuccess == nil || !m.LastSuccess.Equal(now.Add(-2*time.Hour)) {
+		t.Errorf("temp = %+v, want expired with last success 2h ago", m)
+	}
+	if out := render(t, r); !strings.Contains(out, "2h0m ago") {
+		t.Errorf("last successful fetch not shown:\n%s", out)
+	}
+}

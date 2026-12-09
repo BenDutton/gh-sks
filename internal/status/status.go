@@ -312,13 +312,23 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			ms.CachedKeys = c.byUser[m.GitHubUser]
 		}
 
+		var u *syncstate.User
+		if st != nil {
+			u = st.Users[m.GitHubUser]
+		}
+
 		// Expired grants are skipped by sync and filtered by 'gh-sks keys',
-		// so they are expected to have no fetch history or usable keys.
+		// so they are expected to have no usable keys. Any fetch history
+		// recorded before the expiration (or for another, active mapping
+		// of the same GitHub user) is still shown.
 		// If the expiration was shortened after the last sync, the cache can
 		// still hold keys tagged with the old, later expiration (or none),
 		// and those keep authorizing logins until the next sync.
 		if m.Expired(r.Now) {
 			ms.Status = "expired"
+			if u != nil {
+				ms.LastSuccess = u.LastSuccess
+			}
 			if ms.CachedKeys > 0 {
 				ms.Status = "expired (keys still active)"
 				r.problem("%s: grant expired %s but %d cached key(s) still authorize logins; run 'sudo gh-sks sync' to apply the expiration", label, ago(r.Now, m.Expires), ms.CachedKeys)
@@ -327,10 +337,6 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			continue
 		}
 
-		var u *syncstate.User
-		if st != nil {
-			u = st.Users[m.GitHubUser]
-		}
 		if u == nil {
 			ms.Status = "not synced"
 			if st != nil {
