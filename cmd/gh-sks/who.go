@@ -73,16 +73,11 @@ func (a *app) who(ctx context.Context, args []string) error {
 		return errNoMatch
 	}
 	now := a.now()
-	policies := map[string]keycache.Policy{}
+	policyFor := a.loginPolicies() // one read of the config for all users
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tSTATUS")
 	for _, m := range matches {
-		p, ok := policies[m.LinuxUser]
-		if !ok {
-			p = a.loginPolicy(m.LinuxUser)
-			policies[m.LinuxUser] = p
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now, p))
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now, policyFor(m.LinuxUser)))
 	}
 	return tw.Flush()
 }

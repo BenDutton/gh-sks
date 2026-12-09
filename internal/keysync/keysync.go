@@ -74,7 +74,8 @@ type fetchResult struct {
 // keys only for the failing configured GitHub user so an outage cannot lock
 // anyone out or retain keys from removed mappings. Preserved keys keep the
 // time they were last fetched, so only users fetched in this run are
-// refreshed, and keys older than their max_stale are dropped.
+// refreshed. Keys older than their max_stale are kept but logged; logins
+// refuse them.
 func Run(ctx context.Context, opts Options) error {
 	log := opts.Logger
 	if log == nil {
@@ -233,16 +234,21 @@ func Run(ctx context.Context, opts Options) error {
 				}
 				limit := pairs.MaxStaleFor(name, gh, settings, commitNow)
 				ml.Error("Failed to fetch keys", "last_synced", config.FormatExpiry(synced), "err", r.err)
-				if limit.Stale(synced, commitNow) {
+				// Stale keys stay in the cache with their sync time; logins
+				// refuse them. Deleting them here could race an admin
+				// raising max_stale (logins read it directly), and would lose
+				// keys that a higher limit or the next successful sync would
+				// restore.
+				switch {
+				case limit.Stale(synced, commitNow):
 					ml.Error("Cached keys are older than max_stale and are no longer served",
-						"last_synced", config.FormatExpiry(synced), "max_stale", limit.String())
-					continue
-				}
-				if limit.Enabled() && commitNow.Sub(synced) >= limit.Duration()/2 {
+						"last_synced", config.FormatExpiry(synced), "max_stale", limit.String(),
+						"cutoff", config.FormatExpiry(synced.Add(limit.Duration())))
+				case limit.Enabled() && commitNow.Sub(synced) >= limit.Duration()/2:
 					ml.Warn("Keeping cached keys, but they will stop being served at the cutoff unless a sync succeeds",
 						"last_synced", config.FormatExpiry(synced), "max_stale", limit.String(),
 						"cutoff", config.FormatExpiry(synced.Add(limit.Duration())))
-				} else {
+				default:
 					ml.Info("Keeping cached keys")
 				}
 				// Re-tag preserved keys with the current expiration so a

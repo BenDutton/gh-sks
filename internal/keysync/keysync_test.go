@@ -409,10 +409,17 @@ func TestRunUpgradeFromCacheWithoutSyncTimes(t *testing.T) {
 	if got := read(t, cache, "alice"); got != want {
 		t.Errorf("before cutoff = %q, want %q", got, want)
 	}
+	// At the cutoff the keys are reported as no longer served (logins
+	// refuse them) but kept, with their sync time, for a later recovery.
+	log, records := newRecorder()
+	opts.Logger = log
 	opts.Now = func() time.Time { return testNow.Add(time.Hour) }
 	_ = Run(context.Background(), opts)
-	if got := read(t, cache, "alice"); got != "" {
-		t.Errorf("at cutoff = %q, want removed", got)
+	if got := read(t, cache, "alice"); got != want {
+		t.Errorf("at cutoff = %q, want %q", got, want)
+	}
+	if !logged(records(), slog.LevelError, "no longer served", "flaky") {
+		t.Error("cutoff not logged")
 	}
 }
 
@@ -428,13 +435,13 @@ func TestRunMaxStaleWarningAndCutoff(t *testing.T) {
 		"good":  []string{"ssh-ed25519 GOOD"},
 	}
 	for _, tc := range []struct {
-		age        time.Duration
-		kept, warn bool
+		age            time.Duration
+		warn, enforced bool
 	}{
-		{2*time.Hour - time.Second, true, false},
-		{2 * time.Hour, true, true}, // half of max_stale
-		{4*time.Hour - time.Second, true, true},
-		{4 * time.Hour, false, false}, // enforced
+		{2*time.Hour - time.Second, false, false},
+		{2 * time.Hour, true, false}, // half of max_stale
+		{4*time.Hour - time.Second, true, false},
+		{4 * time.Hour, false, true}, // enforced
 	} {
 		if _, err := cache.Write("alice", seed); err != nil {
 			t.Fatal(err)
@@ -446,8 +453,10 @@ func TestRunMaxStaleWarningAndCutoff(t *testing.T) {
 			t.Fatal("Run = nil, want transient fetch error")
 		}
 		got := read(t, cache, "alice")
-		if kept := strings.Contains(got, "FLAKY"); kept != tc.kept {
-			t.Errorf("age %v: cache = %q, want flaky kept=%v", tc.age, got, tc.kept)
+		// Kept either way: logins enforce the cutoff, and the keys come
+		// back into use if the limit is raised or a sync succeeds.
+		if !strings.Contains(got, "FLAKY synced=2025-06-30T15:00:00Z") {
+			t.Errorf("age %v: cache = %q, want flaky kept with its sync time", tc.age, got)
 		}
 		if !strings.Contains(got, "GOOD") {
 			t.Errorf("age %v: unrelated mapping lost: %q", tc.age, got)
@@ -456,8 +465,8 @@ func TestRunMaxStaleWarningAndCutoff(t *testing.T) {
 		if w := logged(recs, slog.LevelWarn, "will stop being served", "flaky"); w != tc.warn {
 			t.Errorf("age %v: half-way warning = %v, want %v", tc.age, w, tc.warn)
 		}
-		if e := logged(recs, slog.LevelError, "no longer served", "flaky"); e != !tc.kept {
-			t.Errorf("age %v: enforcement error = %v, want %v", tc.age, e, !tc.kept)
+		if e := logged(recs, slog.LevelError, "no longer served", "flaky"); e != tc.enforced {
+			t.Errorf("age %v: enforcement error = %v, want %v", tc.age, e, tc.enforced)
 		}
 	}
 }
@@ -502,11 +511,18 @@ func TestRunMaxStaleSettingLevels(t *testing.T) {
 			t.Fatal(err)
 		}
 		opts.Fetcher = fetcher
+		log, records := newRecorder()
+		opts.Logger = log
 		_ = Run(context.Background(), opts)
+		recs := records()
 		got := read(t, cache, "alice")
 		for _, k := range []string{"BUILTIN", "GLOBAL", "SHORT", "LONG", "NEVER"} {
-			if want := slices.Contains(tc.want, k); strings.Contains(got, k) != want {
-				t.Errorf("settings %q: %s kept = %v, want %v\n%s", tc.settings, k, !want, want, got)
+			if !strings.Contains(got, k) {
+				t.Errorf("settings %q: %s dropped from the cache, want it kept", tc.settings, k)
+			}
+			want := slices.Contains(tc.want, k)
+			if cut := logged(recs, slog.LevelError, "no longer served", strings.ToLower(k)); cut == want {
+				t.Errorf("settings %q: %s cut off = %v, want %v", tc.settings, k, cut, !want)
 			}
 		}
 	}
@@ -586,9 +602,14 @@ func TestRunReloadsSettingsBeforeCommit(t *testing.T) {
 		}
 		return nil, errors.New("timeout")
 	})
+	log, records := newRecorder()
+	opts.Logger = log
 	_ = Run(context.Background(), opts)
 	if got := read(t, cache, "alice"); !strings.Contains(got, "FLAKY") {
-		t.Errorf("alice = %q, want keys kept under the new max_stale = off", got)
+		t.Errorf("alice = %q, want keys kept", got)
+	}
+	if logged(records(), slog.LevelError, "no longer served", "flaky") {
+		t.Error("cutoff applied under the old 1d limit, want the new max_stale = off")
 	}
 }
 
@@ -775,8 +796,8 @@ func TestReadLock(t *testing.T) {
 }
 
 // A failed user's keys are judged at the time the cache is written: keys
-// that pass max_stale while other users are being fetched are dropped, as
-// logins already drop them, rather than kept with a "Keeping" message.
+// that pass max_stale while other users are being fetched are reported as
+// no longer served, as logins already refuse them, not as kept in use.
 func TestRunCutoffUsesCommitTime(t *testing.T) {
 	opts, cache := setup(t, "alice flaky max_stale=1h\n")
 	if _, err := cache.Write("alice", []string{"ssh-rsa FLAKY synced=2025-06-30T14:01:00Z github:flaky"}); err != nil {
@@ -795,8 +816,13 @@ func TestRunCutoffUsesCommitTime(t *testing.T) {
 		mu.Unlock()
 		return nil, errors.New("timeout")
 	})
+	log, records := newRecorder()
+	opts.Logger = log
 	_ = Run(context.Background(), opts)
-	if got := read(t, cache, "alice"); got != "" {
-		t.Errorf("alice = %q, want keys past max_stale at commit time dropped", got)
+	if !logged(records(), slog.LevelError, "no longer served", "flaky") {
+		t.Error("keys past max_stale at commit time not reported as cut off")
+	}
+	if got, want := read(t, cache, "alice"), "ssh-rsa FLAKY synced=2025-06-30T14:01:00Z github:flaky\n"; got != want {
+		t.Errorf("alice = %q, want %q (kept with its sync time)", got, want)
 	}
 }
