@@ -243,6 +243,11 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}
 
+	activePair := make(map[pair]bool, len(active))
+	for _, m := range active {
+		activePair[pair{m.LinuxUser, m.GitHubUser}] = true
+	}
+
 	// Combine each mapping's key fetch with its ID check.
 	effective := make(map[pair]fetchResult, len(active))
 	for _, m := range active {
@@ -300,12 +305,20 @@ func Run(ctx context.Context, opts Options) error {
 			if login := renamed[id]; login != "" && !strings.EqualFold(login, m.GitHubUser) {
 				newName := strings.ToLower(login)
 				remove := fmt.Sprintf("sudo gh-sks remove %s %s", config.ShellQuote(m.LinuxUser), m.GitHubUser)
-				if _, mapped := pinID[pair{m.LinuxUser, newName}]; mapped {
-					// The new name is already mapped: re-adding it would
-					// overwrite that grant's expiration.
+				target := pair{m.LinuxUser, newName}
+				targetPin, mapped := pinID[target]
+				switch {
+				case mapped && activePair[target] && targetPin == id:
+					// The account already has access under its new name:
+					// re-adding it would overwrite that grant's expiration.
 					ml.Warn("Pinned GitHub account was renamed and is already mapped under its new name; remove the old mapping",
 						"github_id", id, "new_github_user", login, "fix", remove)
-				} else {
+				case mapped:
+					// The new name has an expired grant or one pinned to
+					// another account: no command is safe to suggest blind.
+					ml.Warn("Pinned GitHub account was renamed, but its new name already has a mapping for this Linux user that is expired or pinned to another account; review that mapping, then update this one",
+						"github_id", id, "new_github_user", login, "new_mapping_github_id", targetPin)
+				default:
 					fix := remove + " && " + config.AddCommand(m.LinuxUser, newName, expiry[p], false)
 					ml.Warn("Pinned GitHub account was renamed; update the mapping to restore its access",
 						"github_id", id, "new_github_user", login, "fix", fix)
@@ -497,6 +510,14 @@ func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]con
 		}
 	}
 	return active, expiry, pinID
+}
+
+// LockCache takes the cache lock that sync holds while it re-reads the
+// config and commits the cache. A command that changes pins in the config
+// holds it for the write, so a sync never commits keys under a pin that
+// changed after it re-read the config. uid and gid own a new lock file.
+func LockCache(ctx context.Context, path string, uid, gid int) (func(), error) {
+	return waitLock(ctx, path, uid, gid)
 }
 
 func sameRecord(a, b idRecord) bool {

@@ -224,8 +224,12 @@ func checkIDs(ctx context.Context, c IDChecker, want map[string]idWant, state ma
 			if sharedFailure(err) || failures >= maxResponseFailures {
 				stopped = err
 			}
-			rec.Tried = now
-			state[name] = rec
+			// A rate limit or network failure says nothing about this
+			// username, so it keeps its place in the queue.
+			if !sharedFailure(err) {
+				rec.Tried = now
+				state[name] = rec
+			}
 			out[name] = idStatus{err: err}
 			continue
 		case res.NotModified:

@@ -809,3 +809,27 @@ func TestLoadIDStateRefusesFIFOAndOversizedFiles(t *testing.T) {
 		t.Errorf("oversized state not reported:\n%s", logs.String())
 	}
 }
+
+func TestRunSharedFailureKeepsQueuePlace(t *testing.T) {
+	// A rate limit says nothing about the username: it must not be moved
+	// behind names that were never tried.
+	opts, _ := pinnedSetup(t, "alice octocat id=1\n")
+	opts.Fetcher = fakeFetcher{"octocat": []string{"k"}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": github.ErrRateLimited}}
+	_ = Run(context.Background(), opts)
+	if rec := loadIDState(opts.IDStatePath, slog.New(slog.DiscardHandler)); !rec["octocat"].Tried.IsZero() {
+		t.Errorf("state = %+v, want no failed attempt recorded for a rate limit", rec)
+	}
+}
+
+func TestRunRenameHintWhenNewNameMappingExpired(t *testing.T) {
+	// alice's grant for the new name has expired, so it is not access to
+	// keep: the hint must not tell the admin to just remove the old one.
+	opts, logs := pinnedSetup(t, "alice oldname id=1\nalice newname id=1 expires=2000-01-01T00:00:00Z\n")
+	opts.Fetcher = fakeFetcher{}
+	opts.IDChecker = &fakeIDs{users: map[string]any{}, renamed: map[int64]string{1: "newname"}}
+	_ = Run(context.Background(), opts)
+	if !strings.Contains(logs.String(), "expired or pinned to another account") || strings.Contains(logs.String(), "remove the old mapping") {
+		t.Errorf("want a review hint:\n%s", logs)
+	}
+}

@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
+	"github.com/BenDutton/gh-sks/internal/keysync"
 	"github.com/BenDutton/gh-sks/internal/setup"
 )
 
@@ -232,5 +234,29 @@ func TestPinAlreadyPinnedHintKeepsPermanentGrant(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "sudo gh-sks add --repin alice octocat\"") {
 		t.Errorf("hint should keep the pair permanent:\n%s", out)
+	}
+}
+
+func TestPinWaitsForCacheLock(t *testing.T) {
+	// A sync holding the cache lock has re-read the config and is about to
+	// commit; pin must not change the pin underneath it.
+	a, path, _ := pinApp(t, "alice octocat\n", fakeLookup{"octocat": int64(1)})
+	a.paths.CacheLock = filepath.Join(filepath.Dir(path), "cache.lock")
+	unlock, err := keysync.LockCache(context.Background(), a.paths.CacheLock, -1, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- a.pin(context.Background(), []string{"--all"}) }()
+	time.Sleep(300 * time.Millisecond)
+	if b, _ := os.ReadFile(path); string(b) != "alice octocat\n" {
+		t.Errorf("config changed while sync held the lock: %q", b)
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "alice octocat id=1\n" {
+		t.Errorf("config = %q", b)
 	}
 }

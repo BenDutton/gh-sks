@@ -316,7 +316,12 @@ func (a *app) add(ctx context.Context, args []string) error {
 	if repin {
 		addFn = config.Repin
 	}
-	res, err := addFn(a.paths.ConfigFile, m)
+	var res config.AddResult
+	err = a.withCacheLock(ctx, func() error {
+		var err error
+		res, err = addFn(a.paths.ConfigFile, m)
+		return err
+	})
 	var pce *config.PinChangedError
 	if errors.As(err, &pce) {
 		// The name changed hands. Granting the new account access must be a
@@ -481,11 +486,17 @@ func (a *app) pin(ctx context.Context, args []string) error {
 		a.log.Warn("Stopped looking up GitHub users after a failure; mappings not looked up stay unpinned. Run 'sudo gh-sks pin --all' again later")
 	}
 
-	pinned, conflicts, err := config.Pin(a.paths.ConfigFile, func(m config.Mapping) int64 {
-		if only != nil && !m.Equal(*only) {
-			return 0
-		}
-		return ids[m.GitHubUser]
+	var pinned []config.Mapping
+	var conflicts []*config.PinChangedError
+	err = a.withCacheLock(ctx, func() error {
+		var err error
+		pinned, conflicts, err = config.Pin(a.paths.ConfigFile, func(m config.Mapping) int64 {
+			if only != nil && !m.Equal(*only) {
+				return 0
+			}
+			return ids[m.GitHubUser]
+		})
+		return err
 	})
 	if err != nil {
 		return err
@@ -654,6 +665,40 @@ func expiresText(t time.Time) string {
 		return "never"
 	}
 	return config.FormatExpiry(t)
+}
+
+// withCacheLock runs fn, a config write that changes pins, under the cache
+// lock a sync holds while it re-reads the config and commits, so the sync
+// never commits keys checked under an older pin. The lock is taken with the
+// cache owner's credentials, like remove does. Without an installed state
+// directory there is no sync to race with.
+func (a *app) withCacheLock(ctx context.Context, fn func() error) error {
+	if a.paths.CacheLock == "" {
+		return fn()
+	}
+	if _, err := os.Stat(filepath.Dir(a.paths.CacheLock)); errors.Is(err, fs.ErrNotExist) {
+		return fn()
+	}
+	ctx, cancel := context.WithTimeout(ctx, removeLockTimeout)
+	defer cancel()
+	c := a.cache()
+	var unlock func()
+	take := func() error {
+		var err error
+		unlock, err = keysync.LockCache(ctx, a.paths.CacheLock, c.UID, c.GID)
+		return err
+	}
+	var err error
+	if c.UID >= 0 && c.GID >= 0 {
+		err = asUser(c.UID, c.GID, take)
+	} else {
+		err = take()
+	}
+	if err != nil {
+		return fmt.Errorf("waiting for a running sync to finish: %w", err)
+	}
+	defer unlock()
+	return fn()
 }
 
 func (a *app) cache() keycache.Cache {
