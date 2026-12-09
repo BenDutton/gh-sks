@@ -202,3 +202,36 @@ func TestAddUpdatesExpiration(t *testing.T) {
 		t.Fatalf("Remove = %v, %v", removed, err)
 	}
 }
+
+func TestParseKeepsLineNumbers(t *testing.T) {
+	in := "# c\nalice octocat\n\ncarol\nbob defunkt expires=2030-01-01T00:00:00Z\ndave ghost expires=x expires=y\nerin ghost color=red\n"
+	f, err := Parse(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.Lines, []int{2, 5}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("Lines = %v, want %v", got, want)
+	}
+	want := []struct {
+		line int
+		text string
+		err  string
+	}{
+		{4, "carol", "got 1 field"},
+		{6, "dave ghost expires=x expires=y", "invalid expiration"},
+		{7, "erin ghost color=red", `unknown field "color"`},
+	}
+	if len(f.Malformed) != len(want) {
+		t.Fatalf("Malformed = %v", f.Malformed)
+	}
+	for i, w := range want {
+		got := f.Malformed[i]
+		if got.Line != w.line || got.Text != w.text || !strings.Contains(got.Err.Error(), w.err) {
+			t.Errorf("Malformed[%d] = %d %q %v; want %d %q ...%s...", i, got.Line, got.Text, got.Err, w.line, w.text, w.err)
+		}
+	}
+	f, _ = Parse(strings.NewReader("a b expires=2030-01-01T00:00:00Z expires=2030-01-01T00:00:00Z\n"))
+	if len(f.Malformed) != 1 || !strings.Contains(f.Malformed[0].Err.Error(), `duplicate field "expires"`) {
+		t.Errorf("duplicate expires: %v", f.Malformed)
+	}
+}
