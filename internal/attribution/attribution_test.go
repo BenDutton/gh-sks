@@ -625,7 +625,8 @@ func TestStaleCachedKeyIsNotAnOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := fpA + " deploy stale " + t1.Format(time.RFC3339) + " " + t1.Format(time.RFC3339) + " closed"; !strings.Contains(string(b), want) {
+	cutoff := t1.Add(time.Hour)
+	if want := fpA + " deploy stale " + t1.Format(time.RFC3339) + " " + cutoff.Format(time.RFC3339) + " closed"; !strings.Contains(string(b), want) {
 		t.Errorf("history does not close the stale period:\n%s", b)
 	}
 	idx, err = NewIndex(c, hist, policies, login)
@@ -636,14 +637,20 @@ func TestStaleCachedKeyIsNotAnOwner(t *testing.T) {
 		t.Errorf("owners after recording = %v, want [fresh]", got)
 	}
 	for _, m := range idx.Lookup(fpA) {
-		if m.GitHubUser == "stale" && (!m.Cached || m.Served || !m.LastSeen.Equal(t1)) {
-			t.Errorf("stale match = %+v, want cached, not served, last seen %v", m, t1)
+		if m.GitHubUser == "stale" && (!m.Cached || m.Served || !m.LastSeen.Equal(cutoff)) {
+			t.Errorf("stale match = %+v, want cached, not served, last seen %v", m, cutoff)
 		}
+	}
+	// A login after the last recording but before the cutoff could still
+	// have used the stale key.
+	if got := owners(idx, cutoff.Add(-time.Minute)); !slices.Equal(got, []string{"fresh", "stale"}) {
+		t.Errorf("owners just before the cutoff = %v, want [fresh stale]", got)
 	}
 }
 
-// A key served again after its period closed (max_stale raised, say) owns
-// it only from the last recording on, not across the gap.
+// A key served again after its period closed (max_stale raised, say) may
+// hold it from the end of that period on, but no sync recorded when it
+// resumed, so logins after that end are uncertain; earlier ones are not.
 func TestResumedKeyDoesNotOwnTheGap(t *testing.T) {
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(2 * time.Hour)
@@ -662,14 +669,18 @@ func TestResumedKeyDoesNotOwnTheGap(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		at   time.Time
-		want []string
+		at      time.Time
+		want    []string
+		certain bool
 	}{
-		{t1.Add(-time.Hour), []string{"fresh", "stale"}},
-		{t1.Add(30 * time.Minute), []string{"fresh"}}, // the gap
-		{t2.Add(time.Second), []string{"fresh", "stale"}},
+		{t1.Add(-time.Hour), []string{"fresh", "stale"}, true},
+		{t1.Add(30 * time.Minute), []string{"fresh", "stale"}, false}, // the gap
+		{t2.Add(time.Second), []string{"fresh", "stale"}, false},
 	} {
-		ms, _ := idx.LookupAt(fpA, "deploy", tc.at)
+		ms, certain := idx.LookupAt(fpA, "deploy", tc.at)
+		if certain != tc.certain {
+			t.Errorf("certain at %v = %v, want %v", tc.at, certain, tc.certain)
+		}
 		var names []string
 		for _, m := range ms {
 			names = append(names, m.GitHubUser)

@@ -25,6 +25,10 @@ type Match struct {
 	// Served is true for a cached key that logins accept now. A key kept in
 	// the cache past its max_stale, or whose mapping is gone, is not.
 	Served bool
+	// StartUnknown is true for a served key with no open period in the
+	// history: it began being served (again) after the last recording, at a
+	// time no sync has recorded. FirstSeen is the earliest it could have.
+	StartUnknown bool
 	// FirstSeen is when a sync first saw the key, or zero if unknown (the
 	// key predates the history).
 	FirstSeen time.Time
@@ -71,23 +75,38 @@ func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now t
 	}
 	for _, c := range cached {
 		k := ownerKey{c.fp, c.linux, c.github}
-		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Synced: c.synced, Cached: true, Served: policies.serves(c, now)}
-		if m.Served {
+		served, until := policies.serves(c, now)
+		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Synced: c.synced, Cached: true, Served: served}
+		switch i, hasLatest := latest[k]; {
+		case served:
 			if i, ok := open[k]; ok {
 				m.FirstSeen = entries[i].FirstSeen
 				current[i] = true
-			} else {
-				// Served again (say max_stale was raised) or newly
-				// cached since the last recording: it holds the key
-				// from then on, and its earlier periods, if any, stay
-				// history matches.
-				m.FirstSeen = lastRecorded
+				break
 			}
-		} else if i, ok := latest[k]; ok {
+			if len(entries) == 0 {
+				break // no history: the start is unknown, as before
+			}
+			// Served again (say max_stale was raised) or newly cached
+			// since the last recording. It may hold the key from the
+			// end of its last period (or the last recording, if it has
+			// none) on, but not when it started, so logins it covers in
+			// that interval are uncertain. Its earlier periods stay
+			// history matches.
+			m.StartUnknown = true
+			m.FirstSeen = lastRecorded
+			if hasLatest {
+				m.FirstSeen = entries[i].LastSeen
+			}
+		case hasLatest:
 			// Its period may still be open if no sync has run since the
-			// key stopped being served; it ends at the last recording.
-			m.FirstSeen, m.LastSeen = entries[i].FirstSeen, entries[i].LastSeen
+			// key stopped being served. It ends when logins stopped
+			// accepting it, if known, else at the last recording.
+			m.FirstSeen = entries[i].FirstSeen
+			m.LastSeen = endOf(entries[i].LastSeen, until, now)
 			current[i] = true
+		default:
+			m.LastSeen = endOf(time.Time{}, until, now)
 		}
 		idx.add(c.fp, m)
 	}
@@ -205,7 +224,7 @@ func rankAt(all []Match, t time.Time) ([]Match, bool) {
 		}
 	}
 	if len(held) > 0 {
-		return held, true
+		return held, !slices.ContainsFunc(held, func(m Match) bool { return m.StartUnknown })
 	}
 	// No period covers t: the likeliest owner is whoever was seen most
 	// recently before it, since later periods have already been excluded.

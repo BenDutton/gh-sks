@@ -848,7 +848,8 @@ func TestRunHistoryEndsAtMaxStale(t *testing.T) {
 	opts.Fetcher = fetchFunc(func(context.Context, string) ([]string, error) { return nil, errors.New("timeout") })
 	opts.Now = func() time.Time { return testNow.Add(2 * time.Hour) }
 	_ = Run(context.Background(), opts)
-	closed := strings.TrimSuffix(open, "open") + "closed"
+	// It ends at the max_stale cutoff, an hour after the sync.
+	closed := fp + " deploy flaky " + testNow.Format(time.RFC3339) + " " + testNow.Add(time.Hour).Format(time.RFC3339) + " closed"
 	if b, _ := os.ReadFile(opts.HistoryPath); !strings.Contains(string(b), closed) {
 		t.Errorf("history = %q, want %q", b, closed)
 	}
@@ -873,7 +874,7 @@ func TestRunHistoryDoesNotBridgeStaleGap(t *testing.T) {
 	}
 	b, _ := os.ReadFile(opts.HistoryPath)
 	for _, want := range []string{
-		fp + " deploy flaky " + testNow.Format(time.RFC3339) + " " + testNow.Format(time.RFC3339) + " closed",
+		fp + " deploy flaky " + testNow.Format(time.RFC3339) + " " + testNow.Add(time.Hour).Format(time.RFC3339) + " closed",
 		fp + " deploy flaky " + later.Format(time.RFC3339) + " " + later.Format(time.RFC3339) + " open",
 	} {
 		if !strings.Contains(string(b), want) {

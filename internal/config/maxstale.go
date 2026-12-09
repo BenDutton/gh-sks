@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -236,7 +235,7 @@ func LoadSettings(path string) (Settings, []string, error) {
 	if path == "" {
 		return Settings{}, nil, nil
 	}
-	fh, err := os.Open(path)
+	fh, err := openRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Settings{}, nil, nil
 	}

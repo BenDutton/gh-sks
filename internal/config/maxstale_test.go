@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -241,6 +242,28 @@ func TestPairsGrants(t *testing.T) {
 	} {
 		if got := p.Grants(tc.linux, tc.github, now); got != tc.want {
 			t.Errorf("Grants(%s, %s) = %v, want %v", tc.linux, tc.github, got, tc.want)
+		}
+	}
+}
+
+// A FIFO at the settings or mapping path is rejected at once instead of
+// blocking until a writer connects.
+func TestLoadRejectsFIFO(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(p, 0o644); err != nil {
+		t.Skip("mkfifo:", err)
+	}
+	done := make(chan error, 2)
+	go func() { _, _, err := LoadSettings(p); done <- err }()
+	go func() { _, err := Load(p); done <- err }()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("loading a FIFO succeeded, want an error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("loading a FIFO blocked")
 		}
 	}
 }

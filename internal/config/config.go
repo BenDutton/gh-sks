@@ -224,7 +224,7 @@ func Parse(r io.Reader) (File, error) {
 
 // Load reads and parses the mapping file at path.
 func Load(path string) (File, error) {
-	fh, err := os.Open(path)
+	fh, err := openRegular(path)
 	if err != nil {
 		return File{}, err
 	}

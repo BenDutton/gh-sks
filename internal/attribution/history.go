@@ -104,21 +104,43 @@ type ownerKey struct{ fp, linux, gh string }
 // used to log in. A nil Policies, or a nil policy, serves every key.
 type Policies func(linuxUser string) keycache.Policy
 
-func (p Policies) serves(c cachedEntry, now time.Time) bool {
+// serves reports whether logins accept c at now. For a key they refuse
+// because its grant expired or it passed max_stale, until is when that
+// happened, so a login made before it is still attributed to the key; it
+// is zero when the end is not known (the mapping was removed).
+func (p Policies) serves(c cachedEntry, now time.Time) (served bool, until time.Time) {
 	// An expired cached grant is refused at login even if the mapping has
 	// since been extended, until a sync rewrites it.
 	if !c.expires.IsZero() && !now.Before(c.expires) {
-		return false
+		return false, c.expires
 	}
 	if p == nil {
-		return true
+		return true, time.Time{}
 	}
 	policy := p(c.linux)
 	if policy == nil {
-		return true
+		return true, time.Time{}
 	}
 	limit, granted := policy(c.github)
-	return granted && !limit.Stale(c.synced, now)
+	switch {
+	case !granted:
+		return false, time.Time{}
+	case limit.Stale(c.synced, now):
+		return false, c.synced.Add(limit.Duration())
+	}
+	return true, time.Time{}
+}
+
+// endOf returns when a period that was last seen served at last ended,
+// given the end of service until that serves reported (zero if unknown).
+func endOf(last, until, now time.Time) time.Time {
+	if until.After(now) {
+		until = now
+	}
+	if until.After(last) {
+		return until.UTC().Truncate(time.Second)
+	}
+	return last
 }
 
 // openEntries returns, for each owner, the index of its open period, if any.
@@ -145,8 +167,9 @@ func RecordHistory(path string, cache keycache.Cache, policies Policies, now tim
 // SeedHistory records the keys already in the cache when no history exists
 // yet. Their first-seen time is unknown, so it is left unset. Keys no longer
 // served (their mapping removed or expired, or past max_stale) are recorded
-// as closed periods ending now, so logins they made before this sync drops
-// them can still be attributed.
+// as closed periods ending now (or when they stopped being served, if that
+// is known), so logins they made before this sync drops them can still be
+// attributed.
 func SeedHistory(path string, cache keycache.Cache, policies Policies, now time.Time) error {
 	return recordHistory(path, cache, policies, now, true)
 }
@@ -170,17 +193,29 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 		entries[i].Open = false
 	}
 	for _, c := range cached {
-		served := policies.serves(c, now)
-		if !served && !seed {
-			continue
-		}
+		served, until := policies.serves(c, now)
 		k := ownerKey{c.fp, c.linux, c.github}
+		if !served {
+			// The period ends when logins stopped accepting the key, which
+			// may be after the last recording (at a max_stale cutoff).
+			if i, ok := open[k]; ok {
+				entries[i].LastSeen = endOf(entries[i].LastSeen, until, now)
+				delete(open, k)
+				continue
+			}
+			if !seed {
+				continue
+			}
+		}
 		if i, ok := open[k]; ok {
 			entries[i].LastSeen = now
 			entries[i].Open = true
 			continue
 		}
 		e := HistoryEntry{Fingerprint: c.fp, LinuxUser: c.linux, GitHubUser: c.github, FirstSeen: now, LastSeen: now, Open: served}
+		if !served && !until.IsZero() && until.Before(now) {
+			e.LastSeen = until.UTC().Truncate(time.Second)
+		}
 		if seed {
 			e.FirstSeen = time.Time{}
 		}
