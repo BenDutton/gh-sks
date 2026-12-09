@@ -256,12 +256,15 @@ func TestActiveReevaluatesWithheldLines(t *testing.T) {
 		{"same restriction twice", restricted + `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:twin` + "\n", exp,
 			`from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n" + `from="10.8.0.0/16" ssh-ed25519 K github:twin` + "\n"},
 		{"three restrictions, one expired", restricted + open + `#gh-sks-withheld from="10.9.0.0/16" ssh-ed25519 K github:z` + "\n", exp, ""},
-		// Damage is not removal: a damaged line keeps its key withheld,
-		// and one that names no key keeps every key withheld.
+		// Damage is not removal: any damaged or untagged line keeps every
+		// withheld key back.
 		{"damaged conflicting line", restricted + `#gh-sks-withheld from="bad" ssh-ed25519 K github:z` + "\n", exp, ""},
 		{"damaged expiry on conflicting line", restricted + "#gh-sks-withheld ssh-ed25519 K github:z expires=junk\n", exp, ""},
-		{"damaged line for another key", restricted + `from="bad" ssh-ed25519 OTHER github:z` + "\n", exp,
-			`from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n"},
+		{"damaged line for another key", restricted + `from="bad" ssh-ed25519 OTHER github:z` + "\n", exp, ""},
+		{"conflicting line lost its owner tag", restricted + `#gh-sks-withheld from="10.9.0.0/16" ssh-ed25519 K` + "\n", exp, ""},
+		{"untagged plain line", restricted + "ssh-rsa LEGACY\n", exp, "ssh-rsa LEGACY\n"},
+		{"option split by a space", "#gh-sks-withheld ssh-ed25519 K github:shared\n" +
+			`#gh-sks-withheld from="10.8.0.0/16, 203.0.113.7" ssh-ed25519 K github:octocat` + "\n", exp, ""},
 		{"unattributable damaged line", restricted + `#gh-sks-withheld from="10.8.0.0/16` + "\n" + other, exp, other},
 		{"untagged withheld line", "#gh-sks-withheld ssh-ed25519 K\n" + other, exp, other},
 	} {
@@ -286,6 +289,18 @@ func TestOwner(t *testing.T) {
 	for _, line := range []string{"ssh-ed25519 K", `from="x" ssh-ed25519 K`, "ssh-ed25519 K github:", "#gh-sks-withheld K github:x"} {
 		if _, _, ok := Owner(line); ok {
 			t.Errorf("Owner(%q) ok, want not attributable", line)
+		}
+	}
+}
+
+func TestClean(t *testing.T) {
+	good := "ssh-ed25519 A github:x\n" + `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:y expires=2030-01-01T00:00:00Z` + "\n\n"
+	if !Clean([]byte(good)) || !Clean(nil) {
+		t.Error("Clean rejected sync-written data")
+	}
+	for _, bad := range []string{"ssh-rsa LEGACY", `from="bad" ssh-ed25519 K github:x`, "ssh-ed25519 K github:x expires=junk", "#gh-sks-withheld ssh-ed25519 K", "# a comment"} {
+		if Clean([]byte(good + bad + "\n")) {
+			t.Errorf("Clean accepted %q", bad)
 		}
 	}
 }

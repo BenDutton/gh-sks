@@ -170,6 +170,19 @@ func Run(ctx context.Context, opts Options) error {
 				errs = append(errs, fmt.Errorf("%s: %w", name, err))
 				continue
 			}
+			// Preserving keys means rebuilding every grant from the cache,
+			// withheld conflicts included. If the file is damaged, some of
+			// them can't be known, and a rebuild could drop the record that
+			// keeps a conflicting key withheld. Leave the file as it is,
+			// as for a cache that can't be read: 'gh-sks keys' won't
+			// release withheld keys from it, and the next sync that
+			// reaches GitHub replaces it.
+			if !keycache.Clean(have) {
+				failed++
+				l.Error("Cached keys are damaged; leaving them unchanged until GitHub is reachable")
+				errs = append(errs, fmt.Errorf("%s: cached keys are damaged", name))
+				continue
+			}
 			cachedByUser = parseCachedKeys(have)
 		}
 
@@ -346,17 +359,16 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 
 // parseCachedKeys returns the bare keys in cached data grouped by the GitHub
 // user they came from, without their expiration or source restriction.
-// Keys withheld for a conflict are included, and so are lines whose
-// expiration or restriction is damaged: the current config supplies both
-// again, and dropping a damaged withheld line would hide a conflict.
+// Keys withheld for a conflict are included. Run only calls it on a
+// keycache.Clean file, so every line is attributed.
 func parseCachedKeys(data []byte) map[string][]string {
 	byUser := map[string][]string{}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if key, user, ok := keycache.Owner(line); ok && !slices.Contains(byUser[user], key) {
-			byUser[user] = append(byUser[user], key)
+		if e, ok, err := keycache.ParseLine(line); ok && err == nil && !slices.Contains(byUser[e.GitHubUser], e.Key) {
+			byUser[e.GitHubUser] = append(byUser[e.GitHubUser], e.Key)
 		}
 	}
 	return byUser
