@@ -1142,7 +1142,7 @@ func TestWithheldKeys(t *testing.T) {
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1), "defunkt": ok(time.Minute, 1)}))
 
 	r := Check(context.Background(), f.opts)
-	assertProblem(t, r, "alice <- octocat: 1 key(s) withheld because alice is also granted the same key under a different from= restriction")
+	assertProblem(t, r, "alice <- octocat (from=10.8.0.0/16): 1 key(s) withheld because alice is also granted the same key under a different from= restriction")
 	assertProblem(t, r, "alice <- defunkt: 1 key(s) withheld")
 	for _, m := range r.Mappings {
 		if m.Status != "withheld keys" || m.CachedKeys != 0 {
@@ -1162,7 +1162,7 @@ func TestWithheldKeysDuringOutage(t *testing.T) {
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": failed(), "defunkt": failed()}))
 
 	r := Check(context.Background(), f.opts)
-	assertProblem(t, r, "alice <- octocat: 1 key(s) withheld because alice is also granted the same key under a different from= restriction")
+	assertProblem(t, r, "alice <- octocat (from=10.8.0.0/16): 1 key(s) withheld because alice is also granted the same key under a different from= restriction")
 	assertProblem(t, r, "alice <- defunkt: 1 key(s) withheld")
 }
 
@@ -1177,7 +1177,7 @@ func TestWithheldKeysCountDistinctKeys(t *testing.T) {
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 2), "defunkt": ok(time.Minute, 1)}))
 
 	r := Check(context.Background(), f.opts)
-	assertProblem(t, r, "alice <- octocat: 2 key(s) on GitHub but none cached")
+	assertProblem(t, r, "alice <- octocat (from=10.8.0.0/16): 2 key(s) on GitHub but none cached")
 	for _, m := range r.Mappings {
 		want := map[string]string{"octocat": "missing keys", "defunkt": "withheld keys"}[m.GitHubUser]
 		if m.Status != want {
@@ -1208,7 +1208,7 @@ func TestWithheldKeysInDamagedCache(t *testing.T) {
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 
 	r := Check(context.Background(), f.opts)
-	assertProblem(t, r, "alice <- octocat: 1 key(s) withheld because the cached keys for alice are damaged; run 'sudo gh-sks sync'")
+	assertProblem(t, r, "alice <- octocat (from=10.8.0.0/16): 1 key(s) withheld because the cached keys for alice are damaged; run 'sudo gh-sks sync'")
 	for _, p := range r.Problems {
 		if strings.Contains(p, "different from= restriction") {
 			t.Errorf("unexpected conflict problem: %q", p)
@@ -1237,5 +1237,16 @@ func TestRepeatedPairsKeepTheirOwnRestriction(t *testing.T) {
 	}
 	if len(r.Mappings) != 2 || live == nil || live.Status != "ok" || live.CachedKeys != 1 {
 		t.Errorf("mappings = %+v, want the unrestricted grant ok with 1 key", r.Mappings)
+	}
+}
+
+func TestMappingTableShowsFrom(t *testing.T) {
+	f := newFixture(t, "alice octocat from=10.8.0.0/16\nalice octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 0)}))
+	out := render(t, Check(context.Background(), f.opts))
+	for _, want := range []string{"FROM", "10.8.0.0/16", "any"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
 	}
 }

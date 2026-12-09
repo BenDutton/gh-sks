@@ -78,7 +78,8 @@ func NewIndexAt(cache keycache.Cache, historyPath string, now time.Time) (Index,
 			case m.Withheld != c.withheld:
 			case m.Expires.IsZero():
 			case c.expires.IsZero() || c.expires.After(m.Expires):
-				m.Expires = c.expires
+				// Take the reason along with the expiry it belongs to.
+				m.Expires, m.Damaged = c.expires, c.damaged
 			}
 			continue
 		}

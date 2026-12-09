@@ -346,6 +346,11 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 	for _, m := range mappings {
 		ms := Mapping{Mapping: m}
 		label := m.LinuxUser + " <- " + m.GitHubUser
+		if m.From != "" {
+			// Repeated pairs with different from= values are separate
+			// grants; say which one this is.
+			label += " (from=" + m.From + ")"
+		}
 
 		c, ok := cachedFor[m.LinuxUser]
 		if !ok {
@@ -637,7 +642,7 @@ func (r *Report) Write(w io.Writer) error {
 		fmt.Fprintln(bw, "  No mappings configured.")
 	} else {
 		tw := tabwriter.NewWriter(bw, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "  LINUX USER\tGITHUB USER\tSTATUS\tCACHED KEYS\tLAST SUCCESSFUL FETCH")
+		fmt.Fprintln(tw, "  LINUX USER\tGITHUB USER\tFROM\tSTATUS\tCACHED KEYS\tLAST SUCCESSFUL FETCH")
 		for _, m := range r.Mappings {
 			keys := fmt.Sprint(m.CachedKeys)
 			if m.CachedKeys < 0 {
@@ -649,7 +654,11 @@ func (r *Report) Write(w io.Writer) error {
 			} else if r.StateMissing {
 				last = "unknown"
 			}
-			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, m.Status, keys, last)
+			from := m.From
+			if from == "" {
+				from = "any"
+			}
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, from, m.Status, keys, last)
 		}
 		tw.Flush()
 	}

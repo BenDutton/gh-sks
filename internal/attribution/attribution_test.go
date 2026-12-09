@@ -597,3 +597,21 @@ func TestIndexMarksKeysWithheldByDamage(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexKeepsReasonOfSelectedExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	// An expired unmarked line, then a live withheld one held back only by
+	// the damaged last line.
+	old := keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: now.Add(-time.Hour)}
+	held := keycache.Entry{Key: keyA, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	c := writeCache(t, map[string]string{
+		"deploy": old.String() + "\n" + held.String() + "\n" + `from="bad" ssh-ed25519 X github:z` + "\n",
+	})
+	idx, err := NewIndexAt(c, "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 || !got[0].Withheld || !got[0].Damaged || !got[0].Expires.IsZero() {
+		t.Errorf("Lookup(A) = %+v, want live, withheld by damage", got)
+	}
+}
