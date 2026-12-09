@@ -1,0 +1,546 @@
+package attribution
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/BenDutton/gh-sks/internal/keycache"
+)
+
+// GitHub's published ed25519 host key and fingerprint.
+const (
+	keyA = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	fpA  = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	keyB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMTaIf3m6OsSAxJqb3Exg/6zLci6OdqZnt2KTsd4Qd/E"
+	fpB  = "SHA256:zQSJxsyEhrjo2UYA+n0VhUcmRDdpWLZB4S/ROTxMB78"
+)
+
+func TestFingerprint(t *testing.T) {
+	for _, line := range []string{
+		keyA,
+		keyA + " github:octocat",
+		keyA + " github:octocat expires=2030-01-01T00:00:00Z",
+		`from="10.0.0.0/8",no-pty ` + keyA + " comment",
+	} {
+		if got, err := Fingerprint(line); err != nil || got != fpA {
+			t.Errorf("Fingerprint(%q) = %q, %v; want %q", line, got, err, fpA)
+		}
+	}
+	for _, bad := range []string{"", "ssh-ed25519", "ssh-ed25519 !!!", "ssh-rsa " + strings.Fields(keyA)[1]} {
+		if got, err := Fingerprint(bad); !errors.Is(err, ErrNoKey) {
+			t.Errorf("Fingerprint(%q) = %q, %v; want ErrNoKey", bad, got, err)
+		}
+	}
+}
+
+func TestNormalizeFingerprint(t *testing.T) {
+	bare := strings.TrimPrefix(fpA, "SHA256:")
+	for _, in := range []string{fpA, bare, bare + "=", "sha256:" + bare, " " + fpA + "\n"} {
+		if got, ok := NormalizeFingerprint(in); !ok || got != fpA {
+			t.Errorf("NormalizeFingerprint(%q) = %q, %v", in, got, ok)
+		}
+	}
+	for _, bad := range []string{"", "SHA256:", "SHA256:abc", "MD5:" + bare, "16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48", bare + "AAAA"} {
+		if got, ok := NormalizeFingerprint(bad); ok {
+			t.Errorf("NormalizeFingerprint(%q) = %q, ok", bad, got)
+		}
+	}
+}
+
+func writeCache(t *testing.T, files map[string]string) keycache.Cache {
+	t.Helper()
+	c := keycache.Cache{Dir: filepath.Join(t.TempDir(), "keys"), UID: -1, GID: -1}
+	if err := os.MkdirAll(c.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(c.Dir, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c
+}
+
+func TestIndexAndHistory(t *testing.T) {
+	exp := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := writeCache(t, map[string]string{
+		"deploy": keycache.Line(keyA, "octocat", time.Time{}) + "\n" +
+			keycache.Line(keyB, "contractor", exp) + "\n" +
+			"ssh-ed25519 notakey github:broken\n",
+		"ubuntu": keycache.Line(keyA, "octocat", time.Time{}) + "\n",
+	})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if err := RecordHistory(hist, c, t1); err != nil {
+		t.Fatal(err)
+	}
+
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := idx.Lookup(strings.TrimPrefix(fpA, "SHA256:"))
+	want := []Match{
+		{LinuxUser: "deploy", GitHubUser: "octocat", Cached: true, FirstSeen: t1},
+		{LinuxUser: "ubuntu", GitHubUser: "octocat", Cached: true, FirstSeen: t1},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("Lookup(A) = %+v, want %+v", got, want)
+	}
+	if got := idx.Lookup(fpB); len(got) != 1 || got[0].GitHubUser != "contractor" || !got[0].Expires.Equal(exp) {
+		t.Errorf("Lookup(B) = %+v", got)
+	}
+	if got := idx.Lookup("SHA256:" + strings.Repeat("A", 43)); got != nil {
+		t.Errorf("Lookup(unknown) = %+v", got)
+	}
+	if got := idx.Lookup("garbage"); got != nil {
+		t.Errorf("Lookup(garbage) = %+v", got)
+	}
+
+	// The contractor's key is removed; the history still attributes it.
+	if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Line(keyA, "octocat", time.Time{})+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t2 := t1.Add(time.Hour)
+	if err := RecordHistory(hist, c, t2); err != nil {
+		t.Fatal(err)
+	}
+	idx, err = NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpB); len(got) != 1 || got[0].Cached || got[0].GitHubUser != "contractor" || got[0].LinuxUser != "deploy" || !got[0].LastSeen.Equal(t1) {
+		t.Errorf("Lookup(B) after removal = %+v", got)
+	}
+	if got := idx.Lookup(fpA); len(got) != 2 || !got[0].Cached || !got[1].Cached {
+		t.Errorf("Lookup(A) should not duplicate history entries: %+v", got)
+	}
+	entries, err := ReadHistory(hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Fingerprint == fpA && (!e.LastSeen.Equal(t2) || !e.FirstSeen.Equal(t1)) {
+			t.Errorf("history entry %+v: want first seen %v, last seen %v", e, t1, t2)
+		}
+	}
+
+	// Entries past the retention period are pruned.
+	if err := RecordHistory(hist, c, t1.Add(HistoryRetention+time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = ReadHistory(hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Fingerprint == fpB {
+			t.Errorf("expired history entry kept: %+v", e)
+		}
+	}
+	if len(entries) != 2 {
+		t.Errorf("history = %+v, want 2 entries", entries)
+	}
+}
+
+func TestReadHistorySkipsMalformed(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "fingerprints")
+	data := "# comment\n" +
+		fpA + " deploy OctoCat - 2026-12-01T10:00:00Z open\n" +
+		fpB + " deploy contractor 2026-11-01T10:00:00Z 2026-12-01T10:00:00Z closed\n" +
+		fpA + " deploy octocat - not-a-time closed\n" +
+		fpA + " deploy octocat yesterday 2026-12-01T10:00:00Z closed\n" +
+		fpA + " deploy octocat - 2026-12-01T10:00:00Z maybe\n" +
+		fpA + " deploy octocat - 2026-12-01T10:00:00Z\n" + // no state
+		"SHA256:short deploy octocat - 2026-12-01T10:00:00Z closed\n" +
+		fpA + " ../x octocat - 2026-12-01T10:00:00Z closed\n" +
+		fpA + " deploy\n"
+	if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].GitHubUser != "octocat" || got[0].LinuxUser != "deploy" || !got[0].FirstSeen.IsZero() ||
+		got[1].GitHubUser != "contractor" || !got[1].FirstSeen.Equal(time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)) {
+		t.Errorf("ReadHistory = %+v", got)
+	}
+	if got, err := ReadHistory(filepath.Join(t.TempDir(), "missing")); err != nil || got != nil {
+		t.Errorf("ReadHistory(missing) = %+v, %v", got, err)
+	}
+}
+
+func TestParseAccepted(t *testing.T) {
+	l, ok := ParseAccepted("Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 " + fpA)
+	if !ok || l.LinuxUser != "deploy" || l.From != "203.0.113.7" || l.Port != 51234 || l.KeyType != "ED25519" || l.Fingerprint != fpA {
+		t.Errorf("ParseAccepted = %+v, %v", l, ok)
+	}
+	l, ok = ParseAccepted("Accepted publickey for root from 2001:db8::1 port 22 ssh2: RSA-CERT " + fpB + " ID alice (serial 1) CA ED25519 SHA256:xyz")
+	if !ok || l.From != "2001:db8::1" || l.KeyType != "RSA-CERT" || l.Fingerprint != fpB {
+		t.Errorf("ParseAccepted(cert) = %+v, %v", l, ok)
+	}
+	for _, msg := range []string{
+		"Accepted password for deploy from 203.0.113.7 port 51234 ssh2",
+		"Failed publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 " + fpA,
+		"Postponed publickey for deploy from 203.0.113.7 port 51234 ssh2 [preauth]",
+		"pam_unix(sshd:session): session opened for user deploy(uid=1001) by (uid=0)",
+		"",
+	} {
+		if l, ok := ParseAccepted(msg); ok {
+			t.Errorf("ParseAccepted(%q) = %+v, want no match", msg, l)
+		}
+	}
+}
+
+const sampleJournal = `{"__REALTIME_TIMESTAMP":"1796738531000000","SYSLOG_IDENTIFIER":"sshd","_UID":"0","MESSAGE":"Connection from 203.0.113.7 port 51234 on 10.0.0.1 port 22"}
+{"__REALTIME_TIMESTAMP":"1796738531500000","SYSLOG_IDENTIFIER":"sshd","_UID":"0","MESSAGE":"Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"}
+{"__REALTIME_TIMESTAMP":"1796738600000000","SYSLOG_IDENTIFIER":"sshd-session","_UID":"0","MESSAGE":[65,99,99,101,112,116,101,100,32,112,117,98,108,105,99,107,101,121,32,102,111,114,32,114,111,111,116,32,102,114,111,109,32,49,46,50,46,51,46,52,32,112,111,114,116,32,50,50,32,115,115,104,50,58,32,69,68,50,53,53,49,57,32,83,72,65,50,53,54,58,120,255]}
+
+{"__REALTIME_TIMESTAMP":"1796738650000000","SYSLOG_IDENTIFIER":"sshd","_UID":"1000","MESSAGE":"Accepted publickey for root from 6.6.6.6 port 1 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"}
+{"__REALTIME_TIMESTAMP":"1796738660000000","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Accepted publickey for root from 6.6.6.7 port 1 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"}
+{"__REALTIME_TIMESTAMP":"1796738700000000","SYSLOG_IDENTIFIER":"sshd","_UID":"0","MESSAGE":"Accepted password for ubuntu from 198.51.100.2 port 40000 ssh2"}
+`
+
+func TestParseJournal(t *testing.T) {
+	got, err := ParseJournal(strings.NewReader(sampleJournal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("ParseJournal = %+v, want 2 logins (entries not logged by root must be ignored)", got)
+	}
+	if got[0].LinuxUser != "deploy" || got[0].Fingerprint != fpA || got[0].Time.Format(time.RFC3339) != "2026-12-08T14:02:11Z" {
+		t.Errorf("login 0 = %+v", got[0])
+	}
+	if got[1].LinuxUser != "root" || got[1].From != "1.2.3.4" || !strings.HasPrefix(got[1].Fingerprint, "SHA256:x") {
+		t.Errorf("login 1 (byte-array MESSAGE) = %+v", got[1])
+	}
+	if _, err := ParseJournal(strings.NewReader("{not json\n")); err == nil {
+		t.Error("ParseJournal(garbage) succeeded")
+	}
+}
+
+func TestReadLogins(t *testing.T) {
+	ctx := context.Background()
+	var gotArgs []string
+	run := func(stdout, stderr string, err error) RunFunc {
+		return func(_ context.Context, w io.Writer, name string, args ...string) ([]byte, error) {
+			gotArgs = append([]string{name}, args...)
+			if _, werr := io.WriteString(w, stdout); werr != nil {
+				return []byte(stderr), werr
+			}
+			return []byte(stderr), err
+		}
+	}
+
+	logins, err := ReadLogins(ctx, run(sampleJournal, "", nil), "-1h")
+	if err != nil || len(logins) != 2 {
+		t.Fatalf("ReadLogins = %+v, %v", logins, err)
+	}
+	if gotArgs[0] != "journalctl" || !slices.Contains(gotArgs, "--since=-1h") ||
+		!slices.Contains(gotArgs, "--identifier=sshd") || !slices.Contains(gotArgs, "--identifier=sshd-session") || !slices.Contains(gotArgs, "_UID=0") {
+		t.Errorf("journalctl args = %q", gotArgs)
+	}
+
+	for _, hint := range []string{
+		"No journal files were opened due to insufficient permissions.\n",
+		"Hint: You are currently not seeing messages from other users and the system.\n      Users in groups 'adm', 'systemd-journal' can see all messages.\n",
+	} {
+		if _, err := ReadLogins(ctx, run("", hint, nil), "today"); !errors.Is(err, ErrJournalUnreadable) {
+			t.Errorf("ReadLogins with hint %q: err = %v", hint, err)
+		}
+	}
+	if _, err := ReadLogins(ctx, run("", "No journal files were found.\n", nil), "today"); !errors.Is(err, ErrNoJournalFiles) {
+		t.Errorf("no journal files: err = %v", err)
+	}
+	if got, err := ParseJournal(strings.NewReader("-- No entries --\n")); err != nil || got != nil {
+		t.Errorf("ParseJournal(no entries) = %+v, %v", got, err)
+	}
+	// A parse error stops reading and is reported.
+	if _, err := ReadLogins(ctx, run("{bad\n"+strings.Repeat(sampleJournal, 1000), "", nil), "today"); err == nil || !strings.Contains(err.Error(), "parsing journal entry") {
+		t.Errorf("malformed output: err = %v", err)
+	}
+	if _, err := ReadLogins(ctx, run("", "", &exec.Error{Name: "journalctl", Err: exec.ErrNotFound}), "today"); !errors.Is(err, ErrNoJournalctl) {
+		t.Errorf("missing journalctl: err = %v", err)
+	}
+	_, err = ReadLogins(ctx, run("", "Failed to parse timestamp: yesterdayy\n", errors.New("exit status 1")), "yesterdayy")
+	if err == nil || !strings.Contains(err.Error(), "Failed to parse timestamp") {
+		t.Errorf("journalctl failure: err = %v", err)
+	}
+}
+
+func TestReadHistoryRejectsSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte(fpA+" deploy octocat - 2026-12-01T10:00:00Z open\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{link, fifo} {
+		done := make(chan error, 1)
+		go func() { _, err := ReadHistory(p); done <- err }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, keycache.ErrNotRegular) {
+				t.Errorf("ReadHistory(%s) err = %v, want ErrNotRegular", filepath.Base(p), err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("ReadHistory(%s) blocked", filepath.Base(p))
+		}
+	}
+
+	// The next record replaces the planted entries with a regular file.
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyB, "contractor", time.Time{}) + "\n"})
+	for _, p := range []string{link, fifo} {
+		if err := RecordHistory(p, c, time.Now()); err != nil {
+			t.Fatalf("RecordHistory(%s) = %v", filepath.Base(p), err)
+		}
+		if got, err := ReadHistory(p); err != nil || len(got) != 1 || got[0].Fingerprint != fpB {
+			t.Errorf("ReadHistory(%s) after replace = %+v, %v", filepath.Base(p), got, err)
+		}
+	}
+	if b, _ := os.ReadFile(target); !strings.Contains(string(b), fpA) || strings.Contains(string(b), fpB) {
+		t.Errorf("symlink target was modified: %q", b)
+	}
+}
+
+func TestReadHistoryRejectsOversized(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "fingerprints")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A sparse file: large on paper, no disk used.
+	if err := f.Truncate(MaxHistorySize + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := ReadHistory(p); !errors.Is(err, ErrHistoryTooLarge) {
+		t.Errorf("ReadHistory(oversized) err = %v, want ErrHistoryTooLarge", err)
+	}
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	if err := RecordHistory(p, c, time.Now()); err != nil {
+		t.Fatalf("RecordHistory over oversized file = %v", err)
+	}
+	if got, err := ReadHistory(p); err != nil || len(got) != 1 {
+		t.Errorf("ReadHistory after replace = %+v, %v", got, err)
+	}
+}
+
+// A key that moves from one GitHub account to another is attributed by who
+// held it at the time of the login.
+func TestLookupAtFollowsOwnership(t *testing.T) {
+	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)   // alice's key first cached
+	t1 := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)  // last sync that saw it as alice's
+	t2 := time.Date(2026, 11, 10, 0, 15, 0, 0, time.UTC) // first sync that saw it as bob's
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "bob", time.Time{}) + "\n"})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	data := fpA + " deploy alice " + t0.Format(time.RFC3339) + " " + t1.Format(time.RFC3339) + " closed\n" +
+		fpA + " deploy bob " + t2.Format(time.RFC3339) + " " + t2.Format(time.RFC3339) + " open\n"
+	if err := os.WriteFile(hist, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := func(ms []Match) []string {
+		var out []string
+		for _, m := range ms {
+			out = append(out, m.GitHubUser)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		at      time.Time
+		want    []string
+		certain bool
+	}{
+		{t0.Add(-time.Hour), nil, true},                     // before anyone had it via gh-sks
+		{t0.Add(time.Hour), []string{"alice"}, true},        // alice held it
+		{t1.Add(5 * time.Minute), []string{"alice"}, false}, // between syncs: alice may already have lost it
+		{t2.Add(time.Hour), []string{"bob"}, true},          // bob holds it now
+		{time.Time{}, []string{"bob", "alice"}, true},       // no time: every owner
+	} {
+		got, certain := idx.LookupAt(fpA, "deploy", tc.at)
+		if !slices.Equal(owners(got), tc.want) || certain != tc.certain {
+			t.Errorf("LookupAt(%v) = %v, %v; want %v, %v", tc.at, owners(got), certain, tc.want, tc.certain)
+		}
+	}
+}
+
+// Keys already cached when the history starts have an unknown first-seen
+// time, so they match logins from before the history began.
+func TestSeedHistoryLeavesFirstSeenUnknown(t *testing.T) {
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if err := SeedHistory(hist, c, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordHistory(hist, c, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadHistory(hist)
+	if err != nil || len(got) != 1 || !got[0].FirstSeen.IsZero() || !got[0].LastSeen.Equal(now.Add(time.Hour)) {
+		t.Fatalf("history = %+v, %v", got, err)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms, certain := idx.LookupAt(fpA, "deploy", now.Add(-30*24*time.Hour)); len(ms) != 1 || !certain {
+		t.Errorf("LookupAt(before history) = %+v, %v", ms, certain)
+	}
+}
+
+// A key removed and later added back gets a separate period for each time it
+// was cached, so logins in the gap are not attributed to it.
+func TestHistoryKeepsSeparatePeriods(t *testing.T) {
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	c := writeCache(t, nil)
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	step := func(i int) time.Time { return base.Add(time.Duration(i) * 24 * time.Hour) }
+	setOwner := func(gh string) {
+		if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Line(keyA, gh, time.Time{})+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// alice holds the key on days 0-2, bob on days 3-5, alice again from day 6.
+	for i, owner := range []string{"alice", "alice", "alice", "bob", "bob", "bob", "alice", "alice"} {
+		setOwner(owner)
+		if err := RecordHistory(hist, c, step(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := ReadHistory(hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("history = %+v, want 3 periods", entries)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		day     float64
+		want    string
+		certain bool
+	}{
+		{1, "alice", true},
+		{2.5, "alice", false}, // after alice's last sighting, before bob's first
+		{4, "bob", true},      // alice's later period must not cover bob's
+		{5.5, "bob", false},
+		{7, "alice", true},
+	} {
+		at := base.Add(time.Duration(tc.day * float64(24*time.Hour)))
+		got, certain := idx.LookupAt(fpA, "deploy", at)
+		if len(got) != 1 || got[0].GitHubUser != tc.want || certain != tc.certain {
+			t.Errorf("day %v: LookupAt = %+v, %v; want %s, %v", tc.day, got, certain, tc.want, tc.certain)
+		}
+	}
+}
+
+// An owner on the Linux account that logged in is preferred, even if only
+// uncertain, over a certain owner on another account.
+func TestLookupAtPrefersSameAccount(t *testing.T) {
+	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(24 * time.Hour)
+	c := writeCache(t, map[string]string{"ubuntu": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	data := fpA + " ubuntu octocat - " + t1.Format(time.RFC3339) + " open\n" +
+		fpA + " deploy contractor - " + t0.Format(time.RFC3339) + " closed\n"
+	if err := os.WriteFile(hist, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, certain := idx.LookupAt(fpA, "deploy", t0.Add(time.Hour))
+	if len(got) != 1 || got[0].GitHubUser != "contractor" || certain {
+		t.Errorf("LookupAt(deploy) = %+v, %v; want contractor, uncertain", got, certain)
+	}
+	got, certain = idx.LookupAt(fpA, "root", t0.Add(time.Hour))
+	if len(got) != 1 || got[0].GitHubUser != "octocat" || !certain {
+		t.Errorf("LookupAt(other account) = %+v, %v; want octocat, certain", got, certain)
+	}
+}
+
+// Oversized or non-regular cache entries are skipped, not read.
+func TestIndexSkipsBogusCacheEntries(t *testing.T) {
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	f, err := os.Create(filepath.Join(c.Dir, "huge"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(keycache.MaxEntrySize + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := syscall.Mkfifo(filepath.Join(c.Dir, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := NewIndex(c, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 {
+		t.Errorf("Lookup = %+v", got)
+	}
+}
+
+// Seeding and recording in the same second must not leave a period open for
+// a key the sync removed in between; if the key returns later it starts a
+// new period instead of covering the gap.
+func TestSameSecondRecordingClosesRemovedPeriod(t *testing.T) {
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	if err := SeedHistory(hist, c, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(c.Dir, "deploy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordHistory(hist, c, t0.Add(500*time.Millisecond)); err != nil { // same second
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Line(keyA, "octocat", time.Time{})+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t1 := t0.Add(10 * 24 * time.Hour)
+	if err := RecordHistory(hist, c, t1); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ReadHistory(hist)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("history = %+v, %v; want 2 periods", entries, err)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, certain := idx.LookupAt(fpA, "deploy", t0.Add(5*24*time.Hour)); certain {
+		t.Error("login in the gap attributed with certainty")
+	}
+}

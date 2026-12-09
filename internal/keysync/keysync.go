@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/attribution"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/keycache"
@@ -35,6 +36,10 @@ type Options struct {
 	ConfigPath string
 	Cache      keycache.Cache
 	LockPath   string // ignored in dry-run mode
+	// HistoryPath, if set, is the fingerprint history file updated after
+	// each sync so past logins can be attributed after a key is removed.
+	// Ignored in dry-run mode.
+	HistoryPath string
 	// CacheLockPath, when set, serialises cache writes with Remove. The
 	// sync holds it only while committing, after keys have been fetched,
 	// and re-reads the config under it so a mapping removed mid-sync is
@@ -128,6 +133,17 @@ func Run(ctx context.Context, opts Options) error {
 			_, ok := results[m.GitHubUser]
 			return !ok
 		})
+	}
+
+	// On the first sync with history enabled (such as right after an
+	// upgrade), record the keys already cached before this sync replaces
+	// them, so logins with keys it rotates out can still be attributed.
+	if !opts.DryRun && opts.HistoryPath != "" {
+		if _, err := os.Lstat(opts.HistoryPath); errors.Is(err, fs.ErrNotExist) {
+			if err := attribution.SeedHistory(opts.HistoryPath, opts.Cache, opts.now()); err != nil {
+				log.Warn("Failed to record fingerprint history", "path", opts.HistoryPath, "err", err)
+			}
+		}
 	}
 
 	userMappings := map[string][]string{}
@@ -257,6 +273,14 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		removed++
 		l.Info("Removed cached keys for unmapped user")
+	}
+
+	if !opts.DryRun && opts.HistoryPath != "" {
+		// Attribution is a convenience: failing to record it must not fail
+		// the sync that keeps logins working.
+		if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, opts.now()); err != nil {
+			log.Warn("Failed to update fingerprint history", "path", opts.HistoryPath, "err", err)
+		}
 	}
 
 	if opts.DryRun {
