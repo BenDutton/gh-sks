@@ -463,9 +463,12 @@ func Pin(path string, id func(Mapping) int64) (pinned []Mapping, conflicts []*Pi
 			have := pins[pair{existing.LinuxUser, existing.GitHubUser}]
 			switch n := id(existing); {
 			case n <= 0:
-			case len(have) > 0 && !slices.Contains(have, n):
+			case slices.ContainsFunc(have, func(h int64) bool { return h != n }):
+				// Every existing pin must name this account: one that
+				// differs would otherwise be outlived by this line.
 				existing.ID = n
-				conflicts = append(conflicts, &PinChangedError{Mapping: existing, PinnedID: have[0]})
+				other := have[slices.IndexFunc(have, func(h int64) bool { return h != n })]
+				conflicts = append(conflicts, &PinChangedError{Mapping: existing, PinnedID: other})
 			default:
 				existing.ID = n
 				line = existing.String()

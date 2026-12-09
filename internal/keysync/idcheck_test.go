@@ -319,6 +319,32 @@ func TestRunRepinnedMidSyncIsUnverified(t *testing.T) {
 	}
 }
 
+func TestRunRepinnedMidSyncIgnoresOldCheck(t *testing.T) {
+	// The lookup confirms the old pin 1 while the admin re-pins to 2. That
+	// result says nothing about pin 2: it must not be reported as a
+	// mismatch, and cached keys accepted for account 2 stay.
+	opts, logs := pinnedSetup(t, "alice octocat id=1\n")
+	opts.CacheLockPath = filepath.Join(filepath.Dir(opts.ConfigPath), "cache.lock")
+	if _, err := opts.Cache.Write("alice", []string{"ssh-ed25519 KEY github:octocat id=2"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = configChangingFetcher{fakeFetcher{"octocat": []string{"ssh-ed25519 KEY"}}, func() {
+		if err := os.WriteFile(opts.ConfigPath, []byte("alice octocat id=2\n"), 0o644); err != nil {
+			t.Error(err)
+		}
+	}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(1)}}
+	if err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "pin changed during sync") {
+		t.Errorf("Run err = %v, want pin change reported", err)
+	}
+	if strings.Contains(logs.String(), "different account") {
+		t.Errorf("old pin's check reported as a mismatch:\n%s", logs)
+	}
+	if got := read(t, opts.Cache, "alice"); got != "ssh-ed25519 KEY github:octocat id=2\n" {
+		t.Errorf("alice = %q, want key accepted for account 2 kept", got)
+	}
+}
+
 func TestRunChecksOldestFirst(t *testing.T) {
 	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
 	opts, _ := pinnedSetup(t, "a aaa id=1\nb bbb id=2\nc ccc id=3\n")

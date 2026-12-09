@@ -141,6 +141,23 @@ func TestPinKeepsExistingPinOfDuplicates(t *testing.T) {
 	}
 }
 
+func TestPinRejectsDuplicateIfAnyPinDiffers(t *testing.T) {
+	// Expiring pins to accounts 1 and 2 plus a permanent unpinned line.
+	// Pinning that line to 2 would let account 2 outlive the pin to 1.
+	path := filepath.Join(t.TempDir(), "users")
+	in := "alice octocat id=1 expires=2999-01-01T00:00:00Z\nalice octocat id=2 expires=2999-01-01T00:00:00Z\nalice octocat\n"
+	if err := os.WriteFile(path, []byte(in), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, conflicts, err := Pin(path, func(Mapping) int64 { return 2 })
+	if err != nil || len(got) != 0 || len(conflicts) != 1 || conflicts[0].PinnedID != 1 {
+		t.Errorf("Pin = %v, %v, %v; want one conflict naming pin 1", got, conflicts, err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != in {
+		t.Errorf("file = %q, want unchanged", b)
+	}
+}
+
 func TestEffectiveExpiry(t *testing.T) {
 	t1 := time.Date(2025, 6, 30, 0, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Hour)

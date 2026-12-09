@@ -236,6 +236,15 @@ func Run(ctx context.Context, opts Options) error {
 				"fix", repin)
 			errs = append(errs, fmt.Errorf("%s %s: conflicting github user ids", m.LinuxUser, m.GitHubUser))
 			r = fetchResult{err: errIDMismatch}
+		case checked && fetchPin[p] != id && !errors.Is(r.err, github.ErrNotFound):
+			// Re-pinned while keys were being fetched: the fetch and check
+			// were for the old pin, so they neither confirm nor refute the
+			// new one. The next sync checks it.
+			if r.err == nil {
+				err := errors.New("pin changed during sync; the next sync checks it")
+				errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
+				r = fetchResult{err: err, only: r.keys}
+			}
 		case known && !st.rec.NotFound && st.rec.ID != id:
 			// Reported even when the keys endpoint says 404: the API has
 			// identified the account that holds the name now.
@@ -252,12 +261,6 @@ func Run(ctx context.Context, opts Options) error {
 		case !checked:
 			// Pinned after this run checked IDs; the next sync checks it.
 			err := errors.New("github user id not checked yet; the next sync checks it")
-			errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
-			r = fetchResult{err: err, only: r.keys}
-		case fetchPin[p] != id:
-			// Re-pinned while keys were being fetched: the fetch and check
-			// were for the old pin. The next sync checks the new one.
-			err := errors.New("pin changed during sync; the next sync checks it")
 			errs = append(errs, fmt.Errorf("%s %s: %w", m.LinuxUser, m.GitHubUser, err))
 			r = fetchResult{err: err, only: r.keys}
 		case st.err != nil:
