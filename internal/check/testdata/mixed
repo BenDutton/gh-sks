@@ -1,0 +1,13 @@
+# Valid, invalid and suspicious lines together.
+ubuntu octocat
+ubuntu OctoCat
+deploy defunkt expires=2030-01-01T00:00:00Z
+deploy ghost expires=2020-01-01T00:00:00Z
+  root   torvalds  
+deploy
+deploy contractor until=2030-01-01T00:00:00Z
+deploy contractor expires=2030-01-01T00:00:00Z expires=2031-01-01T00:00:00Z
+deploy bad/name
+deploy contractor expires=2030-01-01
+deploy contractor extra
+a=b mona

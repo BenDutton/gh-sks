@@ -34,6 +34,7 @@ sudo gh-sks add <linux_user> <github_user> --expires 2025-06-30T17:00:00Z
                                                 # grant temporary access
 sudo gh-sks remove <linux_user> <github_user>   # revoke access immediately (works offline)
 gh-sks list                                     # list current mappings
+gh-sks check [<file>|-]                         # validate a mapping file
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
 gh-sks keys <linux_user>                        # show cached keys for a user
@@ -57,6 +58,48 @@ ubuntu octocat
 ubuntu defunkt
 deploy torvalds
 deploy contractor expires=2025-06-30T17:00:00Z
+```
+
+### Checking the mapping file
+
+Sync skips a malformed line with only a journal warning, so a typo silently drops that grant. `gh-sks check` validates a file before it goes live, using the same parser as sync:
+
+```bash
+gh-sks check                                    # check /etc/gh-sks/github_authorized_users
+gh-sks check path/to/github_authorized_users    # check another file
+gh-sks check - < github_authorized_users        # read from stdin
+```
+
+It needs no root and doesn't touch the cache, the sshd config or GitHub. Each problem is printed as `<file>:<line>: <error|warning>: <message>`.
+
+- **Errors** are lines sync would skip: the wrong number of fields, an invalid Linux or GitHub username, an unknown or repeated `key=value` field, or a value that doesn't parse, such as a bad `expires=` timestamp.
+- **Warnings** are valid lines that are probably a mistake: a `<linux_user> <github_user>` pair listed more than once, a grant that has already expired, a Linux user that doesn't exist on this machine, and mappings to privileged accounts (`root`, user ID 0, or members of `sudo` or `wheel`).
+
+Accounts and group memberships are looked up with `getent` and `id`, so users from LDAP, SSSD and other account services count. If a lookup fails for any reason other than the account not existing, or `getent` or `id` isn't installed so only the local files could be read, `check` warns that it couldn't finish that check rather than passing it silently.
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | No errors (warnings allowed) |
+| 1 | At least one error, or any warning with `--strict` |
+| 2 | The file couldn't be read, or the arguments were wrong |
+
+Options: `--strict` fails on warnings too, `--quiet` (`-q`) prints nothing and only sets the exit status, and `--no-local` skips the checks against this machine's accounts, for a file prepared on another host or in CI.
+
+In CI, or anywhere the file is prepared away from the server:
+
+```bash
+gh-sks check --no-local --strict config/github_authorized_users
+```
+
+With Ansible, `validate` checks the new file before it replaces the old one:
+
+```yaml
+- name: Install gh-sks mappings
+  ansible.builtin.template:
+    src: github_authorized_users.j2
+    dest: /etc/gh-sks/github_authorized_users
+    mode: "0644"
+    validate: gh-sks check --quiet %s
 ```
 
 ### Temporary access
