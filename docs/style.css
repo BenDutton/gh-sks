@@ -139,6 +139,16 @@ pre code {
   font-weight: 600;
 }
 
+.hero-demo {
+  display: block;
+  width: 100%;
+  max-width: 860px;
+  height: auto;
+  margin: 2.5rem auto 0;
+  border-radius: var(--radius);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(63, 185, 80, 0.08);
+}
+
 /* Install box */
 .install-box {
   display: flex;
