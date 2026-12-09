@@ -282,7 +282,7 @@ func TestRunOverdueCheckWithoutKeys(t *testing.T) {
 	if len(ids.calls) != 1 {
 		t.Errorf("calls = %q, want an overdue check", ids.calls)
 	}
-	if !strings.Contains(logs.String(), "sudo gh-sks remove alice octocat && sudo gh-sks add alice octo-new") {
+	if !strings.Contains(logs.String(), "sudo gh-sks add alice octo-new && sudo gh-sks remove alice octocat") {
 		t.Errorf("no rename hint:\n%s", logs)
 	}
 }
@@ -425,7 +425,7 @@ func TestRunPinnedNotFound(t *testing.T) {
 	if got := read(t, opts.Cache, "alice"); got != "" {
 		t.Errorf("alice = %q, want removed", got)
 	}
-	want := "sudo gh-sks remove alice octocat && sudo gh-sks add alice octocat-new --expires 2999-01-01T00:00:00Z"
+	want := "sudo gh-sks add alice octocat-new --expires 2999-01-01T00:00:00Z && sudo gh-sks remove alice octocat"
 	if !strings.Contains(logs.String(), want) {
 		t.Errorf("logs missing rename hint %q:\n%s", want, logs)
 	}

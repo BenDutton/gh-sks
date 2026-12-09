@@ -377,7 +377,9 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 					ml.Warn("Pinned GitHub account was renamed, but its new name already has a mapping for this Linux user that is expired or pinned to another account; review that mapping, then update this one",
 						"github_id", id, "new_github_user", login, "new_mapping_github_id", targetPin)
 				default:
-					fix := remove + " && " + config.AddCommand(m.LinuxUser, newName, expiry[p], false)
+					// Add first: if the lookup in add fails, the old
+					// mapping is still there to retry from.
+					fix := config.AddCommand(m.LinuxUser, newName, expiry[p], false) + " && " + remove
 					ml.Warn("Pinned GitHub account was renamed; update the mapping to restore its access",
 						"github_id", id, "new_github_user", login, "fix", fix)
 				}
