@@ -29,6 +29,14 @@ type Match struct {
 	// was served (again) at some time between MaybeSince and FirstSeen that
 	// no recording saw, so logins in between are uncertain.
 	MaybeSince time.Time
+	// Withheld is true for a cached key that 'gh-sks keys' does not serve
+	// now because the Linux user is granted it under conflicting from=
+	// restrictions.
+	Withheld bool
+	// Damaged is true for a withheld key whose restrictions no longer
+	// conflict: it is held back only because the cache file is damaged,
+	// until a sync rewrites it.
+	Damaged bool
 	// FirstSeen is when a sync first saw the key, or zero if unknown (the
 	// key predates the history).
 	FirstSeen time.Time
@@ -48,7 +56,7 @@ type Index map[string][]Match
 // logins are attributed to it only up to when it was last seen served.
 func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now time.Time) (Index, error) {
 	idx := Index{}
-	cached, err := readCache(cache)
+	cached, err := readCache(cache, policies, now)
 	if err != nil {
 		return nil, err
 	}
@@ -71,8 +79,8 @@ func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now t
 	latest := latestEntries(entries)
 	for _, c := range cached {
 		k := ownerKey{c.fp, c.linux, c.github}
-		served, until := policies.serves(c, now)
-		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Synced: c.synced, Cached: true, Served: served}
+		served, until := c.served, c.until
+		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Synced: c.synced, Cached: true, Served: served, Withheld: c.withheld, Damaged: c.damaged}
 		switch i, hasLatest := latest[k]; {
 		case served:
 			if i, ok := open[k]; ok {
@@ -148,17 +156,28 @@ func (idx Index) Lookup(fp string) []Match {
 }
 
 type cachedEntry struct {
-	fp      string
-	linux   string
-	github  string
-	expires time.Time
-	synced  time.Time
+	fp       string
+	linux    string
+	github   string
+	expires  time.Time
+	synced   time.Time
+	served   bool      // logins accept the key now, as policies judge it
+	until    time.Time // if not served, when logins stopped accepting it (zero if unknown)
+	withheld bool      // not served by 'gh-sks keys' now
+	damaged  bool      // withheld only because the cache file is damaged
 }
 
-// readCache parses every cache entry. Entries that are not regular files
-// or are too large are skipped: they cannot be trusted and sshd would not
-// accept keys from them either.
-func readCache(cache keycache.Cache) ([]cachedEntry, error) {
+// readCache parses every cache entry, judging each key by policies at now.
+// Entries that are not regular files or are too large are skipped: they
+// cannot be trusted and sshd would not accept keys from them either.
+//
+// One owner can hold a key through several cached lines, one per from=
+// restriction. It is reported once: served if any line is served, taking
+// the expiration, sync time and withheld state of the line that serves it
+// longest (a line that is not withheld over one that is, then the latest
+// expiration, where none is the latest), and, if no line is served, ending
+// when the last of them stopped being served.
+func readCache(cache keycache.Cache, policies Policies, now time.Time) ([]cachedEntry, error) {
 	users, err := cache.Users()
 	if err != nil {
 		return nil, err
@@ -172,10 +191,29 @@ func readCache(cache keycache.Cache) ([]cachedEntry, error) {
 		if err != nil {
 			return nil, err
 		}
+		judge := func(e keycache.Entry) cachedEntry {
+			c := cachedEntry{linux: name, github: e.GitHubUser, expires: e.Expires, synced: e.Synced}
+			c.served, c.until = policies.serves(c, now)
+			return c
+		}
+		// What 'gh-sks keys' would serve now. Lines it refuses for their
+		// expiration or max_stale are not served either; Match.Served and
+		// Match.Expires report those.
+		accept := func(e keycache.Entry) bool { return judge(e).served }
+		served := map[[2]string]bool{}
+		for _, line := range strings.Split(string(keycache.ActiveFunc(data, now, accept)), "\n") {
+			if e, ok, err := keycache.ParseLine(line); ok && err == nil {
+				served[[2]string{keycache.KeyID(e.Key), e.GitHubUser}] = true
+			}
+		}
+		conflicting := keycache.Conflicting(data, now, accept)
+		merged := map[ownerKey]int{} // -> position in out
 		for _, line := range strings.Split(string(data), "\n") {
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
+			// Withheld keys are attributed too, and marked: 'gh-sks keys'
+			// can serve them again at login once their conflict clears.
 			e, ok, err := keycache.ParseLine(line)
 			if !ok || err != nil {
 				continue
@@ -184,7 +222,40 @@ func readCache(cache keycache.Cache) ([]cachedEntry, error) {
 			if err != nil {
 				continue
 			}
-			out = append(out, cachedEntry{fp: fp, linux: name, github: e.GitHubUser, expires: e.Expires, synced: e.Synced})
+			c := judge(e)
+			c.fp = fp
+			// A key logins refuse for its expiration or max_stale is
+			// reported as such, not as withheld.
+			c.withheld = c.served && !served[[2]string{keycache.KeyID(e.Key), e.GitHubUser}]
+			c.damaged = c.withheld && e.Withheld && !conflicting[keycache.KeyID(e.Key)]
+			k := ownerKey{fp, name, e.GitHubUser}
+			pos, dup := merged[k]
+			if !dup {
+				merged[k] = len(out)
+				out = append(out, c)
+				continue
+			}
+			m := &out[pos]
+			until := m.until
+			if c.until.After(until) {
+				until = c.until
+			}
+			switch {
+			case m.served != c.served:
+				if c.served {
+					*m = c
+				}
+			case m.withheld != c.withheld:
+				if m.withheld {
+					*m = c
+				}
+			case m.expires.IsZero():
+			case c.expires.IsZero() || c.expires.After(m.expires):
+				*m = c
+			}
+			if !m.served {
+				m.until = until
+			}
 		}
 	}
 	return out, nil

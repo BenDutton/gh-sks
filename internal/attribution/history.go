@@ -239,14 +239,14 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 	now = now.UTC().Truncate(time.Second)
 	open := openEntries(entries)
 	latest := latestEntries(entries)
-	cached, err := readCache(cache)
+	cached, err := readCache(cache, policies, now)
 	if err != nil {
 		return err
 	}
 	transition := mode == recordChanges || mode == recordEdit
 	stillCached := map[int]bool{}
 	for _, c := range cached {
-		served, until := policies.serves(c, now)
+		served, until := c.served, c.until
 		k := ownerKey{c.fp, c.linux, c.github}
 		i, isOpen := open[k]
 		switch {

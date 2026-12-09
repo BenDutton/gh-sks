@@ -74,10 +74,10 @@ func writeCache(t *testing.T, files map[string]string) keycache.Cache {
 func TestIndexAndHistory(t *testing.T) {
 	exp := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	c := writeCache(t, map[string]string{
-		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}) + "\n" +
-			keycache.Line(keycache.Entry{Key: keyB, GitHubUser: "contractor", Expires: exp}) + "\n" +
+		"deploy": keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}.String() + "\n" +
+			keycache.Entry{Key: keyB, GitHubUser: "contractor", Expires: exp}.String() + "\n" +
 			"ssh-ed25519 notakey github:broken\n",
-		"ubuntu": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}) + "\n",
+		"ubuntu": keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}.String() + "\n",
 	})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -108,7 +108,7 @@ func TestIndexAndHistory(t *testing.T) {
 	}
 
 	// The contractor's key is removed; the history still attributes it.
-	if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}})+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}.String()+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t2 := t1.Add(time.Hour)
@@ -308,7 +308,7 @@ func TestReadHistoryRejectsSpecialFiles(t *testing.T) {
 	}
 
 	// The next record replaces the planted entries with a regular file.
-	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyB, GitHubUser: "contractor", Expires: time.Time{}}) + "\n"})
+	c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyB, GitHubUser: "contractor", Expires: time.Time{}}.String() + "\n"})
 	for _, p := range []string{link, fifo} {
 		if err := RecordHistory(p, c, nil, time.Now()); err != nil {
 			t.Fatalf("RecordHistory(%s) = %v", filepath.Base(p), err)
@@ -336,7 +336,7 @@ func TestReadHistoryRejectsOversized(t *testing.T) {
 	if _, err := ReadHistory(p); !errors.Is(err, ErrHistoryTooLarge) {
 		t.Errorf("ReadHistory(oversized) err = %v, want ErrHistoryTooLarge", err)
 	}
-	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}) + "\n"})
+	c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}.String() + "\n"})
 	if err := RecordHistory(p, c, nil, time.Now()); err != nil {
 		t.Fatalf("RecordHistory over oversized file = %v", err)
 	}
@@ -351,7 +351,7 @@ func TestLookupAtFollowsOwnership(t *testing.T) {
 	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)   // alice's key first cached
 	t1 := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)  // last sync that saw it as alice's
 	t2 := time.Date(2026, 11, 10, 0, 15, 0, 0, time.UTC) // first sync that saw it as bob's
-	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "bob", Expires: time.Time{}}) + "\n"})
+	c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyA, GitHubUser: "bob", Expires: time.Time{}}.String() + "\n"})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	data := fpA + " deploy alice " + t0.Format(time.RFC3339) + " " + t1.Format(time.RFC3339) + " closed\n" +
 		fpA + " deploy bob " + t2.Format(time.RFC3339) + " " + t2.Format(time.RFC3339) + " open\n"
@@ -390,7 +390,7 @@ func TestLookupAtFollowsOwnership(t *testing.T) {
 // Keys already cached when the history starts have an unknown first-seen
 // time, so they match logins from before the history began.
 func TestSeedHistoryLeavesFirstSeenUnknown(t *testing.T) {
-	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}) + "\n"})
+	c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}.String() + "\n"})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	if err := SeedHistory(hist, c, nil, now); err != nil {
@@ -420,7 +420,7 @@ func TestHistoryKeepsSeparatePeriods(t *testing.T) {
 	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	step := func(i int) time.Time { return base.Add(time.Duration(i) * 24 * time.Hour) }
 	setOwner := func(gh string) {
-		if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Line(keycache.Entry{Key: keyA, GitHubUser: gh, Expires: time.Time{}})+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Entry{Key: keyA, GitHubUser: gh, Expires: time.Time{}}.String()+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -466,7 +466,7 @@ func TestHistoryKeepsSeparatePeriods(t *testing.T) {
 func TestLookupAtPrefersSameAccount(t *testing.T) {
 	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	t1 := t0.Add(24 * time.Hour)
-	c := writeCache(t, map[string]string{"ubuntu": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}) + "\n"})
+	c := writeCache(t, map[string]string{"ubuntu": keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}.String() + "\n"})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	data := fpA + " ubuntu octocat - " + t1.Format(time.RFC3339) + " open\n" +
 		fpA + " deploy contractor - " + t0.Format(time.RFC3339) + " closed\n"
@@ -489,7 +489,7 @@ func TestLookupAtPrefersSameAccount(t *testing.T) {
 
 // Oversized or non-regular cache entries are skipped, not read.
 func TestIndexSkipsBogusCacheEntries(t *testing.T) {
-	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}) + "\n"})
+	c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}.String() + "\n"})
 	f, err := os.Create(filepath.Join(c.Dir, "huge"))
 	if err != nil {
 		t.Fatal(err)
@@ -515,7 +515,7 @@ func TestIndexSkipsBogusCacheEntries(t *testing.T) {
 // new period instead of covering the gap.
 func TestSameSecondRecordingClosesRemovedPeriod(t *testing.T) {
 	hist := filepath.Join(t.TempDir(), "fingerprints")
-	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}) + "\n"})
+	c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}.String() + "\n"})
 	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	if err := SeedHistory(hist, c, nil, t0); err != nil {
 		t.Fatal(err)
@@ -526,7 +526,7 @@ func TestSameSecondRecordingClosesRemovedPeriod(t *testing.T) {
 	if err := RecordHistory(hist, c, nil, t0.Add(500*time.Millisecond)); err != nil { // same second
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}})+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: time.Time{}}.String()+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t1 := t0.Add(10 * 24 * time.Hour)
@@ -550,8 +550,8 @@ func TestSameSecondRecordingClosesRemovedPeriod(t *testing.T) {
 // like any other: the owner and expiration come from the parsed entry.
 func TestIndexReadsLinesWithSyncTime(t *testing.T) {
 	exp := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
-	line := keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "octocat",
-		Synced: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), Expires: exp})
+	line := keycache.Entry{Key: keyA, GitHubUser: "octocat",
+		Synced: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), Expires: exp}.String()
 	c := writeCache(t, map[string]string{"deploy": line + "\n"})
 	idx, err := NewIndex(c, "", nil, time.Time{})
 	if err != nil {
@@ -569,8 +569,8 @@ func TestIndexReadsLinesWithSyncTime(t *testing.T) {
 func TestStaleCachedKeyIsNotAnOwner(t *testing.T) {
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	c := writeCache(t, map[string]string{
-		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "stale", Synced: t1}) + "\n" +
-			keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "fresh", Synced: t1}) + "\n",
+		"deploy": keycache.Entry{Key: keyA, GitHubUser: "stale", Synced: t1}.String() + "\n" +
+			keycache.Entry{Key: keyA, GitHubUser: "fresh", Synced: t1}.String() + "\n",
 	})
 	policies := policiesFor(t, "deploy stale max_stale=1h\ndeploy fresh max_stale=off\n")
 	hist := filepath.Join(t.TempDir(), "fingerprints")
@@ -644,8 +644,8 @@ func TestResumedKeyDoesNotOwnTheGap(t *testing.T) {
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(2 * time.Hour)
 	c := writeCache(t, map[string]string{
-		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "stale", Synced: t1}) + "\n" +
-			keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "fresh", Synced: t2}) + "\n",
+		"deploy": keycache.Entry{Key: keyA, GitHubUser: "stale", Synced: t1}.String() + "\n" +
+			keycache.Entry{Key: keyA, GitHubUser: "fresh", Synced: t2}.String() + "\n",
 	})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	if err := os.WriteFile(hist, []byte(
@@ -687,7 +687,7 @@ func TestResumedKeyDoesNotOwnTheGap(t *testing.T) {
 func TestExpiredCachedGrantIsNotServed(t *testing.T) {
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	c := writeCache(t, map[string]string{
-		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "contractor", Synced: t1, Expires: t1.Add(time.Hour)}) + "\n",
+		"deploy": keycache.Entry{Key: keyA, GitHubUser: "contractor", Synced: t1, Expires: t1.Add(time.Hour)}.String() + "\n",
 	})
 	grantAll := policiesFor(t, "deploy contractor max_stale=off\n")
 	idx, err := NewIndex(c, "", grantAll, t1.Add(2*time.Hour))
@@ -704,8 +704,8 @@ func TestExpiredCachedGrantIsNotServed(t *testing.T) {
 func TestSeedHistoryKeepsUnservedKeys(t *testing.T) {
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	c := writeCache(t, map[string]string{
-		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "gone"}) + "\n" +
-			keycache.Line(keycache.Entry{Key: keyB, GitHubUser: "kept"}) + "\n",
+		"deploy": keycache.Entry{Key: keyA, GitHubUser: "gone"}.String() + "\n" +
+			keycache.Entry{Key: keyB, GitHubUser: "kept"}.String() + "\n",
 	})
 	policies := policiesFor(t, "deploy kept max_stale=off\n")
 	hist := filepath.Join(t.TempDir(), "fingerprints")
@@ -775,7 +775,7 @@ func TestHistoryEndsWhenServiceEnded(t *testing.T) {
 		{"cached expiration before the cutoff",
 			"deploy u max_stale=5h\n", at(3), at(3)},
 	} {
-		c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "u", Synced: synced, Expires: tc.expires}) + "\n"})
+		c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyA, GitHubUser: "u", Synced: synced, Expires: tc.expires}.String() + "\n"})
 		hist := filepath.Join(t.TempDir(), "fingerprints")
 		policies := policiesFor(t, tc.mappings)
 		if err := RecordHistory(hist, c, policies, synced); err != nil {
@@ -795,7 +795,7 @@ func TestHistoryEndsWhenServiceEnded(t *testing.T) {
 // nothing about when the key stopped being served then.
 func TestClosedPeriodKeepsItsEnd(t *testing.T) {
 	synced := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "u", Synced: synced}) + "\n"})
+	c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyA, GitHubUser: "u", Synced: synced}.String() + "\n"})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	if err := os.WriteFile(hist, []byte(fpA+" deploy u 2026-12-01T10:00:00Z 2026-12-01T11:00:00Z closed\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -816,7 +816,7 @@ func TestClosedPeriodKeepsItsEnd(t *testing.T) {
 func TestResumedPeriodKeepsUncertainStart(t *testing.T) {
 	synced := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	at := func(h int) time.Time { return synced.Add(time.Duration(h) * time.Hour) }
-	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "u", Synced: synced}) + "\n"})
+	c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyA, GitHubUser: "u", Synced: synced}.String() + "\n"})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	strict, loose := policiesFor(t, "deploy u max_stale=1h\n"), policiesFor(t, "deploy u max_stale=off\n")
 	for _, step := range []struct {
@@ -855,7 +855,7 @@ func TestResumedPeriodKeepsUncertainStart(t *testing.T) {
 // transition-only pass, and the next recording extends it.
 func TestRetentionKeepsOpenPeriods(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "u", Synced: t0}) + "\n"})
+	c := writeCache(t, map[string]string{"deploy": keycache.Entry{Key: keyA, GitHubUser: "u", Synced: t0}.String() + "\n"})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	ts := t0.Format(time.RFC3339)
 	if err := os.WriteFile(hist, []byte(fpA+" deploy u "+ts+" "+ts+" open\n"), 0o644); err != nil {
@@ -885,6 +885,106 @@ func TestLatestPrefersOpenPeriodOnTie(t *testing.T) {
 		i := latestEntries(entries)[ownerKey{fpA, "d", "u"}]
 		if !entries[i].Open {
 			t.Errorf("latestEntries picked the closed period of %+v", entries)
+		}
+	}
+}
+
+func TestIndexWithheldAndCoalescedEntries(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	soon := now.Add(time.Hour)
+	later := now.Add(48 * time.Hour)
+	restricted := keycache.Entry{Key: keyA, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	open := keycache.Entry{Key: keyA, GitHubUser: "contractor", Withheld: true}
+	// The same owner twice with different restrictions and expiries.
+	b1 := keycache.Entry{Key: keyB, GitHubUser: "octocat", From: "10.8.0.0/16", Expires: soon}
+	b2 := keycache.Entry{Key: keyB, GitHubUser: "octocat", From: "10.8.0.0/16", Expires: later}
+	c := writeCache(t, map[string]string{
+		"deploy": restricted.String() + "\n" + open.String() + "\n" + b1.String() + "\n" + b2.String() + "\n",
+	})
+	idx, err := NewIndex(c, filepath.Join(t.TempDir(), "fingerprints"), nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := idx.Lookup(fpA)
+	if len(got) != 2 {
+		t.Fatalf("Lookup(A) = %+v, want 2 matches", got)
+	}
+	for _, m := range got {
+		if !m.Cached || !m.Withheld {
+			t.Errorf("Lookup(A) match %+v: want cached and withheld", m)
+		}
+	}
+	got = idx.Lookup(fpB)
+	if len(got) != 1 || got[0].Withheld || !got[0].Expires.Equal(later) {
+		t.Errorf("Lookup(B) = %+v, want one served match expiring %v", got, later)
+	}
+}
+
+func TestIndexMarksKeysWithheldByDamage(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	held := keycache.Entry{Key: keyA, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	conflict := keycache.Entry{Key: keyB, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	other := keycache.Entry{Key: keyB, GitHubUser: "contractor", Withheld: true}
+	c := writeCache(t, map[string]string{
+		"deploy": held.String() + "\n" + conflict.String() + "\n" + other.String() + "\n" + `from="bad" ssh-ed25519 X github:z` + "\n",
+	})
+	idx, err := NewIndex(c, "", nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 || !got[0].Withheld || !got[0].Damaged {
+		t.Errorf("Lookup(A) = %+v, want withheld by damage", got)
+	}
+	for _, m := range idx.Lookup(fpB) {
+		if !m.Withheld || m.Damaged {
+			t.Errorf("Lookup(B) match %+v, want withheld by conflict", m)
+		}
+	}
+}
+
+func TestIndexKeepsReasonOfSelectedExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	// An expired unmarked line, then a live withheld one held back only by
+	// the damaged last line.
+	old := keycache.Entry{Key: keyA, GitHubUser: "octocat", Expires: now.Add(-time.Hour)}
+	held := keycache.Entry{Key: keyA, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	c := writeCache(t, map[string]string{
+		"deploy": old.String() + "\n" + held.String() + "\n" + `from="bad" ssh-ed25519 X github:z` + "\n",
+	})
+	idx, err := NewIndex(c, "", nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 || !got[0].Withheld || !got[0].Damaged || !got[0].Expires.IsZero() {
+		t.Errorf("Lookup(A) = %+v, want live, withheld by damage", got)
+	}
+}
+
+// One owner holding a key through several cached lines (one per from=
+// restriction) keeps one open period while any line is served, whatever
+// order the lines are in.
+func TestHistoryMergesLinesOfOneOwner(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	expired := keycache.Entry{Key: keyA, GitHubUser: "octocat", Synced: now, From: "10.8.0.0/16", Expires: now.Add(-time.Hour)}
+	live := keycache.Entry{Key: keyA, GitHubUser: "octocat", Synced: now, From: "10.9.0.0/16"}
+	for _, lines := range [][]keycache.Entry{{expired, live}, {live, expired}} {
+		c := writeCache(t, map[string]string{"deploy": lines[0].String() + "\n" + lines[1].String() + "\n"})
+		hist := filepath.Join(t.TempDir(), "fingerprints")
+		for _, at := range []time.Time{now, now.Add(time.Minute)} {
+			if err := RecordHistory(hist, c, nil, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := fpA + " deploy octocat " + now.Format(time.RFC3339) + " " + now.Add(time.Minute).Format(time.RFC3339) + " open\n"
+		if got := readHist(t, hist); !strings.HasSuffix(got, want) || strings.Count(got, fpA) != 1 {
+			t.Errorf("lines %v: history = %q, want one period %q", lines, got, want)
+		}
+		idx, err := NewIndex(c, hist, nil, now.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := idx.Lookup(fpA); len(got) != 1 || !got[0].Served || !got[0].Expires.IsZero() || got[0].Withheld {
+			t.Errorf("lines %v: Lookup = %+v, want one served match without expiry", lines, got)
 		}
 	}
 }

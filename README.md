@@ -32,6 +32,8 @@ sudo gh-sks sync
 sudo gh-sks add <linux_user> <github_user>      # grant access
 sudo gh-sks add <linux_user> <github_user> --expires 2025-06-30T17:00:00Z
                                                 # grant temporary access
+sudo gh-sks add <linux_user> <github_user> --from 10.8.0.0/16,203.0.113.7
+                                                # allow logins only from these addresses
 sudo gh-sks add <linux_user> <github_user> --max-stale 24h
                                                 # stop serving keys not synced for 24h
 sudo gh-sks remove <linux_user> <github_user>   # revoke access immediately (works offline)
@@ -62,6 +64,7 @@ ubuntu octocat
 ubuntu defunkt
 deploy torvalds
 deploy contractor expires=2025-06-30T17:00:00Z
+deploy ci from=10.8.0.0/16,203.0.113.7
 root alice max_stale=24h
 ```
 
@@ -121,7 +124,28 @@ Add `--expires <time>` to `gh-sks add` (or `expires=<time>` to a line in the fil
 
 Mappings without an expiration work exactly as before.
 
+### Source address restrictions
+
+Add `--from <addresses>` to `gh-sks add` (or `from=<addresses>` to a line in the file) to accept a mapping's keys only from certain client addresses, such as a VPN range or a bastion host:
+
+```bash
+sudo gh-sks add deploy contractor --from 10.8.0.0/16,203.0.113.7
+```
+
+- **Format:** a comma-separated list, without spaces, of IPv4/IPv6 addresses and CIDR ranges, e.g. `10.8.0.0/16,203.0.113.7,2001:db8::/32`. Hostnames, wildcards (`*`, `?`), negation (`!`), IPv6 zones (`%eth0`) and IPv4-mapped IPv6 addresses are rejected, so the check never depends on DNS. A range must not have host bits set: write `10.8.0.0/16`, not `10.8.0.1/16` (sshd rejects such a key line outright). The list is stored normalized: sorted, without duplicates, and with `/32` and `/128` written as plain addresses. Up to 256 entries are allowed; use wider ranges for more.
+- **How it applies:** `gh-sks keys` prints each key from the mapping with OpenSSH's `from="..."` option in front, so sshd rejects the key from any other address. Other mappings for the same Linux user are unaffected.
+- **With expirations:** `expires=` and `from=` can be combined on one line, in either order, e.g. `deploy contractor expires=2025-06-30T17:00:00Z from=10.8.0.0/16`.
+- **Changing it:** run `gh-sks add` again for the same pair to replace the restriction, or without `--from` to remove it. Like `--expires` and `--max-stale`, re-adding sets all of a pair's options at once, so pass every one you want to keep. `gh-sks list` shows each mapping's restriction (`any` when unrestricted).
+- **Applying changes:** the restriction is stored with the cached keys, so a change takes effect at the next successful sync, or right away with `sudo gh-sks sync`. If GitHub is unreachable during a sync, the cached keys are kept and updated with the new restriction.
+- **The same key in several mappings:** sshd accepts a key if *any* of its lines permits the connection, so an unrestricted (or differently restricted) copy of a key would silently widen a restricted one. If one Linux user would receive the same public key from mappings with different restrictions (no restriction counts as one), gh-sks serves **none** of that key's lines and logs a warning naming the key's fingerprint, the GitHub users and the restrictions. `gh-sks status` reports the affected mappings as `withheld keys`. The withheld lines stay in the cache as `#gh-sks-withheld` comments, which sshd ignores, so the key stays withheld even if a later sync can't reach GitHub for one of its owners. If a conflicting grant expires, passes its `max_stale`, or is revoked with `gh-sks remove`, `gh-sks keys` serves the remaining grant's lines again at the next login, without waiting for a sync. If the cache file has been damaged, withheld keys stay withheld until a sync that reaches GitHub rewrites it. If a sync finds a Linux user's cache damaged while GitHub is unreachable for one of its mappings, it clears that user's cached keys and reports an error, because it can't safely rebuild them; that user's GitHub logins resume at the next sync that reaches GitHub. This covers the same pair listed twice with different `from=` values and two GitHub accounts that share a key. Make the `from=` values agree, or remove one mapping, to restore access. A key that only appears under mappings with identical restrictions is served normally, and an expired mapping does not count.
+- **Manual keys:** the restriction only covers keys gh-sks serves. A copy of the same key in `~/.ssh/authorized_keys` without `from=` still lets it log in from anywhere, so remove or restrict such copies yourself.
+- **Invalid values:** `gh-sks add` refuses them, and `gh-sks check` reports them. A line with an invalid `from=` in the file is skipped during sync with a warning that says why, so that mapping grants no access.
+
 **Downgrading:** older gh-sks versions do not check expirations at login and serve the cache as-is. They skip `expires=` lines in the config as malformed, so their first successful sync removes temporary grants. Until then, cached temporary keys keep working past their expiration. Before installing an older version, remove the `expires=` lines (or the temporary mappings) and run `sudo gh-sks sync`, or clear the cache with `sudo rm -f /var/lib/gh-sks/keys/*`.
+
+Older versions also skip `from=` lines as malformed, so their first successful sync removes source-restricted mappings and their keys. Until then they serve the cached keys as-is; because the restriction is stored as the `from="..."` key option, sshd keeps enforcing it. If you want to keep these users' access on an older version, remove the `from=` field (accepting unrestricted logins) before downgrading and run `sudo gh-sks sync`.
+
+Older versions also don't withhold keys with conflicting restrictions. If a restricted mapping shares a key with an unrestricted mapping for the same Linux user, an older version skips the restricted mapping but still serves the key, without `from=`, through the unrestricted one. Before downgrading, remove the unrestricted mappings that share keys with restricted ones (the sync warnings name them) and run `sudo gh-sks sync`.
 
 Versions without `max_stale` support likewise skip `max_stale=` lines as malformed, so those mappings lose access at their first successful sync; remove the `max_stale=` fields before downgrading. They ignore `/etc/gh-sks/gh-sks.conf` and serve cached keys regardless of age. They still read cached lines that carry `synced=` (they treat it as part of the key's comment), so logins and expirations keep working. They skip fingerprint-history lines whose start is uncertain (written as `<time>~<time>`), so `logins` may show those periods as `unknown`.
 
@@ -139,7 +163,7 @@ If sync keeps failing (GitHub unreachable, DNS or proxy broken, timer disabled),
   root alice max_stale=24h
   deploy ci-bot max_stale=off
   ```
-- **Changing it:** `gh-sks add` sets a pair's options together, so re-running it without `--max-stale` returns the pair to the global value (and without `--expires` makes it permanent).
+- **Changing it:** `gh-sks add` sets a pair's options together, so re-running it without `--max-stale` returns the pair to the global value (and without `--expires` makes it permanent, and without `--from` lifts its source restriction).
 - **Values:** a whole number of days followed by hours, minutes or seconds, e.g. `7d`, `1d12h`, `36h` or `90m`; or `off` to disable the check at that level. `gh-sks add` rejects invalid values. During sync, a mapping line with an invalid value is skipped with a warning (like any malformed line), and an invalid global value is ignored with a warning in favor of the 7d default. The minimum is `1m`. Keep the limit well above the sync interval (15 minutes); `add` warns about values under an hour.
 - **When it applies:** `gh-sks keys` checks each key's last sync time against the server clock on every login, and reads the settings directly, so the cutoff doesn't depend on sync running and a changed limit takes effect at the next login. Keys for a pair that the mapping file no longer grants are not served at all, so removing a mapping can't bring its keys back under a looser global limit. If the mapping file can't be read at login, keys are judged by the global limit alone; if the settings file can't be read, by the 7d default.
 - **Per GitHub user:** sync records when it last fetched each GitHub user's keys (a `synced=` field on each cached line). A sync that fetches some users and fails on others only refreshes the ones it fetched.

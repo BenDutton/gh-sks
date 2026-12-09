@@ -101,6 +101,10 @@ func matchStatus(m attribution.Match, now time.Time, policy keycache.Policy) str
 	switch {
 	case !m.Cached:
 		return "removed (last synced " + timeText(m.LastSeen) + ")"
+	case m.Damaged && (m.Expires.IsZero() || now.Before(m.Expires)):
+		return "withheld (damaged cache; run 'sudo gh-sks sync')"
+	case m.Withheld && (m.Expires.IsZero() || now.Before(m.Expires)):
+		return "withheld (conflicting from= restrictions)"
 	case m.Expires.IsZero():
 		return "active"
 	case !now.Before(m.Expires):

@@ -354,7 +354,7 @@ func TestRunCommitsExpiryChangedDuringFetch(t *testing.T) {
 func TestRemoveClosesHistoryPeriod(t *testing.T) {
 	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 	opts, _ := setupRemove(t, "deploy contractor\n", map[string][]string{
-		"deploy": {keycache.Line(keycache.Entry{Key: key, GitHubUser: "contractor", Expires: time.Time{}})},
+		"deploy": {keycache.Entry{Key: key, GitHubUser: "contractor", Expires: time.Time{}}.String()},
 	})
 	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
 	// Remove stamps history with the real clock, so sync must use it too or
@@ -429,7 +429,7 @@ func TestAddRecordsHistoryAroundTheEdit(t *testing.T) {
 	synced := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
 	cutoff := synced.Add(time.Hour)
 	opts, _ := setupRemove(t, "alice octocat max_stale=1h\n", map[string][]string{
-		"alice": {keycache.Line(keycache.Entry{Key: key, GitHubUser: "octocat", Synced: synced})},
+		"alice": {keycache.Entry{Key: key, GitHubUser: "octocat", Synced: synced}.String()},
 	})
 	hist := filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
 	ts := synced.Format(time.RFC3339)
@@ -461,7 +461,7 @@ func historyAfterAdd(t *testing.T, cfg string, m config.Mapping) (got, fp string
 	fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
 	synced = time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
 	opts, _ := setupRemove(t, cfg, map[string][]string{
-		"alice": {keycache.Line(keycache.Entry{Key: key, GitHubUser: "octocat", Synced: synced})},
+		"alice": {keycache.Entry{Key: key, GitHubUser: "octocat", Synced: synced}.String()},
 	})
 	hist := filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
 	ts := synced.Format(time.RFC3339)
@@ -502,5 +502,49 @@ func TestAddTighteningEndsPeriodAtTheEdit(t *testing.T) {
 	end, err := time.Parse(time.RFC3339, strings.Fields(got[i+len(prefix):])[0])
 	if err != nil || end.Before(before) {
 		t.Errorf("period ends at %v (%v), want the edit, not the 1h cutoff %v", end, err, synced.Add(time.Hour))
+	}
+}
+
+func TestRevokeDropsWithheldAndRestrictedLines(t *testing.T) {
+	c := keycache.Cache{Dir: t.TempDir(), UID: -1, GID: -1}
+	if _, err := c.Write("carol", []string{
+		`#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:octocat`,
+		`from="10.9.0.0/16" ssh-rsa R github:octocat`,
+		"#gh-sks-withheld ssh-ed25519 K github:shared",
+		"ssh-rsa OWN github:shared",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := revoke(c, config.Mapping{LinuxUser: "carol", GitHubUser: "OctoCat"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := c.Read("carol")
+	if want := "#gh-sks-withheld ssh-ed25519 K github:shared\nssh-rsa OWN github:shared\n"; string(b) != want {
+		t.Errorf("carol = %q, want %q", b, want)
+	}
+}
+
+// Removing an unrelated mapping must not drop another user's damaged
+// withheld line, which still holds back the shared key at login.
+func TestRevokeKeepsOthersDamagedLines(t *testing.T) {
+	c := keycache.Cache{Dir: t.TempDir(), UID: -1, GID: -1}
+	lines := []string{
+		`#gh-sks-withheld from="bad" ssh-ed25519 K github:octocat`,
+		"#gh-sks-withheld ssh-ed25519 K github:shared",
+		"ssh-rsa BOB github:bob",
+		`from="bad" ssh-rsa BOB2 github:bob`,
+	}
+	if _, err := c.Write("carol", lines); err != nil {
+		t.Fatal(err)
+	}
+	if err := revoke(c, config.Mapping{LinuxUser: "carol", GitHubUser: "bob"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := c.Read("carol")
+	if want := lines[0] + "\n" + lines[1] + "\n"; string(b) != want {
+		t.Errorf("carol = %q, want %q", b, want)
+	}
+	if served := keycache.Active(b, time.Now(), nil); len(served) != 0 {
+		t.Errorf("served = %q, want nothing", served)
 	}
 }

@@ -13,9 +13,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +29,10 @@ import (
 // ExpiresPrefix introduces the optional expiration field of a mapping line.
 const ExpiresPrefix = "expires="
 
+// FromPrefix introduces the optional source address restriction of a
+// mapping line.
+const FromPrefix = "from="
+
 // Mapping grants a GitHub user's public keys access to a Linux account.
 type Mapping struct {
 	LinuxUser  string
@@ -34,6 +40,9 @@ type Mapping struct {
 	// Expires, when non-zero, is the instant the grant stops authorizing
 	// logins. It is always stored in UTC with second precision.
 	Expires time.Time
+	// From, when non-empty, limits the grant to clients connecting from these
+	// addresses. It is a canonical address list as returned by ParseFrom.
+	From string
 	// MaxStale, when set, overrides the global max_stale for this grant.
 	MaxStale MaxStale
 }
@@ -43,6 +52,9 @@ func (m Mapping) String() string {
 	s := m.LinuxUser + " " + m.GitHubUser
 	if !m.Expires.IsZero() {
 		s += " " + ExpiresPrefix + FormatExpiry(m.Expires)
+	}
+	if m.From != "" {
+		s += " " + FromPrefix + m.From
 	}
 	if m.MaxStale.Set() {
 		s += " " + MaxStalePrefix + m.MaxStale.String()
@@ -93,6 +105,97 @@ var expiryRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]
 // FormatExpiry formats t as stored in the mapping file and key cache.
 func FormatExpiry(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
+// MaxFromEntries caps a source address list so a mapping line stays far
+// below the line length the mapping file reader accepts (64 KiB).
+const MaxFromEntries = 256
+
+// ParseFrom parses a comma-separated list of IPv4/IPv6 addresses and CIDR
+// ranges, such as 10.8.0.0/16,203.0.113.7, and returns it in canonical form:
+// each entry normalized, single-address ranges (/32, /128) written as plain
+// addresses, duplicates removed and entries sorted, so equal restrictions
+// compare equal as strings.
+//
+// Validation is strict so the result is always accepted by OpenSSH's from=
+// key option and never depends on DNS: hostnames, wildcards, negation,
+// zones, IPv4-mapped IPv6 addresses and ranges with host bits set are
+// rejected.
+func ParseFrom(s string) (string, error) {
+	if s == "" {
+		return "", errors.New("empty source address list: want IPv4/IPv6 addresses or CIDR ranges such as 10.8.0.0/16,203.0.113.7")
+	}
+	entries := strings.Split(s, ",")
+	if len(entries) > MaxFromEntries {
+		return "", fmt.Errorf("too many source addresses (%d): at most %d are allowed; use wider CIDR ranges", len(entries), MaxFromEntries)
+	}
+	var prefixes []netip.Prefix
+	for _, entry := range entries {
+		p, err := parseFromEntry(entry)
+		if err != nil {
+			return "", err
+		}
+		if !slices.Contains(prefixes, p) {
+			prefixes = append(prefixes, p)
+		}
+	}
+	slices.SortFunc(prefixes, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	out := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		if p.IsSingleIP() {
+			out[i] = p.Addr().String()
+		} else {
+			out[i] = p.String()
+		}
+	}
+	return strings.Join(out, ","), nil
+}
+
+func parseFromEntry(entry string) (netip.Prefix, error) {
+	invalid := func(why string) error {
+		return fmt.Errorf("invalid source address %q: %s", entry, why)
+	}
+	switch {
+	case entry == "":
+		return netip.Prefix{}, invalid("empty entry in comma-separated list")
+	case strings.HasPrefix(entry, "!"):
+		return netip.Prefix{}, invalid("negation is not supported")
+	case strings.ContainsAny(entry, "*?"):
+		return netip.Prefix{}, invalid("wildcards are not supported; use a CIDR range")
+	case strings.Contains(entry, "%"):
+		return netip.Prefix{}, invalid("IPv6 zones are not supported")
+	}
+	var p netip.Prefix
+	if strings.Contains(entry, "/") {
+		var err error
+		if p, err = netip.ParsePrefix(entry); err != nil {
+			return netip.Prefix{}, invalid("want an IPv4/IPv6 CIDR range such as 10.8.0.0/16 or 2001:db8::/32")
+		}
+		if m := p.Masked(); m != p {
+			return netip.Prefix{}, invalid(fmt.Sprintf("host bits are set; did you mean %s?", m))
+		}
+	} else {
+		a, err := netip.ParseAddr(entry)
+		if err != nil {
+			return netip.Prefix{}, invalid("want an IPv4/IPv6 address or CIDR range; hostnames are not supported")
+		}
+		p = netip.PrefixFrom(a, a.BitLen())
+	}
+	if p.Addr().Is4In6() {
+		// A masked prefix with an IPv4-mapped address has at least 96 bits.
+		v4 := netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		hint := v4.String()
+		if v4.IsSingleIP() {
+			hint = v4.Addr().String()
+		}
+		return netip.Prefix{}, invalid(fmt.Sprintf("IPv4-mapped IPv6 addresses never match; use the IPv4 form %s", hint))
+	}
+	return p, nil
+}
+
 // Equal reports whether two mappings refer to the same pair. Linux usernames
 // are case-sensitive; GitHub usernames are not.
 func (m Mapping) Equal(o Mapping) bool {
@@ -132,6 +235,10 @@ type Field struct {
 var Fields = []Field{
 	{Key: "expires", Set: func(m *Mapping, v string) (err error) {
 		m.Expires, err = ParseExpiry(v)
+		return err
+	}},
+	{Key: "from", Set: func(m *Mapping, v string) (err error) {
+		m.From, err = ParseFrom(v)
 		return err
 	}},
 	{Key: "max_stale", Set: func(m *Mapping, v string) (err error) {
@@ -245,8 +352,9 @@ const (
 )
 
 // Add appends m to the file at path, creating it if needed. If the pair is
-// already mapped, its lines are rewritten with m's expiration and max_stale
-// instead, so re-adding a pair extends, shortens or clears them.
+// already mapped, its lines are rewritten with m's expiration, source
+// address restriction and max_stale instead, so re-adding a pair changes or
+// clears them.
 func Add(path string, m Mapping) (AddResult, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return Unchanged, err
@@ -268,7 +376,7 @@ func Add(path string, m Mapping) (AddResult, error) {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {
 			found = true
-			if !existing.Expires.Equal(m.Expires) || existing.MaxStale != m.MaxStale {
+			if !existing.Expires.Equal(m.Expires) || existing.From != m.From || existing.MaxStale != m.MaxStale {
 				changed = true
 				line = m.String()
 			}
@@ -293,7 +401,7 @@ func Add(path string, m Mapping) (AddResult, error) {
 }
 
 // Remove deletes every line matching m's pair from the file at path,
-// whatever its expiration, preserving comments and other lines. It returns
+// whatever its expiration and source address restriction, preserving comments and other lines. It returns
 // false if no matching line was found.
 func Remove(path string, m Mapping) (bool, error) {
 	if _, err := os.Stat(path); err != nil {

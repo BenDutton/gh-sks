@@ -73,7 +73,7 @@ sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span>
               <span>/etc/gh-sks/github_authorized_users</span>
               <span>Config format</span>
             </div>
-            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt; [expires=&lt;time&gt;] [max_stale=&lt;duration&gt;]</span>
+            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt; [expires=&lt;time&gt;] [from=&lt;addresses&gt;] [max_stale=&lt;duration&gt;]</span>
 <span class="cmd-cmt"># Multiple GitHub users can share a Linux user.</span>
 
 ubuntu octocat
@@ -84,6 +84,9 @@ deploy torvalds
 
 <span class="cmd-cmt"># Temporary access: new logins stop at this RFC 3339 time</span>
 deploy contractor expires=2025-06-30T17:00:00Z
+
+<span class="cmd-cmt"># Source restriction: only from a VPN range or bastion host</span>
+deploy ci from=10.8.0.0/16,203.0.113.7
 
 <span class="cmd-cmt"># Stop serving keys that haven't synced for 24h (default 7d)</span>
 root alice max_stale=24h</code></pre>

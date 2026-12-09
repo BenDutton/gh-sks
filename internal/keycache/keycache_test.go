@@ -131,11 +131,11 @@ func TestLineRoundTrip(t *testing.T) {
 		{synced, exp, "ssh-ed25519 AAAA synced=2025-06-29T12:00:00Z github:octocat expires=2025-06-30T15:00:00Z"},
 	} {
 		in := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", Synced: tc.synced, Expires: tc.expires}
-		if got := Line(in); got != tc.line {
+		if got := in.String(); got != tc.line {
 			t.Errorf("Line = %q, want %q", got, tc.line)
 		}
 		e, ok, err := ParseLine(tc.line)
-		if err != nil || !ok || e.Key != in.Key || e.GitHubUser != "octocat" || !e.Expires.Equal(tc.expires) || !e.Synced.Equal(tc.synced) {
+		if err != nil || !ok || e.Key != in.Key || e.GitHubUser != "octocat" || !e.Expires.Equal(tc.expires) || !e.Synced.Equal(tc.synced) || e.From != "" {
 			t.Errorf("ParseLine(%q) = %+v, %v, %v", tc.line, e, ok, err)
 		}
 	}
@@ -179,7 +179,7 @@ func TestLegacyParserReadsSyncedLines(t *testing.T) {
 	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
 	synced := time.Date(2025, 6, 29, 12, 0, 0, 0, time.UTC)
 	for _, expires := range []time.Time{{}, exp} {
-		line := Line(Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", Synced: synced, Expires: expires})
+		line := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", Synced: synced, Expires: expires}.String()
 		key, user, gotExp, ok, err := legacyParseLine(line)
 		// The old parser must still find the owner and the expiration; it
 		// sees synced= as part of the key's comment.
@@ -310,5 +310,185 @@ func TestWriteRejectsOversizedContent(t *testing.T) {
 	}
 	if got, err := c.Read("alice"); err != nil || string(got) != "ssh-ed25519 A\n" {
 		t.Errorf("entry after rejected write = %q, %v", got, err)
+	}
+}
+
+func TestEntryWithFromRoundTrip(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		entry Entry
+		line  string
+	}{
+		{
+			Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", From: "10.8.0.0/16,203.0.113.7"},
+			`from="10.8.0.0/16,203.0.113.7" ssh-ed25519 AAAA github:octocat`,
+		},
+		{
+			Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", Expires: exp, From: "2001:db8::/32"},
+			`from="2001:db8::/32" ssh-ed25519 AAAA github:octocat expires=2025-06-30T15:00:00Z`,
+		},
+	} {
+		if got := tc.entry.String(); got != tc.line {
+			t.Errorf("String = %q, want %q", got, tc.line)
+		}
+		e, ok, err := ParseLine(tc.line)
+		if err != nil || !ok || e.Key != tc.entry.Key || e.GitHubUser != tc.entry.GitHubUser || !e.Expires.Equal(tc.entry.Expires) || e.From != tc.entry.From {
+			t.Errorf("ParseLine(%q) = %+v, %v, %v", tc.line, e, ok, err)
+		}
+	}
+	for _, bad := range []string{
+		`from="host.example.com" ssh-ed25519 AAAA github:x`,
+		`from="10.0.0.1/8" ssh-ed25519 AAAA github:x`,
+		`from=10.0.0.0/8 ssh-ed25519 AAAA github:x`,
+		`from="10.0.0.0/8 ssh-ed25519 AAAA github:x`,
+		`from="" ssh-ed25519 AAAA github:x`,
+		`from="*" ssh-ed25519 AAAA github:x`,
+	} {
+		if _, _, err := ParseLine(bad); err == nil {
+			t.Errorf("ParseLine(%q) accepted malformed from= option", bad)
+		}
+	}
+	// A restricted line without an owner tag is still recognized as invalid
+	// or untagged, never as a different key.
+	if e, ok, err := ParseLine(`from="10.0.0.0/8" ssh-ed25519 AAAA`); ok || err != nil || e.From != "10.0.0.0/8" {
+		t.Errorf("ParseLine(untagged restricted) = %+v, %v, %v", e, ok, err)
+	}
+}
+
+func TestActiveKeepsFromAndDropsDamagedOnes(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	data := []byte(`from="10.8.0.0/16" ssh-ed25519 VPN github:alice` + "\n" +
+		`from="10.8.0.0/16" ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z` + "\n" +
+		`from="bastion.example.com" ssh-ed25519 DNS github:carol` + "\n" +
+		`from="10.8.0.0/16 ssh-ed25519 BROKEN github:dave` + "\n")
+	want := `from="10.8.0.0/16" ssh-ed25519 VPN github:alice` + "\n" +
+		`from="10.8.0.0/16" ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z` + "\n"
+	if got := string(Active(data, exp.Add(-time.Second), nil)); got != want {
+		t.Errorf("Active(before) = %q, want %q", got, want)
+	}
+	want = `from="10.8.0.0/16" ssh-ed25519 VPN github:alice` + "\n"
+	if got := string(Active(data, exp, nil)); got != want {
+		t.Errorf("Active(at expiry) = %q, want %q", got, want)
+	}
+}
+
+func TestWithheldLines(t *testing.T) {
+	e := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	line := e.String()
+	if want := `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 AAAA github:octocat`; line != want {
+		t.Fatalf("String = %q, want %q", line, want)
+	}
+	got, ok, err := ParseLine(line)
+	if err != nil || !ok || got != e {
+		t.Errorf("ParseLine = %+v, %v, %v; want %+v", got, ok, err, e)
+	}
+}
+
+func TestActiveReevaluatesWithheldLines(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	restricted := `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n"
+	open := "#gh-sks-withheld ssh-ed25519 K comment github:shared expires=2025-06-30T15:00:00Z\n"
+	other := "ssh-rsa OK github:x\n"
+	for _, tc := range []struct {
+		name string
+		data string
+		now  time.Time
+		want string
+	}{
+		{"conflict still live", restricted + open + other, exp.Add(-time.Second), other},
+		{"conflicting grant expired", restricted + open + other, exp, `from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n" + other},
+		{"conflicting grant revoked", other + open, exp.Add(-time.Second), other + "ssh-ed25519 K comment github:shared expires=2025-06-30T15:00:00Z\n"},
+		{"same restriction twice", restricted + `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:twin` + "\n", exp,
+			`from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n" + `from="10.8.0.0/16" ssh-ed25519 K github:twin` + "\n"},
+		{"three restrictions, one expired", restricted + open + `#gh-sks-withheld from="10.9.0.0/16" ssh-ed25519 K github:z` + "\n", exp, ""},
+		// Damage is not removal: any damaged or untagged line keeps every
+		// withheld key back.
+		{"damaged conflicting line", restricted + `#gh-sks-withheld from="bad" ssh-ed25519 K github:z` + "\n", exp, ""},
+		{"damaged expiry on conflicting line", restricted + "#gh-sks-withheld ssh-ed25519 K github:z expires=junk\n", exp, ""},
+		{"damaged line for another key", restricted + `from="bad" ssh-ed25519 OTHER github:z` + "\n", exp, ""},
+		{"conflicting line lost its owner tag", restricted + `#gh-sks-withheld from="10.9.0.0/16" ssh-ed25519 K` + "\n", exp, ""},
+		{"untagged plain line", restricted + "ssh-rsa LEGACY\n", exp, "ssh-rsa LEGACY\n"},
+		{"conflicting copy lost its marker", restricted + "ssh-ed25519 K github:shared\n" + other, exp, other},
+		{"misspelled from", "#gh-sks-withheld ssh-ed25519 K github:shared\n" +
+			`#gh-sks-withheld fron="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n", exp, ""},
+		{"misspelled marker", "#gh-sks-withheld ssh-ed25519 K github:shared\n" +
+			`#gh-sks-withheId from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n", exp, ""},
+		{"option split by a space", "#gh-sks-withheld ssh-ed25519 K github:shared\n" +
+			`#gh-sks-withheld from="10.8.0.0/16, 203.0.113.7" ssh-ed25519 K github:octocat` + "\n", exp, ""},
+		{"unattributable damaged line", restricted + `#gh-sks-withheld from="10.8.0.0/16` + "\n" + other, exp, other},
+		{"untagged withheld line", "#gh-sks-withheld ssh-ed25519 K\n" + other, exp, other},
+		// An untagged copy is a grant sshd would honor, so it counts as
+		// a conflicting restriction even without an owner.
+		{"untagged unrestricted copy", restricted + "ssh-ed25519 K\n" + "ssh-rsa LEGACY\n", exp, "ssh-rsa LEGACY\n"},
+		{"untagged copy, other restriction", restricted + `from="10.9.0.0/16" ssh-ed25519 K` + "\n" + "ssh-rsa LEGACY\n", exp, "ssh-rsa LEGACY\n"},
+	} {
+		if got := string(Active([]byte(tc.data), tc.now, nil)); got != tc.want {
+			t.Errorf("%s: Active = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestOwner(t *testing.T) {
+	for line, want := range map[string]string{
+		"ssh-ed25519 K github:OctoCat":                                         "ssh-ed25519 K|octocat",
+		`from="bad" ssh-ed25519 K c github:x expires=junk`:                     "ssh-ed25519 K c|x",
+		`  #gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:y`:         "ssh-ed25519 K|y",
+		"#gh-sks-withheld ssh-ed25519 K github:z expires=2030-01-01T00:00:00Z": "ssh-ed25519 K|z",
+	} {
+		key, user, ok := Owner(line)
+		if !ok || key+"|"+user != want {
+			t.Errorf("Owner(%q) = %q, %q, %v; want %q", line, key, user, ok, want)
+		}
+	}
+	for _, line := range []string{"ssh-ed25519 K", `from="x" ssh-ed25519 K`, "ssh-ed25519 K github:", "#gh-sks-withheld K github:x"} {
+		if _, _, ok := Owner(line); ok {
+			t.Errorf("Owner(%q) ok, want not attributable", line)
+		}
+	}
+}
+
+func TestClean(t *testing.T) {
+	good := "ssh-ed25519 A github:x\n" + `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:y expires=2030-01-01T00:00:00Z` + "\n\n"
+	if !Clean([]byte(good)) || !Clean(nil) {
+		t.Error("Clean rejected sync-written data")
+	}
+	for _, bad := range []string{"ssh-rsa LEGACY", `fron="10.8.0.0/16" ssh-ed25519 K github:x`, "#gh-sks-withheId ssh-ed25519 K github:x", "rsa K github:x", `from="bad" ssh-ed25519 K github:x`, "ssh-ed25519 K github:x expires=junk", "#gh-sks-withheld ssh-ed25519 K", "# a comment"} {
+		if Clean([]byte(good + bad + "\n")) {
+			t.Errorf("Clean accepted %q", bad)
+		}
+	}
+}
+
+func TestConflicting(t *testing.T) {
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	data := `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:a` + "\n" +
+		"#gh-sks-withheld ssh-ed25519 K github:b\n" +
+		`#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 L github:a` + "\n" +
+		"#gh-sks-withheld ssh-ed25519 L github:b expires=2025-06-01T00:00:00Z\n" +
+		"ssh-rsa M github:c\n"
+	got := Conflicting([]byte(data), now, nil)
+	if !got["ssh-ed25519 K"] || len(got) != 1 {
+		t.Errorf("Conflicting = %v, want only ssh-ed25519 K", got)
+	}
+}
+
+// A grant past its max_stale is not served, so it no longer conflicts: the
+// remaining grant's withheld lines are served again at login, as when a
+// conflicting grant expires.
+func TestActiveReleasesKeyWhenConflictingGrantIsStale(t *testing.T) {
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	stale := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "old", Synced: now.Add(-2 * time.Hour), From: "10.8.0.0/16", Withheld: true}
+	fresh := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "new", Synced: now, Withheld: true}
+	data := []byte(stale.String() + "\n" + fresh.String() + "\n")
+	hourly := Policy(func(string) (config.MaxStale, bool) { return config.MaxStale(time.Hour), true })
+	if got := string(Active(data, now, nil)); got != "" {
+		t.Errorf("Active without policy = %q, want the conflicting key withheld", got)
+	}
+	fresh.Withheld = false
+	if got, want := string(Active(data, now, hourly)), fresh.String()+"\n"; got != want {
+		t.Errorf("Active = %q, want %q", got, want)
+	}
+	if got := Conflicting(data, now, hourly.Accepts(now)); len(got) != 0 {
+		t.Errorf("Conflicting = %v, want none", got)
 	}
 }

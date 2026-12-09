@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -42,12 +43,14 @@ const usage = `Usage: gh-sks <command> [arguments]
 Let GitHub users log in over SSH using the public keys on their GitHub account.
 
 Commands:
-  add <linux_user> <github_user> [--expires <time>] [--max-stale <duration>]
+  add <linux_user> <github_user> [--expires <time>] [--from <addresses>] [--max-stale <duration>]
                                       Allow a GitHub user to log in as a Linux user,
                                       optionally until an RFC 3339 time such as
-                                      2025-06-30T17:00:00Z, and with its own limit on
-                                      how long keys are served without a successful
-                                      sync (e.g. 24h, 7d or off)
+                                      2025-06-30T17:00:00Z, only from IPv4/IPv6
+                                      addresses or CIDR ranges such as
+                                      10.8.0.0/16,203.0.113.7, and with its own limit
+                                      on how long keys are served without a
+                                      successful sync (e.g. 24h, 7d or off)
   remove <linux_user> <github_user>   Remove a mapping
   list                                List configured mappings
   check [--strict] [--quiet] [--no-local] [<file>|-]
@@ -201,25 +204,28 @@ func mappingArgs(cmd string, args []string) (config.Mapping, error) {
 	return m, nil
 }
 
-const addUsage = usageError("usage: gh-sks add <linux_user> <github_user> [--expires <RFC 3339 time>] [--max-stale <duration|off>]")
+const addUsage = usageError("usage: gh-sks add <linux_user> <github_user> [--expires <RFC 3339 time>] [--from <addresses>] [--max-stale <duration|off>]")
+
+// addFlags are the options add accepts.
+var addFlags = []string{"expires", "from", "max-stale"}
 
 // addArgs parses add's arguments. Flags may appear before or after the
 // positional arguments, as "--flag X" or "--flag=X".
 func (a *app) addArgs(args []string) (config.Mapping, error) {
 	var pos []string
-	vals := map[string]string{}
+	flags := map[string]string{}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		name, val, hasVal := strings.Cut(arg, "=")
-		name = "--" + strings.TrimLeft(name, "-")
-		if !strings.HasPrefix(arg, "-") {
+		name = strings.TrimPrefix(strings.TrimPrefix(name, "-"), "-")
+		if !strings.HasPrefix(arg, "-") || !slices.Contains(addFlags, name) {
+			if strings.HasPrefix(arg, "-") {
+				return config.Mapping{}, addUsage
+			}
 			pos = append(pos, arg)
 			continue
 		}
-		if name != "--expires" && name != "--max-stale" {
-			return config.Mapping{}, addUsage
-		}
-		if _, dup := vals[name]; dup {
+		if _, dup := flags[name]; dup {
 			return config.Mapping{}, addUsage
 		}
 		if !hasVal {
@@ -229,7 +235,7 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 			i++
 			val = args[i]
 		}
-		vals[name] = val
+		flags[name] = val
 	}
 	if len(pos) != 2 {
 		return config.Mapping{}, addUsage
@@ -238,17 +244,22 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 	if err != nil {
 		return config.Mapping{}, usageError(err.Error())
 	}
-	if v, ok := vals["--expires"]; ok {
-		if m.Expires, err = config.ParseExpiry(v); err != nil {
+	if from, ok := flags["from"]; ok {
+		if m.From, err = config.ParseFrom(from); err != nil {
+			return config.Mapping{}, usageError(err.Error())
+		}
+	}
+	if v, ok := flags["max-stale"]; ok {
+		if m.MaxStale, err = config.ParseMaxStale(v); err != nil {
+			return config.Mapping{}, usageError(err.Error())
+		}
+	}
+	if expires, ok := flags["expires"]; ok {
+		if m.Expires, err = config.ParseExpiry(expires); err != nil {
 			return config.Mapping{}, usageError(err.Error())
 		}
 		if m.Expired(a.now()) {
 			return config.Mapping{}, usageError(fmt.Sprintf("expiration %s is not in the future", config.FormatExpiry(m.Expires)))
-		}
-	}
-	if v, ok := vals["--max-stale"]; ok {
-		if m.MaxStale, err = config.ParseMaxStale(v); err != nil {
-			return config.Mapping{}, usageError(err.Error())
 		}
 	}
 	return m, nil
@@ -292,7 +303,7 @@ func (a *app) add(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	attrs := []any{"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expires", expiresText(m.Expires)}
+	attrs := []any{"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expires", expiresText(m.Expires), "from", fromText(m.From)}
 	if m.MaxStale.Set() {
 		attrs = append(attrs, "max_stale", m.MaxStale.String())
 	}
@@ -381,7 +392,7 @@ func (a *app) list(args []string) error {
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	now := a.now()
-	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES\tMAX STALE\tLAST SYNC")
+	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES\tFROM\tMAX STALE\tLAST SYNC")
 	for _, m := range cfg.Mappings {
 		exp := expiresText(m.Expires)
 		if m.Expired(now) {
@@ -409,7 +420,7 @@ func (a *app) list(args []string) error {
 		case state != nil && state.Users[m.GitHubUser] != nil && state.Users[m.GitHubUser].LastSuccess != nil:
 			lastText = config.FormatExpiry(*state.Users[m.GitHubUser].LastSuccess) + " (no keys cached)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp, limitText, lastText)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp, fromText(m.From), limitText, lastText)
 	}
 	return tw.Flush()
 }
@@ -423,6 +434,13 @@ func cachedSyncTimes(c keycache.Cache, linuxUser string) map[string]time.Time {
 		return map[string]time.Time{}
 	}
 	return keycache.SyncTimes(data)
+}
+
+func fromText(from string) string {
+	if from == "" {
+		return "any"
+	}
+	return from
 }
 
 const checkUsage = usageError("usage: gh-sks check [--strict] [--quiet] [--no-local] [<file>|-]")
@@ -596,7 +614,8 @@ func (a *app) sync(ctx context.Context, args []string) error {
 // keys is invoked by sshd for every public-key login attempt. It only reads
 // the local cache so logins never depend on GitHub being reachable, and it
 // drops keys whose grant has expired, or which have not synced within their
-// max_stale, so neither limit waits for a sync.
+// max_stale, so neither limit waits for a sync. Keys from source-restricted
+// grants carry a from="..." option that sshd enforces.
 func (a *app) keys(args []string) error {
 	if len(args) != 1 {
 		return usageError("usage: gh-sks keys <linux_user>")
