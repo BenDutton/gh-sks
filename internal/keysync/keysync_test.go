@@ -15,6 +15,7 @@ import (
 
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/keycache"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
 
 type fakeFetcher map[string]any // []string or error
@@ -187,6 +188,126 @@ func TestAcquireLockRejectsSymlink(t *testing.T) {
 	}
 }
 
+func TestRunRecordsFetchHistory(t *testing.T) {
+	opts, cache := setup(t, "alice octocat\nbob flaky\ncarol ghost\n")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := t0
+	opts.Now = func() time.Time { return now }
+
+	opts.Fetcher = fakeFetcher{
+		"octocat": []string{"ssh-ed25519 A"},
+		"flaky":   []string{"ssh-rsa B"},
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second run an hour later: flaky fails transiently and keeps its keys.
+	now = t0.Add(time.Hour)
+	opts.Fetcher = fakeFetcher{
+		"octocat": []string{"ssh-ed25519 A"},
+		"flaky":   errors.New("timeout"),
+	}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want fetch error")
+	}
+	if got := read(t, cache, "bob"); got != "ssh-rsa B github:flaky\n" {
+		t.Errorf("bob = %q, want preserved key", got)
+	}
+
+	st, err := syncstate.Load(opts.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastRun == nil || !st.LastRun.Finished.Equal(now) || len(st.LastRun.Errors) != 1 {
+		t.Errorf("LastRun = %+v, want finished at %v with 1 error", st.LastRun, now)
+	}
+	if st.LastSuccessfulRun == nil || !st.LastSuccessfulRun.Equal(t0) {
+		t.Errorf("LastSuccessfulRun = %v, want %v", st.LastSuccessfulRun, t0)
+	}
+	if u := st.Users["octocat"]; u == nil || u.Result != syncstate.ResultOK || !u.LastSuccess.Equal(now) || u.Keys != 1 {
+		t.Errorf("octocat = %+v, want ok at %v", u, now)
+	}
+	if u := st.Users["flaky"]; u == nil || u.Result != syncstate.ResultError || !u.LastSuccess.Equal(t0) || !u.LastAttempt.Equal(now) || u.Error != "timeout" {
+		t.Errorf("flaky = %+v, want error with last success %v", u, t0)
+	}
+	if u := st.Users["ghost"]; u == nil || u.Result != syncstate.ResultNotFound || u.LastSuccess != nil {
+		t.Errorf("ghost = %+v, want not_found with no success", u)
+	}
+
+	// Removing a mapping drops its history; dry runs record nothing.
+	if err := os.WriteFile(opts.ConfigPath, []byte("alice octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(2 * time.Hour)
+	dry := opts
+	dry.DryRun = true
+	if err := Run(context.Background(), dry); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := syncstate.Load(opts.StatePath); !st.LastRun.Finished.Equal(t0.Add(time.Hour)) {
+		t.Errorf("dry run updated state: %+v", st.LastRun)
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = syncstate.Load(opts.StatePath)
+	if _, ok := st.Users["flaky"]; ok || len(st.Users) != 1 {
+		t.Errorf("Users = %v, want only octocat", st.Users)
+	}
+	if st.LastSuccessfulRun == nil || !st.LastSuccessfulRun.Equal(now) {
+		t.Errorf("LastSuccessfulRun = %v, want %v", st.LastSuccessfulRun, now)
+	}
+}
+
+// clockFetcher advances a fake clock on every request so each GitHub user's
+// fetch completes at a distinct time.
+type clockFetcher struct {
+	mu   sync.Mutex
+	now  time.Time
+	done map[string]time.Time
+}
+
+func (c *clockFetcher) Keys(_ context.Context, user string) ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(10 * time.Minute)
+	c.done[user] = c.now
+	return []string{"ssh-ed25519 " + user}, nil
+}
+
+func (c *clockFetcher) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func TestRunDatesEachFetchWhenItCompletes(t *testing.T) {
+	opts, _ := setup(t, "alice octocat\nalice defunkt\nbob torvalds\n")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	opts.Concurrency = 1
+	clock := &clockFetcher{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), done: map[string]time.Time{}}
+	opts.Fetcher = clock
+	opts.Now = clock.Now
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	st, err := syncstate.Load(opts.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clock.done) != 3 {
+		t.Fatalf("fetched %d users, want 3", len(clock.done))
+	}
+	for gh, want := range clock.done {
+		u := st.Users[gh]
+		if u == nil || !u.LastAttempt.Equal(want) || u.LastSuccess == nil || !u.LastSuccess.Equal(want) {
+			t.Errorf("%s = %+v, want fetched at %v", gh, u, want)
+		}
+	}
+}
+
 // A FIFO planted at the lock path must be rejected, not block the open
 // (which would also bypass waitLock's context deadline).
 func TestLocksRejectFIFO(t *testing.T) {
@@ -303,6 +424,74 @@ func (c countingFetcher) Keys(ctx context.Context, user string) ([]string, error
 	c.n[user]++
 	c.mu.Unlock()
 	return c.fakeFetcher.Keys(ctx, user)
+}
+
+// A status reader holds the cache lock shared. Sync must wait for it rather
+// than fail, and must save its state inside the same cache-lock window as
+// its cache writes so readers never see one without the other.
+func TestRunWaitsForStatusReaderAndSavesStateUnderCacheLock(t *testing.T) {
+	opts, cache := setup(t, "alice octocat\n")
+	opts.CacheLockPath = filepath.Join(t.TempDir(), "cache.lock")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}
+
+	f, err := os.OpenFile(opts.CacheLockPath, os.O_CREATE|os.O_RDONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), opts) }()
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned %v while a status reader held the cache lock", err)
+	default:
+	}
+	if _, err := os.Stat(opts.StatePath); err == nil {
+		t.Error("state saved before the cache lock was acquired")
+	}
+	if got := read(t, cache, "alice"); got != "" {
+		t.Errorf("cache written before the cache lock was acquired: %q", got)
+	}
+
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if st, err := syncstate.Load(opts.StatePath); err != nil || st.LastRun == nil {
+		t.Errorf("state after run = %+v, %v", st, err)
+	}
+}
+
+// A FIFO planted at the service-writable state path must not hang sync; the
+// state is rebuilt and the FIFO replaced by a regular file.
+func TestRunReplacesFIFOStateFile(t *testing.T) {
+	opts, _ := setup(t, "alice octocat\n")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}
+	if err := syscall.Mkfifo(opts.StatePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), opts) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sync blocked on a FIFO state file")
+	}
+	if fi, err := os.Lstat(opts.StatePath); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("state file after sync: %v, %v", fi, err)
+	}
 }
 
 func TestRunRecordsFingerprintHistory(t *testing.T) {
@@ -424,5 +613,45 @@ func TestReadLock(t *testing.T) {
 	}
 	if _, err := ReadLock(ctx, fifo, time.Second); err == nil {
 		t.Error("ReadLock accepted a FIFO")
+	}
+}
+
+// A sync after a user's only grant expires must keep their fetch history so
+// status can still show the last successful fetch; removing the mapping
+// from the config is what forgets it.
+func TestRunKeepsHistoryAcrossExpiration(t *testing.T) {
+	opts, _ := setup(t, "alice octocat expires=2026-01-01T13:00:00Z\n")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := t0
+	opts.Now = func() time.Time { return now }
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+
+	now = t0.Add(2 * time.Hour) // past the expiration
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	st, err := syncstate.Load(opts.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := st.Users["octocat"]; u == nil || u.LastSuccess == nil || !u.LastSuccess.Equal(t0) || !u.LastAttempt.Equal(t0) {
+		t.Errorf("octocat after expiration = %+v, want history from %v kept", u, t0)
+	}
+
+	if err := os.WriteFile(opts.ConfigPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = syncstate.Load(opts.StatePath); err != nil {
+		t.Fatal(err)
+	}
+	if u := st.Users["octocat"]; u != nil {
+		t.Errorf("octocat after removal = %+v, want history dropped", u)
 	}
 }

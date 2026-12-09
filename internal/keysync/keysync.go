@@ -19,6 +19,7 @@ import (
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/keycache"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
 
 // ErrLocked means another sync is already running.
@@ -50,7 +51,10 @@ type Options struct {
 	Logger        *slog.Logger
 	Out           io.Writer // dry-run key listings
 	Concurrency   int
-	Now           func() time.Time // defaults to time.Now
+	// StatePath, when set, records fetch outcomes for 'gh-sks status'.
+	// It is ignored in dry-run mode.
+	StatePath string
+	Now       func() time.Time // defaults to time.Now
 
 	// IDChecker confirms that each pinned mapping's GitHub username still
 	// belongs to the pinned account. Without one, pinned mappings get no
@@ -76,6 +80,7 @@ type fetchResult struct {
 	// only, when non-nil, limits the cached keys kept after a failure to
 	// these: keys GitHub still lists although the account was not verified.
 	only []string
+	at   time.Time // when this request completed
 }
 
 // Run performs one sync. The config is the source of truth: mappings missing
@@ -102,6 +107,9 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.IDCheckInterval <= 0 {
 		opts.IDCheckInterval = DefaultIDCheckInterval
 	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
 
 	if opts.DryRun {
 		log.Info("Dry-run mode: no files will be modified")
@@ -113,6 +121,50 @@ func Run(ctx context.Context, opts Options) error {
 		defer unlock()
 	}
 
+	if opts.DryRun || opts.StatePath == "" {
+		return run(ctx, opts, log, nil)
+	}
+	st, err := syncstate.LoadForUpdate(opts.StatePath)
+	if err != nil {
+		log.Warn("Ignoring unreadable sync state; fetch history starts over", "path", opts.StatePath, "err", err)
+	}
+	rec := &recorder{opts: opts, log: log, st: st, started: opts.Now().UTC()}
+	runErr := run(ctx, opts, log, rec)
+	rec.save(runErr) // no-op if run already saved under the cache lock
+	return runErr
+}
+
+// recorder writes the sync state file once per run. 'gh-sks status' reads
+// the state file and caches under a shared cache lock, so a run that commits
+// caches saves its state before releasing that lock; the two then always
+// describe the same run.
+type recorder struct {
+	opts    Options
+	log     *slog.Logger
+	st      *syncstate.State
+	started time.Time
+	saved   bool
+}
+
+func (r *recorder) save(runErr error) {
+	if r == nil || r.saved {
+		return
+	}
+	r.saved = true
+	finished := r.opts.Now().UTC()
+	r.st.LastRun = &syncstate.Run{Started: r.started, Finished: finished}
+	if runErr != nil {
+		r.st.LastRun.Errors = strings.Split(runErr.Error(), "\n")
+	} else {
+		r.st.LastSuccessfulRun = &finished
+	}
+	if err := syncstate.Save(r.opts.StatePath, r.st, r.opts.Cache.UID, r.opts.Cache.GID); err != nil {
+		r.log.Warn("Failed to record sync state; 'gh-sks status' may be out of date", "path", r.opts.StatePath, "err", err)
+	}
+}
+
+// run performs the sync. When rec is non-nil, fetch outcomes are recorded.
+func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (retErr error) {
 	cfg, err := config.Load(opts.ConfigPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("config file not found: %s", opts.ConfigPath)
@@ -142,7 +194,10 @@ func Run(ctx context.Context, opts Options) error {
 
 	var errs []error
 
-	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency)
+	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency, opts.Now)
+	if rec != nil {
+		record(rec.st, results, cfg.Mappings)
+	}
 
 	// Confirm which account holds each pinned username. Newly fetched keys
 	// that differ from those last accepted for the pinned account always
@@ -201,6 +256,9 @@ func Run(ctx context.Context, opts Options) error {
 			return err
 		}
 		defer unlock()
+		// Deferred after unlock, so it runs first: the state is saved while
+		// the cache lock is still held.
+		defer func() { rec.save(retErr) }()
 		// The config may have changed while keys were being fetched. Commit
 		// only what it says now, so a concurrent 'gh-sks remove' cannot be
 		// undone and a changed expiration is honoured. Pairs whose GitHub
@@ -524,7 +582,7 @@ func sameRecord(a, b idRecord) bool {
 	return a.ID == b.ID && a.NotFound == b.NotFound && a.ETag == b.ETag && a.Checked.Equal(b.Checked) && a.Tried.Equal(b.Tried)
 }
 
-func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int) map[string]fetchResult {
+func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int, now func() time.Time) map[string]fetchResult {
 	var users []string
 	seen := make(map[string]bool, len(mappings))
 	for _, m := range mappings {
@@ -545,13 +603,40 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			keys, err := f.Keys(ctx, gh)
+			at := now().UTC()
 			mu.Lock()
-			results[gh] = fetchResult{keys: keys, err: err}
+			results[gh] = fetchResult{keys: keys, err: err, at: at}
 			mu.Unlock()
 		}(gh)
 	}
 	wg.Wait()
 	return results
+}
+
+// record stores fetch outcomes, each dated when its own request completed,
+// and forgets GitHub users no longer configured.
+func record(st *syncstate.State, results map[string]fetchResult, configured []config.Mapping) {
+	// Keep history for every configured GitHub user, including those whose
+	// grants have all expired and so were not fetched: status still shows
+	// their last successful fetch. Only removed mappings are forgotten.
+	keep := make(map[string]bool, len(configured))
+	for _, m := range configured {
+		keep[m.GitHubUser] = true
+	}
+	for gh, r := range results {
+		keep[gh] = true
+		switch {
+		case errors.Is(r.err, github.ErrNotFound):
+			st.Record(gh, r.at, syncstate.ResultNotFound, 0, nil)
+		case r.err != nil:
+			st.Record(gh, r.at, syncstate.ResultError, 0, r.err)
+		case len(r.keys) == 0:
+			st.Record(gh, r.at, syncstate.ResultNoKeys, 0, nil)
+		default:
+			st.Record(gh, r.at, syncstate.ResultOK, len(r.keys), nil)
+		}
+	}
+	st.Retain(keep)
 }
 
 // cachedKey is a key from the cache and the account ID it was accepted
