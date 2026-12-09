@@ -99,8 +99,8 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
-	for _, line := range cfg.Malformed {
-		log.Warn("Skipping malformed config line", "line", line)
+	for _, bad := range cfg.Malformed {
+		log.Warn("Skipping malformed config line", "line", bad.Line, "text", bad.Text, "err", bad.Err)
 	}
 	// When the settings are reloaded before committing, report problems
 	// from that read, which is the one applied, so each is logged once.
