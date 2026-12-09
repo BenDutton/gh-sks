@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>gh-sks - GitHub SSH Key Sync for Linux</title>
-  <meta name="description" content="Grant specific GitHub users SSH access to your Linux server using their GitHub public keys, cached every 15 minutes and served via OpenSSH AuthorizedKeysCommand." />
+  <title>gh-sks - SSH access with GitHub keys</title>
+  <meta name="description" content="Give people SSH access to your Linux server using the public keys already on their GitHub account. Grant, expire and revoke access with one command." />
   <link rel="stylesheet" href="style.css" />
   <!-- Google tag (gtag.js) -->
   <script async src="https://www.googletagmanager.com/gtag/js?id=G-C7G82TG4G8"></script>
@@ -33,8 +33,9 @@
           </a>
         </div>
         <p class="hero-sub">
-          Grant <strong>specific GitHub users</strong> SSH access to your Linux server using the public keys on their GitHub profile.
-          Only the usernames you explicitly allow can log in, and keys stay up to date automatically every 15 minutes.
+          Give people SSH access to your Linux server using <strong>the keys already on their GitHub account</strong>.
+          No more copying public keys into <code>authorized_keys</code>: name the GitHub users who may log in, and gh-sks keeps their keys up to date.
+          Grant, expire and revoke access with one command.
         </p>
 
         <div class="install-box">
@@ -64,8 +65,8 @@ sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">add</span> <span 
 <span class="cmd-cmt"># 2. Sync immediately (or wait up to 15 minutes)</span>
 sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span>
 
-<span class="cmd-cmt"># 3. Inspect the keys sshd will accept</span>
-<span class="cmd-bin">gh-sks</span> <span class="cmd-sub">keys</span> <span class="cmd-arg">ubuntu</span></code></pre>
+<span class="cmd-cmt"># 3. octocat can now SSH in with their GitHub keys</span>
+ssh <span class="cmd-arg">ubuntu@your-server</span></code></pre>
           </div>
 
           <div class="code-panel">
@@ -73,7 +74,7 @@ sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span>
               <span>/etc/gh-sks/github_authorized_users</span>
               <span>Config format</span>
             </div>
-            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt; [expires=&lt;time&gt;] [from=&lt;addresses&gt;] [max_stale=&lt;duration&gt;]</span>
+            <pre><code><span class="cmd-cmt"># Format: &lt;linux_user&gt; &lt;github_username&gt; [options]</span>
 <span class="cmd-cmt"># Multiple GitHub users can share a Linux user.</span>
 
 ubuntu octocat
@@ -83,9 +84,9 @@ ubuntu defunkt
 deploy torvalds
 
 <span class="cmd-cmt"># Temporary access: new logins stop at this RFC 3339 time</span>
-deploy contractor expires=2025-06-30T17:00:00Z
+deploy contractor expires=2027-06-30T17:00:00Z
 
-<span class="cmd-cmt"># Source restriction: only from a VPN range or bastion host</span>
+<span class="cmd-cmt"># Only from a VPN range or bastion host</span>
 deploy ci from=10.8.0.0/16,203.0.113.7
 
 <span class="cmd-cmt"># Stop serving keys that haven't synced for 24h (default 7d)</span>
@@ -100,31 +101,31 @@ root alice max_stale=24h</code></pre>
       <div class="container">
         <div class="section-head">
           <h2>How It Works</h2>
-          <p>Explicit allowlist, offline-safe local cache, and untouched <code>authorized_keys</code> files.</p>
+          <p>Only the users you list can log in, logins keep working if GitHub is down, and your <code>authorized_keys</code> files are left alone.</p>
         </div>
 
         <div class="grid-3">
           <div class="card">
-            <h3 class="card-title"><span class="step-num">1</span>Explicit Allowlist</h3>
+            <h3 class="card-title"><span class="step-num">1</span>You List Who Can Log In</h3>
             <p>
-              Map specific Linux accounts to specific GitHub usernames in <code>/etc/gh-sks/github_authorized_users</code>.
-              No other GitHub users are granted access.
+              Map Linux accounts to GitHub usernames in <code>/etc/gh-sks/github_authorized_users</code>.
+              Several GitHub users can share one account. No one else gets in.
             </p>
           </div>
 
           <div class="card">
-            <h3 class="card-title"><span class="step-num">2</span>Cached Every 15 Minutes</h3>
+            <h3 class="card-title"><span class="step-num">2</span>Keys Are Cached Locally</h3>
             <p>
-              A hardened <code>systemd</code> timer runs <code>gh-sks sync</code> as an unprivileged <code>gh-sks</code> user, caching keys in <code>/var/lib/gh-sks/keys/</code>.
-              If GitHub is unreachable, existing cached keys stay intact until they pass <code>max_stale</code> (7 days by default).
+              Every 15 minutes a <code>systemd</code> timer fetches each user's keys from GitHub, as an unprivileged <code>gh-sks</code> user.
+              If GitHub is unreachable, the cached keys keep working for up to 7 days.
             </p>
           </div>
 
           <div class="card">
-            <h3 class="card-title"><span class="step-num">3</span>Served to OpenSSH</h3>
+            <h3 class="card-title"><span class="step-num">3</span>OpenSSH Asks gh-sks</h3>
             <p>
-              <code>/etc/ssh/sshd_config.d/10-gh-sks.conf</code> configures <code>AuthorizedKeysCommand</code> to run <code>gh-sks keys %u</code>.
-              Your <code>~/.ssh/authorized_keys</code> files are never modified.
+              At login, sshd gets the allowed keys from the cache through <code>AuthorizedKeysCommand</code>.
+              <code>~/.ssh/authorized_keys</code> is never modified, so keys added by hand keep working.
             </p>
           </div>
         </div>
@@ -136,21 +137,21 @@ root alice max_stale=24h</code></pre>
       <div class="container">
         <div class="section-head">
           <h2>Commands</h2>
-          <p>Everything is managed through subcommands. Running <code>gh-sks</code> with no arguments prints help.</p>
+          <p>Run <code>gh-sks help</code> for every option.</p>
         </div>
 
         <div class="grid-2">
           <div class="card">
-            <h3 class="card-title">Add Mapping</h3>
-            <p>Allow a specific GitHub user to log in as a Linux account.</p>
+            <h3 class="card-title">Grant Access</h3>
+            <p>Allow a GitHub user to log in as a Linux account. Add <code>--expires &lt;time&gt;</code> for access that ends on its own, or <code>--from &lt;addresses&gt;</code> to only allow certain IPs.</p>
             <div class="cmd-block">
-              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">add</span> <span class="cmd-arg">&lt;linux_user&gt; &lt;github_user&gt;</span></code></pre>
+              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">add</span> <span class="cmd-arg">&lt;linux_user&gt; &lt;github_user&gt; [--expires &lt;time&gt;]</span></code></pre>
               <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks add <linux_user> <github_user>"></button>
             </div>
           </div>
 
           <div class="card">
-            <h3 class="card-title">Remove Mapping</h3>
+            <h3 class="card-title">Revoke Access</h3>
             <p>Revoke a GitHub user's SSH access. Takes effect immediately, even if GitHub is unreachable. Existing SSH sessions stay open.</p>
             <div class="cmd-block">
               <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">remove</span> <span class="cmd-arg">&lt;linux_user&gt; &lt;github_user&gt;</span></code></pre>
@@ -159,8 +160,8 @@ root alice max_stale=24h</code></pre>
           </div>
 
           <div class="card">
-            <h3 class="card-title">List Mappings</h3>
-            <p>Show all configured Linux to GitHub user mappings, with each one's last sync and cutoff.</p>
+            <h3 class="card-title">List Access</h3>
+            <p>Show who can log in as which Linux account, when each mapping last synced, and when access expires.</p>
             <div class="cmd-block">
               <pre><code><span class="cmd-bin">gh-sks</span> <span class="cmd-sub">list</span></code></pre>
               <button class="copy-icon" type="button" title="Copy command" data-copy="gh-sks list"></button>
@@ -168,8 +169,8 @@ root alice max_stale=24h</code></pre>
           </div>
 
           <div class="card">
-            <h3 class="card-title">Sync Keys</h3>
-            <p>Refresh cached keys from GitHub now. Pass <code>--dry-run</code> to preview without writing.</p>
+            <h3 class="card-title">Sync Now</h3>
+            <p>Fetch keys from GitHub now instead of waiting for the timer. Pass <code>--dry-run</code> to preview.</p>
             <div class="cmd-block">
               <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">sync</span> <span class="cmd-arg">[--dry-run]</span></code></pre>
               <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks sync"></button>
@@ -177,17 +178,8 @@ root alice max_stale=24h</code></pre>
           </div>
 
           <div class="card">
-            <h3 class="card-title">Identify a Key</h3>
-            <p>Map a <code>SHA256:</code> fingerprint from sshd's log to its Linux and GitHub users. Works offline from the cache.</p>
-            <div class="cmd-block">
-              <pre><code><span class="cmd-bin">gh-sks</span> <span class="cmd-sub">who</span> <span class="cmd-arg">&lt;fingerprint&gt;</span></code></pre>
-              <button class="copy-icon" type="button" title="Copy command" data-copy="gh-sks who <fingerprint>"></button>
-            </div>
-          </div>
-
-          <div class="card">
-            <h3 class="card-title">Recent Logins</h3>
-            <p>List recent SSH key logins from the journal with the GitHub user behind each one, even on shared accounts.</p>
+            <h3 class="card-title">Who Logged In?</h3>
+            <p>List recent SSH logins with the GitHub user behind each one, even on shared accounts. For a single key fingerprint, use <code>gh-sks who &lt;fingerprint&gt;</code>.</p>
             <div class="cmd-block">
               <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">logins</span> <span class="cmd-arg">[--since &lt;time&gt;]</span></code></pre>
               <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks logins"></button>
@@ -195,20 +187,29 @@ root alice max_stale=24h</code></pre>
           </div>
 
           <div class="card">
-            <h3 class="card-title">Update</h3>
-            <p>Download, SHA-256 verify, and install the latest release. Preserves your config.</p>
+            <h3 class="card-title">Check Config</h3>
+            <p>Validate the config file before it goes live. Flags typos sync would skip and grants to <code>root</code> or sudo users. Works in CI and Ansible <code>validate</code>.</p>
             <div class="cmd-block">
-              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">update</span></code></pre>
-              <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks update"></button>
+              <pre><code><span class="cmd-bin">gh-sks</span> <span class="cmd-sub">check</span> <span class="cmd-arg">[&lt;file&gt;]</span></code></pre>
+              <button class="copy-icon" type="button" title="Copy command" data-copy="gh-sks check"></button>
             </div>
           </div>
 
           <div class="card">
-            <h3 class="card-title">Uninstall</h3>
-            <p>Remove the binary, systemd timer, <code>sshd</code> drop-in, cache, config, and service user.</p>
+            <h3 class="card-title">Health Check</h3>
+            <p>Check sync results, cached key age, the timer and sshd in one go. Exits non-zero on a problem, so it fits into monitoring.</p>
             <div class="cmd-block">
-              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">uninstall</span></code></pre>
-              <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks uninstall"></button>
+              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">status</span></code></pre>
+              <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks status"></button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">Update</h3>
+            <p>Install the latest release after verifying its SHA-256. Your config is kept. To remove gh-sks completely, run <code>sudo gh-sks uninstall</code>.</p>
+            <div class="cmd-block">
+              <pre><code>sudo <span class="cmd-bin">gh-sks</span> <span class="cmd-sub">update</span></code></pre>
+              <button class="copy-icon" type="button" title="Copy command" data-copy="sudo gh-sks update"></button>
             </div>
           </div>
         </div>
@@ -221,11 +222,10 @@ root alice max_stale=24h</code></pre>
         <div class="callout">
           <h3>Upgrading from v1 (Bash version)</h3>
           <p>
-            v1's <code>gh-sks --update</code> cannot install v2 because releases now ship compiled binaries.
-            Re-run the install one-liner above as root - your existing <code>/etc/gh-sks/github_authorized_users</code> file is preserved.
+            Re-run the install command above; <code>gh-sks --update</code> from v1 can't install v2. Your config file is kept.
           </p>
           <ul>
-            <li>Once the first v2 sync succeeds and <code>sshd</code> checks pass, the installer automatically removes old <code># --- BEGIN gh-sks managed keys ---</code> blocks from <code>authorized_keys</code> (manual keys are kept).</li>
+            <li>Old v1 key blocks in <code>authorized_keys</code> are removed automatically after the first successful sync. Keys you added by hand are kept.</li>
             <li>Commands are now subcommands (<code>gh-sks add</code> instead of <code>--add</code>), and bare <code>gh-sks</code> shows help instead of syncing.</li>
             <li>Keys sync every 15 minutes instead of hourly, and Linux usernames in config are case-sensitive.</li>
           </ul>
