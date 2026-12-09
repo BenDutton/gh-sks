@@ -744,11 +744,22 @@ func until(now, t time.Time) string {
 func activeKeysByGitHubUser(data []byte, now time.Time) map[string]int {
 	counts := map[string]int{}
 	for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
+		if ignoredBySSHD(line) {
+			continue
+		}
 		if _, user, _, ok, err := keycache.ParseLine(line); ok && err == nil {
 			counts[user]++
 		}
 	}
 	return counts
+}
+
+// ignoredBySSHD reports whether sshd skips line when reading the keys
+// 'gh-sks keys' prints: blank lines and comments. A commented-out key does
+// not authorize logins, and a comment is not a stray key.
+func ignoredBySSHD(line string) bool {
+	line = strings.TrimSpace(line)
+	return line == "" || strings.HasPrefix(line, "#")
 }
 
 // checkUnconfiguredCache reports cached keys that still authorize logins but
@@ -777,7 +788,7 @@ func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping,
 		counts := map[string]int{}
 		untagged := 0
 		for _, line := range strings.Split(string(keycache.Active(data, r.Now)), "\n") {
-			if strings.TrimSpace(line) == "" {
+			if ignoredBySSHD(line) {
 				continue
 			}
 			_, gh, _, ok, err := keycache.ParseLine(line)

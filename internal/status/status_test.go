@@ -986,3 +986,22 @@ func TestServiceAccountLookupFailures(t *testing.T) {
 		t.Errorf("unchecked = %q, want the failed lookup", r.Unchecked)
 	}
 }
+
+// sshd ignores comment lines in what 'gh-sks keys' prints: a commented-out
+// key must not count as cached, and a comment is not a stray key.
+func TestCacheComments(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "# keys for alice\n  # ssh-ed25519 A github:octocat\n#ssh-rsa B github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: 1 key(s) on GitHub but none cached")
+	for _, p := range r.Problems {
+		if strings.Contains(p, "not added by gh-sks") {
+			t.Errorf("comment reported as a stray key: %q", p)
+		}
+	}
+	if m := findMapping(t, r, "octocat"); m.CachedKeys != 0 {
+		t.Errorf("CachedKeys = %d, want commented-out keys ignored", m.CachedKeys)
+	}
+}
