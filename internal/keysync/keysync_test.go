@@ -615,3 +615,43 @@ func TestReadLock(t *testing.T) {
 		t.Error("ReadLock accepted a FIFO")
 	}
 }
+
+// A sync after a user's only grant expires must keep their fetch history so
+// status can still show the last successful fetch; removing the mapping
+// from the config is what forgets it.
+func TestRunKeepsHistoryAcrossExpiration(t *testing.T) {
+	opts, _ := setup(t, "alice octocat expires=2026-01-01T13:00:00Z\n")
+	opts.StatePath = filepath.Join(t.TempDir(), "status.json")
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := t0
+	opts.Now = func() time.Time { return now }
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 A"}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+
+	now = t0.Add(2 * time.Hour) // past the expiration
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	st, err := syncstate.Load(opts.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := st.Users["octocat"]; u == nil || u.LastSuccess == nil || !u.LastSuccess.Equal(t0) || !u.LastAttempt.Equal(t0) {
+		t.Errorf("octocat after expiration = %+v, want history from %v kept", u, t0)
+	}
+
+	if err := os.WriteFile(opts.ConfigPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = syncstate.Load(opts.StatePath); err != nil {
+		t.Fatal(err)
+	}
+	if u := st.Users["octocat"]; u != nil {
+		t.Errorf("octocat after removal = %+v, want history dropped", u)
+	}
+}

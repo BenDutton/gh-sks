@@ -163,7 +163,7 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 
 	results := fetchAll(ctx, opts.Fetcher, active, opts.Concurrency, opts.Now)
 	if rec != nil {
-		record(rec.st, results)
+		record(rec.st, results, cfg.Mappings)
 	}
 
 	if !opts.DryRun && opts.CacheLockPath != "" {
@@ -412,8 +412,14 @@ func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurr
 
 // record stores fetch outcomes, each dated when its own request completed,
 // and forgets GitHub users no longer configured.
-func record(st *syncstate.State, results map[string]fetchResult) {
-	keep := make(map[string]bool, len(results))
+func record(st *syncstate.State, results map[string]fetchResult, configured []config.Mapping) {
+	// Keep history for every configured GitHub user, including those whose
+	// grants have all expired and so were not fetched: status still shows
+	// their last successful fetch. Only removed mappings are forgotten.
+	keep := make(map[string]bool, len(configured))
+	for _, m := range configured {
+		keep[m.GitHubUser] = true
+	}
 	for gh, r := range results {
 		keep[gh] = true
 		switch {
