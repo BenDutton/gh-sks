@@ -467,7 +467,7 @@ func (r *Report) checkTimer(ctx context.Context, opts Options) {
 	if v := props["LastTriggerUSec"]; v != "" && v != "n/a" {
 		r.Timer = append(r.Timer, "Last triggered: "+v)
 	}
-	if next := nextRun(props, r.Now, opts.Uptime); next != "" {
+	if next := nextRun(props, opts.Now, opts.Uptime); next != "" {
 		r.Timer = append(r.Timer, "Next run: "+next)
 	}
 
@@ -709,7 +709,10 @@ func executableIssues(path string) []string {
 // nextRun returns when the timer fires next. The installed timer only uses
 // monotonic deadlines (OnBootSec, OnUnitActiveSec), which systemd reports as
 // time since boot, so those are converted to wall-clock time.
-func nextRun(props map[string]string, now time.Time, uptime func() (time.Duration, error)) string {
+// nextRun reads the wall clock (now) right after the monotonic one, so time
+// spent earlier in the report, such as slow account lookups, cannot skew
+// the conversion of a monotonic deadline.
+func nextRun(props map[string]string, clock func() time.Time, uptime func() (time.Duration, error)) string {
 	if v := props["NextElapseUSecRealtime"]; v != "" && v != "n/a" && v != "0" {
 		return v
 	}
@@ -721,6 +724,7 @@ func nextRun(props map[string]string, now time.Time, uptime func() (time.Duratio
 	if err != nil {
 		return ""
 	}
+	now := clock()
 	at := now.Add(deadline - up)
 	if at.Before(now) {
 		return "due now"

@@ -330,14 +330,39 @@ func TestNextRun(t *testing.T) {
 		{map[string]string{"NextElapseUSecMonotonic": "0"}, ""},
 		{map[string]string{"NextElapseUSecMonotonic": "infinity"}, ""},
 	} {
-		got := nextRun(tc.props, now, up)
+		got := nextRun(tc.props, fixedClock, up)
 		if (tc.want == "" && got != "") || !strings.Contains(got, tc.want) {
 			t.Errorf("nextRun(%v) = %q, want %q", tc.props, got, tc.want)
 		}
 	}
 	noClock := func() (time.Duration, error) { return 0, errors.New("no clock") }
-	if got := nextRun(map[string]string{"NextElapseUSecMonotonic": "1h"}, now, noClock); got != "" {
+	if got := nextRun(map[string]string{"NextElapseUSecMonotonic": "1h"}, fixedClock, noClock); got != "" {
 		t.Errorf("nextRun without clock = %q, want empty", got)
+	}
+}
+
+func fixedClock() time.Time { return now }
+
+// Slow account lookups between the report time and the timer check must
+// not move a monotonic deadline earlier. The timer is due at uptime
+// 51h10m, 10 minutes after the report time; 5 minutes of lookups later it
+// is still due at that wall-clock time, now 5 minutes away.
+func TestNextRunReadsClocksTogether(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+	elapsed := time.Duration(0)
+	f.opts.Now = func() time.Time { return now.Add(elapsed) }
+	f.opts.Uptime = func() (time.Duration, error) { return 51*time.Hour + elapsed, nil }
+	f.opts.LookupUser = func(string) error { elapsed += 5 * time.Minute; return nil }
+
+	r := Check(context.Background(), f.opts)
+	if elapsed == 0 {
+		t.Fatal("LookupUser was not called")
+	}
+	want := now.Add(10*time.Minute).Local().Format("2006-01-02 15:04:05 MST") + " (in 5m)"
+	if got := strings.Join(r.Timer, "; "); !strings.Contains(got, "Next run: "+want) {
+		t.Errorf("timer = %q, want next run %q", got, want)
 	}
 }
 
