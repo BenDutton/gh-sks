@@ -849,3 +849,27 @@ func TestResumedPeriodKeepsUncertainStart(t *testing.T) {
 		}
 	}
 }
+
+// Retention drops only periods that ended: an open period older than
+// HistoryRetention (max_stale off, no sync for months) survives a
+// transition-only pass, and the next recording extends it.
+func TestRetentionKeepsOpenPeriods(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "u", Synced: t0}) + "\n"})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	ts := t0.Format(time.RFC3339)
+	if err := os.WriteFile(hist, []byte(fpA+" deploy u "+ts+" "+ts+" open\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	policies := policiesFor(t, "deploy u max_stale=off\n")
+	now := t0.Add(HistoryRetention + 24*time.Hour)
+	if err := NoteChanges(hist, c, policies, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordHistory(hist, c, policies, now); err != nil {
+		t.Fatal(err)
+	}
+	if want := fpA + " deploy u " + ts + " " + now.Format(time.RFC3339) + " open"; !strings.Contains(readHist(t, hist), want) {
+		t.Errorf("history lacks %q:\n%s", want, readHist(t, hist))
+	}
+}

@@ -182,7 +182,8 @@ func openEntries(entries []HistoryEntry) map[ownerKey]int {
 // recording has its period extended, and any other starts a new period. A
 // key that is still cached but no longer served ends its period when it
 // stopped being served, so a later login is never attributed to it. Periods
-// that ended more than HistoryRetention ago are dropped.
+// that ended more than HistoryRetention ago are dropped; open periods are
+// kept however old their last sighting.
 func RecordHistory(path string, cache keycache.Cache, policies Policies, now time.Time) error {
 	return recordHistory(path, cache, policies, now, recordAll)
 }
@@ -300,7 +301,9 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 	cutoff := now.Add(-HistoryRetention)
 	var lines []string
 	for _, e := range entries {
-		if e.LastSeen.Before(cutoff) {
+		// Only periods that ended are pruned: an open one is still
+		// served, however long ago a recording last refreshed it.
+		if !e.Open && e.LastSeen.Before(cutoff) {
 			continue
 		}
 		first := "-"
