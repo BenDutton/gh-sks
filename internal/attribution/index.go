@@ -41,13 +41,12 @@ func NewIndex(cache keycache.Cache, historyPath string) (Index, error) {
 		return nil, err
 	}
 	var entries []HistoryEntry
-	var recorded time.Time
 	if historyPath != "" {
-		if entries, recorded, err = readHistory(historyPath); err != nil {
+		if entries, err = ReadHistory(historyPath); err != nil {
 			return nil, err
 		}
 	}
-	open := openEntries(entries, recorded)
+	open := openEntries(entries)
 	current := map[int]bool{}
 	for _, c := range cached {
 		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Cached: true}

@@ -155,13 +155,14 @@ func TestIndexAndHistory(t *testing.T) {
 func TestReadHistorySkipsMalformed(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "fingerprints")
 	data := "# comment\n" +
-		fpA + " deploy OctoCat - 2026-12-01T10:00:00Z\n" +
-		fpB + " deploy contractor 2026-11-01T10:00:00Z 2026-12-01T10:00:00Z\n" +
-		fpA + " deploy octocat - not-a-time\n" +
-		fpA + " deploy octocat yesterday 2026-12-01T10:00:00Z\n" +
-		fpA + " deploy octocat 2026-12-01T10:00:00Z\n" + // old 4-field form
-		"SHA256:short deploy octocat - 2026-12-01T10:00:00Z\n" +
-		fpA + " ../x octocat - 2026-12-01T10:00:00Z\n" +
+		fpA + " deploy OctoCat - 2026-12-01T10:00:00Z open\n" +
+		fpB + " deploy contractor 2026-11-01T10:00:00Z 2026-12-01T10:00:00Z closed\n" +
+		fpA + " deploy octocat - not-a-time closed\n" +
+		fpA + " deploy octocat yesterday 2026-12-01T10:00:00Z closed\n" +
+		fpA + " deploy octocat - 2026-12-01T10:00:00Z maybe\n" +
+		fpA + " deploy octocat - 2026-12-01T10:00:00Z\n" + // no state
+		"SHA256:short deploy octocat - 2026-12-01T10:00:00Z closed\n" +
+		fpA + " ../x octocat - 2026-12-01T10:00:00Z closed\n" +
 		fpA + " deploy\n"
 	if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
 		t.Fatal(err)
@@ -281,7 +282,7 @@ func TestReadLogins(t *testing.T) {
 func TestReadHistoryRejectsSpecialFiles(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
-	if err := os.WriteFile(target, []byte(fpA+" deploy octocat - 2026-12-01T10:00:00Z\n"), 0o644); err != nil {
+	if err := os.WriteFile(target, []byte(fpA+" deploy octocat - 2026-12-01T10:00:00Z open\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dir, "link")
@@ -351,9 +352,8 @@ func TestLookupAtFollowsOwnership(t *testing.T) {
 	t2 := time.Date(2026, 11, 10, 0, 15, 0, 0, time.UTC) // first sync that saw it as bob's
 	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "bob", time.Time{}) + "\n"})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
-	data := "# recorded=" + t2.Format(time.RFC3339) + "\n" +
-		fpA + " deploy alice " + t0.Format(time.RFC3339) + " " + t1.Format(time.RFC3339) + "\n" +
-		fpA + " deploy bob " + t2.Format(time.RFC3339) + " " + t2.Format(time.RFC3339) + "\n"
+	data := fpA + " deploy alice " + t0.Format(time.RFC3339) + " " + t1.Format(time.RFC3339) + " closed\n" +
+		fpA + " deploy bob " + t2.Format(time.RFC3339) + " " + t2.Format(time.RFC3339) + " open\n"
 	if err := os.WriteFile(hist, []byte(data), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -467,9 +467,8 @@ func TestLookupAtPrefersSameAccount(t *testing.T) {
 	t1 := t0.Add(24 * time.Hour)
 	c := writeCache(t, map[string]string{"ubuntu": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
 	hist := filepath.Join(t.TempDir(), "fingerprints")
-	data := "# recorded=" + t1.Format(time.RFC3339) + "\n" +
-		fpA + " ubuntu octocat - " + t1.Format(time.RFC3339) + "\n" +
-		fpA + " deploy contractor - " + t0.Format(time.RFC3339) + "\n"
+	data := fpA + " ubuntu octocat - " + t1.Format(time.RFC3339) + " open\n" +
+		fpA + " deploy contractor - " + t0.Format(time.RFC3339) + " closed\n"
 	if err := os.WriteFile(hist, []byte(data), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -507,5 +506,41 @@ func TestIndexSkipsBogusCacheEntries(t *testing.T) {
 	}
 	if got := idx.Lookup(fpA); len(got) != 1 {
 		t.Errorf("Lookup = %+v", got)
+	}
+}
+
+// Seeding and recording in the same second must not leave a period open for
+// a key the sync removed in between; if the key returns later it starts a
+// new period instead of covering the gap.
+func TestSameSecondRecordingClosesRemovedPeriod(t *testing.T) {
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keyA, "octocat", time.Time{}) + "\n"})
+	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	if err := SeedHistory(hist, c, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(c.Dir, "deploy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordHistory(hist, c, t0.Add(500*time.Millisecond)); err != nil { // same second
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.Dir, "deploy"), []byte(keycache.Line(keyA, "octocat", time.Time{})+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t1 := t0.Add(10 * 24 * time.Hour)
+	if err := RecordHistory(hist, c, t1); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ReadHistory(hist)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("history = %+v, %v; want 2 periods", entries, err)
+	}
+	idx, err := NewIndex(c, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, certain := idx.LookupAt(fpA, "deploy", t0.Add(5*24*time.Hour)); certain {
+		t.Error("login in the gap attributed with certainty")
 	}
 }

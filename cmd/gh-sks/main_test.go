@@ -217,7 +217,7 @@ func TestWhoAndLogins(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cacheDir, "deploy"), []byte(keyA+" github:contractor expires=2030-01-01T00:00:00Z\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(hist, []byte(fpB+" deploy former - 2026-12-08T14:00:00Z\n"), 0o644); err != nil {
+	if err := os.WriteFile(hist, []byte(fpB+" deploy former - 2026-12-08T14:00:00Z closed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var out, errBuf bytes.Buffer

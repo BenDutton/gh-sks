@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -190,5 +191,21 @@ func TestReadRejectsOversizedEntry(t *testing.T) {
 	}
 	if got, err := c.Read("alice"); err != nil || string(got) != "ssh-ed25519 A\n" {
 		t.Errorf("Read after Write = %q, %v", got, err)
+	}
+}
+
+// Write refuses content Read would reject, keeping the current entry, so a
+// sync can never leave sshd an entry it cannot read.
+func TestWriteRejectsOversizedContent(t *testing.T) {
+	c := Cache{Dir: filepath.Join(t.TempDir(), "keys"), UID: -1, GID: -1}
+	if _, err := c.Write("alice", []string{"ssh-ed25519 A"}); err != nil {
+		t.Fatal(err)
+	}
+	big := []string{"ssh-ed25519 " + strings.Repeat("A", MaxEntrySize)}
+	if changed, err := c.Write("alice", big); !errors.Is(err, ErrTooLarge) || changed {
+		t.Errorf("Write(oversized) = %v, %v; want ErrTooLarge", changed, err)
+	}
+	if got, err := c.Read("alice"); err != nil || string(got) != "ssh-ed25519 A\n" {
+		t.Errorf("entry after rejected write = %q, %v", got, err)
 	}
 }

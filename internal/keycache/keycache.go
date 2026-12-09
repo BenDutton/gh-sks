@@ -161,6 +161,11 @@ func (c Cache) Write(name string, keys []string) (bool, error) {
 		return false, err
 	}
 	want := Render(keys)
+	// Never write what Read would refuse: that would lock everyone out of
+	// the account at login. Keep the current entry and report the error.
+	if len(want) > MaxEntrySize {
+		return false, fmt.Errorf("cache entry %s: %d bytes of keys: %w", p, len(want), ErrTooLarge)
+	}
 	have, err := c.Read(name)
 	switch {
 	case errors.Is(err, ErrNotRegular), errors.Is(err, ErrTooLarge):
