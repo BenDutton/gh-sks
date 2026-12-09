@@ -159,3 +159,12 @@ func TestPinReportsDuplicateConflict(t *testing.T) {
 		t.Errorf("config changed: %q", b)
 	}
 }
+
+func TestPinConflictHintKeepsPermanentGrant(t *testing.T) {
+	cfg := "root octocat id=1\nroot octocat expires=2999-01-01T00:00:00Z\n"
+	a, _, out := pinApp(t, cfg, fakeLookup{"octocat": int64(2)})
+	_ = a.pin(context.Background(), []string{"--all"})
+	if !strings.Contains(out.String(), "sudo gh-sks add --repin root octocat\"") {
+		t.Errorf("hint should keep the pair permanent:\n%s", out)
+	}
+}

@@ -140,3 +140,21 @@ func TestPinKeepsExistingPinOfDuplicates(t *testing.T) {
 		t.Errorf("file = %q", b)
 	}
 }
+
+func TestEffectiveExpiry(t *testing.T) {
+	t1 := time.Date(2025, 6, 30, 0, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	a := Mapping{LinuxUser: "alice", GitHubUser: "octocat"}
+	ms := []Mapping{
+		{LinuxUser: "alice", GitHubUser: "octocat", Expires: t1},
+		{LinuxUser: "alice", GitHubUser: "octocat", Expires: t2},
+		{LinuxUser: "bob", GitHubUser: "octocat"},
+	}
+	if got := EffectiveExpiry(ms, a); !got.Equal(t2) {
+		t.Errorf("latest = %v, want %v", got, t2)
+	}
+	ms = append(ms, Mapping{LinuxUser: "alice", GitHubUser: "octocat"})
+	if got := EffectiveExpiry(ms, a); !got.IsZero() {
+		t.Errorf("with a permanent line = %v, want zero", got)
+	}
+}

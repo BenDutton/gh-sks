@@ -578,3 +578,19 @@ func TestRunRejectedPinDoesNotForceChecks(t *testing.T) {
 		t.Errorf("alice = %q, want %q", got, want)
 	}
 }
+
+func TestRunExpiredPinStillAppliesToDuplicate(t *testing.T) {
+	// The pinned line expired; a permanent unpinned duplicate remains. The
+	// name has changed hands: the duplicate must still be held to the pin.
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	opts, _ := pinnedSetup(t, "alice octocat id=1 expires=2025-06-01T00:00:00Z\nalice octocat\n")
+	opts.Now = func() time.Time { return now }
+	opts.Fetcher = fakeFetcher{"octocat": []string{"ssh-ed25519 NEWOWNER"}}
+	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": int64(666)}}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want mismatch")
+	}
+	if got := read(t, opts.Cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want new owner refused", got)
+	}
+}

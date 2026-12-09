@@ -412,11 +412,24 @@ type pair struct{ linux, gh string }
 // remaining pair once with its effective expiration and pinned GitHub user
 // ID. When a pair is listed more than once, the latest expiration wins and a
 // non-expiring line wins over any expiring one. A pinned line's ID applies
-// to the pair; lines pinning different IDs make it ambiguous, marked -1.
+// to the pair, even once that line has expired; lines pinning different IDs
+// make it ambiguous, marked -1.
 // Skipped grants are logged when log is non-nil.
 func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]config.Mapping, map[pair]time.Time, map[pair]int64) {
 	expiry := map[pair]time.Time{}
+	// A pin names the account, not a time-limited grant, so it applies to
+	// the pair even from an expired line: an unpinned duplicate never
+	// outlives its pair's pin.
 	pinID := map[pair]int64{}
+	for _, m := range ms {
+		p := pair{m.LinuxUser, m.GitHubUser}
+		switch cur := pinID[p]; {
+		case cur == 0:
+			pinID[p] = m.ID
+		case m.ID != 0 && m.ID != cur:
+			pinID[p] = -1
+		}
+	}
 	var active []config.Mapping
 	for _, m := range ms {
 		if m.Expired(now) {
@@ -426,12 +439,6 @@ func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]con
 			continue
 		}
 		p := pair{m.LinuxUser, m.GitHubUser}
-		switch cur := pinID[p]; {
-		case cur == 0:
-			pinID[p] = m.ID
-		case m.ID != 0 && m.ID != cur:
-			pinID[p] = -1
-		}
 		cur, dup := expiry[p]
 		switch {
 		case !dup:

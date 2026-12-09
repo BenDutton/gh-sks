@@ -133,6 +133,25 @@ func ShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// EffectiveExpiry returns when the grants for m's pair among ms end: the
+// zero time if any line for the pair never expires, otherwise the latest
+// expiration, as sync applies it.
+func EffectiveExpiry(ms []Mapping, m Mapping) time.Time {
+	var latest time.Time
+	for _, o := range ms {
+		if !o.Equal(m) {
+			continue
+		}
+		if o.Expires.IsZero() {
+			return time.Time{}
+		}
+		if o.Expires.After(latest) {
+			latest = o.Expires
+		}
+	}
+	return latest
+}
+
 // Pinned reports whether m is pinned to a GitHub user ID.
 func (m Mapping) Pinned() bool { return m.ID != 0 }
 

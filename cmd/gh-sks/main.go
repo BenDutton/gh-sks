@@ -449,7 +449,7 @@ func (a *app) pin(ctx context.Context, args []string) error {
 	for _, c := range conflicts {
 		// Another line already pins this pair to a different account.
 		a.log.Error("Not pinning duplicate mapping line", "err", c,
-			"fix", config.AddCommand(c.Mapping.LinuxUser, c.Mapping.GitHubUser, c.Mapping.Expires, true))
+			"fix", config.AddCommand(c.Mapping.LinuxUser, c.Mapping.GitHubUser, config.EffectiveExpiry(cfg.Mappings, c.Mapping), true))
 		errs = append(errs, c)
 	}
 	n := len(pinned)
