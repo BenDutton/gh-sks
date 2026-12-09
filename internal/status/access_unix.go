@@ -1,0 +1,168 @@
+//go:build unix
+
+package status
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/BenDutton/gh-sks/internal/keycache"
+	"github.com/BenDutton/gh-sks/internal/setup"
+)
+
+// leftoverKeys reports cached keys for a GitHub user whose last fetch
+// returned none (no keys or not found): they still authorize logins.
+func (r *Report) leftoverKeys(label string, cached int, consistent bool) {
+	if consistent && cached > 0 {
+		r.problem("%s: %d cached key(s) still authorize logins; run 'sudo gh-sks sync' to remove them", label, cached)
+	}
+}
+
+const (
+	permRead   = 0o4
+	permSearch = 0o1 // execute on files, search on directories
+)
+
+// allows reports whether acct gets perm (permRead or permSearch) on fi,
+// using the owner, group or other class the kernel would apply. The service
+// account is never root, so uid 0 is not special-cased.
+func (acct *Account) allows(fi os.FileInfo, perm os.FileMode) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return true
+	}
+	mode := fi.Mode().Perm()
+	switch {
+	case int(st.Uid) == acct.UID:
+		return mode&(perm<<6) != 0
+	case slices.Contains(acct.GIDs, int(st.Gid)):
+		return mode&(perm<<3) != 0
+	default:
+		return mode&perm != 0
+	}
+}
+
+// reach resolves path the way the kernel does when acct opens it: component
+// by component, following symlinks, and requiring search permission on every
+// directory it passes through, including those only reached via a symlink
+// and the parents of the original path. It returns the final physical path,
+// or the first directory acct cannot traverse. ok is false when the path
+// cannot be resolved at all, which other checks report.
+func (acct *Account) reach(path string) (final, blocked string, ok bool) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", "", false
+	}
+	todo := strings.Split(abs, "/")
+	cur := "/"
+	for links := 0; len(todo) > 0; {
+		c := todo[0]
+		todo = todo[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		fi, err := os.Stat(cur)
+		if err != nil {
+			return "", "", false
+		}
+		if !acct.allows(fi, permSearch) {
+			return "", cur, true
+		}
+		next := filepath.Join(cur, c)
+		li, err := os.Lstat(next)
+		if err != nil {
+			return "", "", false
+		}
+		if li.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if links++; links > 40 {
+			return "", "", false
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", "", false
+		}
+		if filepath.IsAbs(target) {
+			cur = "/"
+		}
+		todo = append(strings.Split(target, "/"), todo...)
+	}
+	return cur, "", true
+}
+
+// binaryAccessIssues checks that acct, the AuthorizedKeysCommandUser, can
+// reach and execute the binary. sshd runs 'gh-sks keys' as that account, so
+// a root-only binary (for example mode 0700) or a directory it cannot
+// traverse anywhere along the path breaks every login.
+func binaryAccessIssues(path string, acct *Account) []string {
+	final, blocked, ok := acct.reach(path)
+	switch {
+	case !ok:
+		return nil // reported by CheckBinaryPermissions
+	case blocked != "":
+		return []string{fmt.Sprintf("%s cannot traverse %s, so sshd cannot run %s as AuthorizedKeysCommandUser; run 'sudo chmod o+x %s'", acct.Name, blocked, path, blocked)}
+	}
+	fi, err := os.Stat(final)
+	if err != nil {
+		return nil
+	}
+	if !acct.allows(fi, permSearch) {
+		return []string{fmt.Sprintf("%s cannot execute %s, so sshd cannot run it as AuthorizedKeysCommandUser; run 'sudo chmod 0755 %s'", acct.Name, final, final)}
+	}
+	return nil
+}
+
+// checkCacheAccess checks that the service account can reach the cache
+// directory and read every cached entry. Status usually runs as root, so its
+// own successful reads prove nothing about what 'gh-sks keys' can read.
+func (r *Report) checkCacheAccess(opts Options) {
+	dir := opts.Paths.CacheDir
+	if dir == "" {
+		return
+	}
+	if _, err := os.Lstat(dir); err != nil {
+		return // nothing cached yet, or reported when reading the cache
+	}
+	acct, err := opts.ServiceAccount()
+	if err != nil {
+		r.unchecked("Cache access for %s: %v", setup.ServiceUser, err)
+		return
+	}
+	final, blocked, ok := acct.reach(dir)
+	if !ok {
+		return
+	}
+	if blocked == "" {
+		if fi, err := os.Stat(final); err == nil && !acct.allows(fi, permSearch) {
+			blocked = final
+		}
+	}
+	if blocked != "" {
+		r.problem("%s cannot traverse %s, so 'gh-sks keys' cannot read any cached keys and gh-sks logins fail; run 'sudo gh-sks install'", acct.Name, blocked)
+		return
+	}
+	users, err := keycache.Cache{Dir: dir, UID: -1, GID: -1}.Users()
+	if err != nil {
+		return // reported by checkUnconfiguredCache
+	}
+	for _, name := range users {
+		fi, err := os.Lstat(filepath.Join(final, name))
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		if !acct.allows(fi, permRead) {
+			p := filepath.Join(dir, name)
+			r.problem("%s cannot read cached keys for %s (mode %04o), so gh-sks logins as %s fail; run 'sudo chmod 0644 %s'", acct.Name, name, fi.Mode().Perm(), name, p)
+		}
+	}
+}

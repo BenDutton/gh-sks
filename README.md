@@ -34,10 +34,13 @@ sudo gh-sks add <linux_user> <github_user> --expires 2025-06-30T17:00:00Z
                                                 # grant temporary access
 sudo gh-sks remove <linux_user> <github_user>   # revoke access immediately (works offline)
 gh-sks list                                     # list current mappings
+gh-sks check [<file>|-]                         # validate a mapping file
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
 gh-sks keys <linux_user>                        # show cached keys for a user
 sudo gh-sks status                              # show sync, cached key, timer and sshd health
+gh-sks who <fingerprint>                        # show who owns a key fingerprint
+sudo gh-sks logins [--since <time>]             # show recent logins and their GitHub users
 sudo gh-sks update                              # update to the latest release
 sudo gh-sks uninstall                           # remove gh-sks, timer, sshd config, and cache
 ```
@@ -59,6 +62,48 @@ deploy torvalds
 deploy contractor expires=2025-06-30T17:00:00Z
 ```
 
+### Checking the mapping file
+
+Sync skips a malformed line with only a journal warning, so a typo silently drops that grant. `gh-sks check` validates a file before it goes live, using the same parser as sync:
+
+```bash
+gh-sks check                                    # check /etc/gh-sks/github_authorized_users
+gh-sks check path/to/github_authorized_users    # check another file
+gh-sks check - < github_authorized_users        # read from stdin
+```
+
+It needs no root and doesn't touch the cache, the sshd config or GitHub. Each problem is printed as `<file>:<line>: <error|warning>: <message>`.
+
+- **Errors** are lines sync would skip: the wrong number of fields, an invalid Linux or GitHub username, an unknown or repeated `key=value` field, or a value that doesn't parse, such as a bad `expires=` timestamp.
+- **Warnings** are valid lines that are probably a mistake: a `<linux_user> <github_user>` pair listed more than once, a grant that has already expired, a Linux user that doesn't exist on this machine, and mappings to privileged accounts (`root`, user ID 0, or members of `sudo` or `wheel`).
+
+Accounts and group memberships are looked up with `getent` and `id`, so users from LDAP, SSSD and other account services count. If a lookup fails for any reason other than the account not existing, or `getent` or `id` isn't installed so only the local files could be read, `check` warns that it couldn't finish that check rather than passing it silently.
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | No errors (warnings allowed) |
+| 1 | At least one error, or any warning with `--strict` |
+| 2 | The file couldn't be read, or the arguments were wrong |
+
+Options: `--strict` fails on warnings too, `--quiet` (`-q`) prints nothing and only sets the exit status, and `--no-local` skips the checks against this machine's accounts, for a file prepared on another host or in CI.
+
+In CI, or anywhere the file is prepared away from the server:
+
+```bash
+gh-sks check --no-local --strict config/github_authorized_users
+```
+
+With Ansible, `validate` checks the new file before it replaces the old one:
+
+```yaml
+- name: Install gh-sks mappings
+  ansible.builtin.template:
+    src: github_authorized_users.j2
+    dest: /etc/gh-sks/github_authorized_users
+    mode: "0644"
+    validate: gh-sks check --quiet %s
+```
+
 ### Temporary access
 
 Add `--expires <time>` to `gh-sks add` (or `expires=<time>` to a line in the file) to grant access that ends on its own:
@@ -74,6 +119,39 @@ Add `--expires <time>` to `gh-sks add` (or `expires=<time>` to a line in the fil
 Mappings without an expiration work exactly as before.
 
 **Downgrading:** older gh-sks versions do not check expirations at login and serve the cache as-is. They skip `expires=` lines in the config as malformed, so their first successful sync removes temporary grants. Until then, cached temporary keys keep working past their expiration. Before installing an older version, remove the `expires=` lines (or the temporary mappings) and run `sudo gh-sks sync`, or clear the cache with `sudo rm -f /var/lib/gh-sks/keys/*`.
+
+### Who logged in?
+
+When several GitHub users share one Linux account, sshd's log shows only the key fingerprint:
+
+```
+Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+```
+
+`gh-sks who` maps a fingerprint (with or without the `SHA256:` prefix) to the Linux and GitHub users it belongs to. It reads only the local cache, so it works offline, and it exits with status 1 when no key matches:
+
+```bash
+gh-sks who SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+```
+
+`gh-sks logins` reads sshd's `Accepted publickey` messages from the systemd journal (the last 24 hours by default) and attributes each one:
+
+```bash
+sudo gh-sks logins --since "2026-12-01"
+```
+
+```
+TIME                  LINUX USER  GITHUB USER  FROM
+2026-12-08T14:02:11Z  deploy      contractor   203.0.113.7
+2026-12-08T15:40:02Z  deploy      unknown      198.51.100.4
+```
+
+- `--since` takes anything `journalctl --since` accepts, such as `today`, `-2h`, or `2026-12-01 09:00`.
+- Entries are matched by sshd's syslog identifier (`sshd`, or `sshd-session` on OpenSSH 9.8+), so it works whether the service is named `ssh` or `sshd`. It needs no change to the sshd config.
+- Reading other services' journal entries needs root or membership in the `adm` or `systemd-journal` group. If sshd logs only to syslog (`/var/log/auth.log`, `/var/log/secure`), copy the fingerprint from there into `gh-sks who`.
+- Keys not managed by gh-sks, such as those in `~/.ssh/authorized_keys`, show as `unknown`.
+- Each sync records the fingerprints it cached, and each period during which a key was cached, in `/var/lib/gh-sks/fingerprints`. Entries are kept for 180 days after they were last seen.
+- Each login is matched against who held the key at that time, so a key that moved from one GitHub account to another is attributed to the account that had it. A key that was removed and added back is attributed only for the periods it was cached. Logins made with a key that has since been revoked are still attributed and marked `(removed)`. They are also marked `(uncertain)` when the login came after the last sync that saw the key, since the key may already have been removed by then.
 
 ## Requirements
 

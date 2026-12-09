@@ -17,16 +17,15 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/keycache"
+	"github.com/BenDutton/gh-sks/internal/keysync"
 	"github.com/BenDutton/gh-sks/internal/setup"
 	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
@@ -55,6 +54,36 @@ type Options struct {
 	// LockWait is how long to wait for a running sync to finish before
 	// reading its state and caches. Defaults to DefaultLockWait.
 	LockWait time.Duration
+	// ServiceAccount returns the AuthorizedKeysCommandUser that sshd runs
+	// 'gh-sks keys' as. Status usually runs as root, so file access is
+	// checked against this account rather than taken from status's own reads.
+	ServiceAccount func() (*Account, error)
+}
+
+// Account is a user's identity for permission checks.
+type Account struct {
+	Name string
+	UID  int
+	GIDs []int // primary and supplementary groups
+}
+
+func lookupServiceAccount() (*Account, error) {
+	u, err := user.Lookup(setup.ServiceUser)
+	if err != nil {
+		return nil, err
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return nil, fmt.Errorf("non-numeric uid %q", u.Uid)
+	}
+	a := &Account{Name: setup.ServiceUser, UID: uid}
+	ids, _ := u.GroupIds()
+	for _, s := range append([]string{u.Gid}, ids...) {
+		if g, err := strconv.Atoi(s); err == nil && !slices.Contains(a.GIDs, g) {
+			a.GIDs = append(a.GIDs, g)
+		}
+	}
+	return a, nil
 }
 
 // DefaultLockWait bounds how long status waits for an in-progress sync.
@@ -120,13 +149,20 @@ func Check(ctx context.Context, opts Options) *Report {
 	if opts.Uptime == nil {
 		opts.Uptime = monotonicNow
 	}
+	if opts.ServiceAccount == nil {
+		opts.ServiceAccount = lookupServiceAccount
+	}
 	if opts.CheckBinary == nil {
 		opts.CheckBinary = func(path string) []string {
 			issues := append(setup.CheckBinaryPermissions(path), executableIssues(path)...)
 			if len(issues) > 0 {
 				return issues
 			}
-			return serviceAccountIssues(path)
+			acct, err := opts.ServiceAccount()
+			if err != nil {
+				return []string{fmt.Sprintf("service account %s not found (%v); run 'sudo gh-sks install'", setup.ServiceUser, err)}
+			}
+			return binaryAccessIssues(path, acct)
 		}
 	}
 
@@ -142,15 +178,25 @@ func Check(ctx context.Context, opts Options) *Report {
 	// time. Writers wait for this lock, so a status run only delays them;
 	// status never touches the sync lock, which sync takes non-blocking to
 	// detect another sync.
-	release, consistent := sharedLocks(ctx, opts.LockWait, opts.Paths.CacheLock)
-	if !consistent {
+	consistent := true
+	release, err := keysync.ReadLock(ctx, opts.Paths.CacheLock, opts.LockWait)
+	switch {
+	case err == nil:
+	case errors.Is(err, keysync.ErrLocked) || ctx.Err() != nil:
+		consistent = false
 		r.unchecked("A sync or removal was still running after %s; cached key counts were not compared with the last fetch", opts.LockWait)
+	default:
+		consistent = false
+		r.problem("Cannot take the cache lock: %v", err)
 	}
 	mappings := r.checkConfig(opts)
 	st := r.checkState(opts)
 	r.checkMappings(opts, mappings, st, consistent)
 	r.checkUnconfiguredCache(opts, mappings, consistent)
-	release()
+	r.checkCacheAccess(opts)
+	if release != nil {
+		release()
+	}
 
 	r.checkTimer(ctx, opts)
 	r.checkSSHD(ctx, opts, mappings)
@@ -298,9 +344,11 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 		switch u.Result {
 		case syncstate.ResultOK:
 			ms.Status = "ok"
-			// The last fetch wrote every key it got, so fewer usable cached
-			// keys means some keys cannot authenticate (a failed cache write,
-			// a hand-edited cache, or a mapping added since).
+			// The last fetch wrote exactly the keys it got. Fewer usable
+			// cached keys means some cannot authenticate (a failed cache
+			// write, a hand-edited cache, or a mapping added since); more
+			// means keys GitHub no longer lists, such as a removed key,
+			// still authorize logins.
 			switch {
 			case !consistent:
 			case ms.CachedKeys == 0:
@@ -309,13 +357,18 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			case ms.CachedKeys > 0 && ms.CachedKeys < u.Keys:
 				ms.Status = "missing keys"
 				r.problem("%s: only %d of %d key(s) from GitHub are cached; run 'sudo gh-sks sync'", label, ms.CachedKeys, u.Keys)
+			case ms.CachedKeys > u.Keys:
+				ms.Status = "extra keys"
+				r.problem("%s: %d key(s) cached but GitHub listed only %d; the extra key(s) still authorize logins, run 'sudo gh-sks sync' to remove them", label, ms.CachedKeys, u.Keys)
 			}
 		case syncstate.ResultNoKeys:
 			ms.Status = "no keys"
 			r.problem("%s: GitHub user has no public SSH keys", label)
+			r.leftoverKeys(label, ms.CachedKeys, consistent)
 		case syncstate.ResultNotFound:
 			ms.Status = "not found"
 			r.problem("%s: GitHub user not found", label)
+			r.leftoverKeys(label, ms.CachedKeys, consistent)
 		default:
 			ms.Status = "failed"
 			last := "never fetched successfully"
@@ -687,78 +740,4 @@ func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping,
 			r.problem("%s: %d cached key(s) not added by gh-sks still authorize logins; run 'sudo gh-sks sync' to remove them", linuxUser, untagged)
 		}
 	}
-}
-
-// serviceAccountIssues checks that the AuthorizedKeysCommandUser can run the
-// binary. sshd runs 'gh-sks keys' as that account, so a binary that is
-// executable only by root (for example mode 0700) breaks every login.
-func serviceAccountIssues(path string) []string {
-	u, err := user.Lookup(setup.ServiceUser)
-	if err != nil {
-		return []string{fmt.Sprintf("service account %s not found (%v); run 'sudo gh-sks install'", setup.ServiceUser, err)}
-	}
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return []string{fmt.Sprintf("service account %s has non-numeric uid %q", setup.ServiceUser, u.Uid)}
-	}
-	var gids []int
-	ids, _ := u.GroupIds()
-	for _, s := range append([]string{u.Gid}, ids...) {
-		if g, err := strconv.Atoi(s); err == nil {
-			gids = append(gids, g)
-		}
-	}
-	return accessIssues(path, setup.ServiceUser, uid, gids)
-}
-
-// accessIssues reports whether the account (uid, gids) lacks search access
-// to any directory on the way to path or execute access to path itself,
-// using the owner, group or other permission class that applies to it.
-// uid 0 is not special-cased: the service account is never root.
-func accessIssues(path, account string, uid int, gids []int) []string {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil // reported by CheckBinaryPermissions
-	}
-	resolved, err = filepath.Abs(resolved)
-	if err != nil {
-		return nil
-	}
-	canExec := func(p string) (bool, error) {
-		fi, err := os.Stat(p)
-		if err != nil {
-			return false, err
-		}
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok {
-			return true, nil
-		}
-		perm := fi.Mode().Perm()
-		switch {
-		case int(st.Uid) == uid:
-			return perm&0o100 != 0, nil
-		case slices.Contains(gids, int(st.Gid)):
-			return perm&0o010 != 0, nil
-		default:
-			return perm&0o001 != 0, nil
-		}
-	}
-
-	var dirs []string
-	for d := filepath.Dir(resolved); ; d = filepath.Dir(d) {
-		dirs = append(dirs, d)
-		if filepath.Dir(d) == d {
-			break
-		}
-	}
-	slices.Reverse(dirs)
-	for _, d := range dirs {
-		if ok, err := canExec(d); err == nil && !ok {
-			return []string{fmt.Sprintf("%s cannot traverse %s, so sshd cannot run %s as AuthorizedKeysCommandUser; run 'sudo chmod o+x %s'", account, d, resolved, d)}
-		}
-	}
-	if ok, err := canExec(resolved); err == nil && !ok {
-		return []string{fmt.Sprintf("%s cannot execute %s, so sshd cannot run it as AuthorizedKeysCommandUser; run 'sudo chmod 0755 %s'", account, resolved, resolved)}
-	}
-	return nil
 }

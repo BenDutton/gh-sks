@@ -60,6 +60,9 @@ func newFixture(t *testing.T, config string) *fixture {
 		UserExists:  func(string) bool { return true },
 		CheckBinary: func(string) []string { return nil },
 		Uptime:      func() (time.Duration, error) { return 51 * time.Hour, nil },
+		ServiceAccount: func() (*Account, error) {
+			return &Account{Name: "gh-sks", UID: os.Getuid(), GIDs: []int{os.Getgid()}}, nil
+		},
 		RunOutput: func(_ context.Context, name string, args ...string) ([]byte, error) {
 			if f.sysErr != nil {
 				return nil, f.sysErr
@@ -566,27 +569,6 @@ func TestStatusWaitsForRemove(t *testing.T) {
 	}
 }
 
-func TestSharedLocksIgnoreFIFO(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sync.lock")
-	if err := syscall.Mkfifo(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan bool, 1)
-	go func() {
-		release, ok := sharedLocks(context.Background(), time.Second, path)
-		release()
-		done <- ok
-	}()
-	select {
-	case ok := <-done:
-		if !ok {
-			t.Error("FIFO lock path treated as a running sync")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("opening a FIFO lock path blocked")
-	}
-}
-
 // Sync takes the sync lock non-blocking to detect another sync, so status
 // must never hold it, or a scheduled sync would fail with ErrLocked.
 func TestStatusDoesNotTouchSyncLock(t *testing.T) {
@@ -639,6 +621,49 @@ func TestStatusDoesNotBlockOnFIFOState(t *testing.T) {
 	}
 }
 
+// A FIFO planted at the cache lock path must not hang status. Status cannot
+// coordinate with writers through it, so it reports the problem and skips
+// the cache comparisons.
+func TestStatusRejectsFIFOCacheLock(t *testing.T) {
+	f := partialFixture(t)
+	if err := syscall.Mkfifo(f.opts.Paths.CacheLock, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *Report, 1)
+	go func() { done <- Check(context.Background(), f.opts) }()
+	select {
+	case r := <-done:
+		assertProblem(t, r, "Cannot take the cache lock")
+		for _, p := range r.Problems {
+			if strings.Contains(p, "of 2 key(s)") {
+				t.Errorf("compared cache counts without the lock: %q", p)
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("status blocked on a FIFO cache lock")
+	}
+}
+
+func TestSurplusCachedKeys(t *testing.T) {
+	f := newFixture(t, "alice octocat\nbob ghost\ncarol empty\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\nssh-rsa OLD github:octocat\n")
+	f.cache(t, "bob", "ssh-ed25519 G github:ghost\n")
+	f.cache(t, "carol", "ssh-ed25519 E github:empty\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{
+		"octocat": ok(time.Minute, 1),
+		"ghost":   {Result: syncstate.ResultNotFound, LastAttempt: *at(time.Minute)},
+		"empty":   {Result: syncstate.ResultNoKeys, LastAttempt: *at(time.Minute), LastSuccess: at(time.Minute)},
+	}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: 2 key(s) cached but GitHub listed only 1; the extra key(s) still authorize logins")
+	assertProblem(t, r, "bob <- ghost: 1 cached key(s) still authorize logins; run 'sudo gh-sks sync' to remove them")
+	assertProblem(t, r, "carol <- empty: 1 cached key(s) still authorize logins")
+	if m := findMapping(t, r, "octocat"); m.Status != "extra keys" {
+		t.Errorf("octocat status = %q, want extra keys", m.Status)
+	}
+}
+
 // openTree makes every directory from dir up to (not including) /tmp
 // traversable by others, since t.TempDir creates them 0700.
 func openTree(t *testing.T, dir string) {
@@ -650,44 +675,115 @@ func openTree(t *testing.T, dir string) {
 	}
 }
 
-func TestAccessIssuesForServiceAccount(t *testing.T) {
+// nobody is an account that owns none of the test's files and is in none of
+// their groups.
+var nobody = &Account{Name: "gh-sks", UID: 65534, GIDs: []int{65534}}
+
+func TestBinaryAccessForServiceAccount(t *testing.T) {
 	dir := t.TempDir()
 	openTree(t, dir)
 	bin := filepath.Join(dir, "gh-sks")
 	write(t, bin, "#!/bin/sh\n")
-	other, otherGroups := 65534, []int{65534} // nobody: not the file's owner or group
-	myGroups := []int{os.Getgid()}
+	me := &Account{Name: "gh-sks", UID: os.Getuid(), GIDs: []int{os.Getgid()}}
+	inGroup := &Account{Name: "gh-sks", UID: 65534, GIDs: []int{os.Getgid()}}
 
-	if err := os.Chmod(bin, 0o700); err != nil {
-		t.Fatal(err)
+	chmod := func(p string, m os.FileMode) {
+		t.Helper()
+		if err := os.Chmod(p, m); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := accessIssues(bin, "gh-sks", other, otherGroups); len(got) != 1 || !strings.Contains(got[0], "gh-sks cannot execute") {
+	chmod(bin, 0o700)
+	if got := binaryAccessIssues(bin, nobody); len(got) != 1 || !strings.Contains(got[0], "gh-sks cannot execute") {
 		t.Errorf("0700 binary: %q", got)
 	}
-	if got := accessIssues(bin, "gh-sks", os.Getuid(), myGroups); len(got) != 0 {
+	if got := binaryAccessIssues(bin, me); len(got) != 0 {
 		t.Errorf("owner of 0700 binary: %q", got)
 	}
-
-	if err := os.Chmod(bin, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if got := accessIssues(bin, "gh-sks", other, myGroups); len(got) != 0 {
+	chmod(bin, 0o750)
+	if got := binaryAccessIssues(bin, inGroup); len(got) != 0 {
 		t.Errorf("group member, 0750 binary: %q", got)
 	}
-	if got := accessIssues(bin, "gh-sks", other, otherGroups); len(got) != 1 {
+	if got := binaryAccessIssues(bin, nobody); len(got) != 1 {
 		t.Errorf("non-member, 0750 binary: %q", got)
 	}
-
-	if err := os.Chmod(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if got := accessIssues(bin, "gh-sks", other, otherGroups); len(got) != 0 {
+	chmod(bin, 0o755)
+	if got := binaryAccessIssues(bin, nobody); len(got) != 0 {
 		t.Errorf("0755 binary: %q", got)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if got := accessIssues(bin, "gh-sks", other, otherGroups); len(got) != 1 || !strings.Contains(got[0], "cannot traverse "+dir) {
+	chmod(dir, 0o700)
+	if got := binaryAccessIssues(bin, nobody); len(got) != 1 || !strings.Contains(got[0], "cannot traverse "+dir) {
 		t.Errorf("0700 parent directory: %q", got)
 	}
+}
+
+// A symlinked path is resolved the way the kernel does: the parents of the
+// original path must be traversable too, not just those of the target.
+func TestBinaryAccessThroughSymlinks(t *testing.T) {
+	root := t.TempDir()
+	openTree(t, root)
+	real := filepath.Join(root, "opt", "bin")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(real, "gh-sks"), "#!/bin/sh\n")
+	if err := os.Chmod(filepath.Join(real, "gh-sks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	usrLocal := filepath.Join(root, "usr", "local")
+	if err := os.MkdirAll(usrLocal, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// usr/local/bin -> ../../opt/bin (relative), so the link path is
+	// usr/local/bin/gh-sks and its target lives under opt/bin.
+	if err := os.Symlink("../../opt/bin", filepath.Join(usrLocal, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(usrLocal, "bin", "gh-sks")
+	if got := binaryAccessIssues(link, nobody); len(got) != 0 {
+		t.Fatalf("all traversable: %q", got)
+	}
+
+	// The target's directories are fine, but the link's parent is not.
+	if err := os.Chmod(usrLocal, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := binaryAccessIssues(link, nobody); len(got) != 1 || !strings.Contains(got[0], "cannot traverse "+usrLocal) {
+		t.Errorf("0700 directory on the link path: %q", got)
+	}
+	if err := os.Chmod(usrLocal, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// And a directory only on the target side is checked as well.
+	if err := os.Chmod(filepath.Join(root, "opt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := binaryAccessIssues(link, nobody); len(got) != 1 || !strings.Contains(got[0], "cannot traverse "+filepath.Join(root, "opt")) {
+		t.Errorf("0700 directory on the target path: %q", got)
+	}
+}
+
+func TestCacheAccessForServiceAccount(t *testing.T) {
+	f := newFixture(t, "alice octocat\nbob octocat\n")
+	openTree(t, f.opts.Paths.CacheDir)
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "bob", "ssh-ed25519 A github:octocat\n")
+	if err := os.Chmod(filepath.Join(f.opts.Paths.CacheDir, "bob"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+	f.opts.ServiceAccount = func() (*Account, error) { return nobody, nil }
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "gh-sks cannot read cached keys for bob (mode 0600)")
+	if len(r.Problems) != 1 {
+		t.Errorf("problems = %q, want only bob's unreadable entry", r.Problems)
+	}
+
+	if err := os.Chmod(f.opts.Paths.CacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r = Check(context.Background(), f.opts)
+	assertProblem(t, r, "gh-sks cannot traverse "+f.opts.Paths.CacheDir+", so 'gh-sks keys' cannot read any cached keys")
 }

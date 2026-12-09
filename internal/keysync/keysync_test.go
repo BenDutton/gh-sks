@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -490,5 +491,127 @@ func TestRunReplacesFIFOStateFile(t *testing.T) {
 	}
 	if fi, err := os.Lstat(opts.StatePath); err != nil || !fi.Mode().IsRegular() {
 		t.Errorf("state file after sync: %v, %v", fi, err)
+	}
+}
+
+func TestRunRecordsFingerprintHistory(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	opts, _ := setup(t, "deploy contractor\n")
+	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	opts.Fetcher = fakeFetcher{"contractor": []string{key}}
+
+	// Dry runs leave the history alone.
+	dry := opts
+	dry.DryRun = true
+	if err := Run(context.Background(), dry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(opts.HistoryPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry run wrote history: %v", err)
+	}
+
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(opts.HistoryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fp + " deploy contractor "; !strings.Contains(string(b), want) {
+		t.Errorf("history = %q, want a line starting %q", b, want)
+	}
+
+	// After revocation the key leaves the cache but stays in the history.
+	if err := os.WriteFile(opts.ConfigPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if b2, err := os.ReadFile(opts.HistoryPath); err != nil || !strings.Contains(string(b2), fp+" deploy contractor ") {
+		t.Errorf("history after revocation = %q, %v", b2, err)
+	}
+}
+
+// The first sync with history enabled records the keys cached before it, so
+// a key it rotates out (for example right after an upgrade) is not lost.
+func TestRunSeedsHistoryFromExistingCache(t *testing.T) {
+	const oldKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const oldFP = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	const newKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMTaIf3m6OsSAxJqb3Exg/6zLci6OdqZnt2KTsd4Qd/E"
+	opts, cache := setup(t, "deploy contractor\n")
+	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	if _, err := cache.Write("deploy", []string{keycache.Line(oldKey, "contractor", time.Time{})}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"contractor": []string{newKey}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, cache, "deploy"); strings.Contains(got, oldKey) {
+		t.Fatalf("old key still cached: %q", got)
+	}
+	b, err := os.ReadFile(opts.HistoryPath)
+	if err != nil || !strings.Contains(string(b), oldFP+" deploy contractor ") {
+		t.Errorf("history = %q, %v; want the rotated-out key", b, err)
+	}
+}
+
+func TestReadLock(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cache.lock")
+
+	// No lock file yet: nothing to wait for, and none is created.
+	unlock, err := ReadLock(ctx, path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ReadLock created the lock file: %v", err)
+	}
+
+	release, err := waitLock(ctx, path, -1, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadLock(ctx, path, 50*time.Millisecond); !errors.Is(err, ErrLocked) {
+		t.Errorf("ReadLock while held exclusively = %v, want ErrLocked", err)
+	}
+	release()
+
+	// Readers share the lock; a writer waits for them.
+	r1, err := ReadLock(ctx, path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := ReadLock(ctx, path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := waitLock(wctx, path, -1, -1); err == nil {
+		t.Error("writer took the lock while readers held it")
+	}
+	r1()
+	r2()
+
+	// A planted symlink or FIFO is rejected without blocking.
+	link := filepath.Join(dir, "link.lock")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadLock(ctx, link, time.Second); err == nil {
+		t.Error("ReadLock followed a symlink")
+	}
+	fifo := filepath.Join(dir, "fifo.lock")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadLock(ctx, fifo, time.Second); err == nil {
+		t.Error("ReadLock accepted a FIFO")
 	}
 }
