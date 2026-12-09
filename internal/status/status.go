@@ -217,7 +217,7 @@ func Check(ctx context.Context, opts Options) *Report {
 	case err == nil:
 	case errors.Is(err, keysync.ErrLocked) || ctx.Err() != nil:
 		consistent = false
-		r.unchecked("A sync or removal was still running after %s; cached key counts were not compared with the last fetch", opts.LockWait)
+		r.unchecked("A sync or removal was still running after %s; cached key counts were not compared with the last fetch, and cached grants missing from the config were not looked for", opts.LockWait)
 	default:
 		consistent = false
 		r.problem("Cannot take the cache lock: %v", err)
@@ -546,7 +546,7 @@ func (r *Report) checkSSHD(ctx context.Context, opts Options, mappings []config.
 			r.problem("Cannot evaluate effective sshd config for %s: %v", u, err)
 			continue
 		}
-		issues := setup.EffectiveSSHDIssues(out, p.Binary)
+		issues := append(setup.EffectiveSSHDIssues(out, p.Binary), pubkeyAuthIssues(out)...)
 		for _, issue := range issues {
 			r.problem("sshd for %s: %s", u, issue)
 		}
@@ -557,6 +557,38 @@ func (r *Report) checkSSHD(ctx context.Context, opts Options, mappings []config.
 	if len(ok) > 0 {
 		r.SSHD = append(r.SSHD, "Effective config uses gh-sks for: "+strings.Join(ok, ", "))
 	}
+}
+
+// pubkeyAuthIssues reports effective sshd settings (from 'sshd -T') under
+// which the keys gh-sks serves are never used: public-key authentication
+// turned off, or AuthenticationMethods lists that all leave it out.
+func pubkeyAuthIssues(sshdT []byte) []string {
+	var issues []string
+	for _, line := range strings.Split(string(sshdT), "\n") {
+		key, val, _ := strings.Cut(strings.TrimSpace(line), " ")
+		val = strings.TrimSpace(val)
+		switch strings.ToLower(key) {
+		case "pubkeyauthentication":
+			if strings.EqualFold(val, "no") {
+				issues = append(issues, "PubkeyAuthentication is no, so the keys gh-sks serves are never used")
+			}
+		case "authenticationmethods":
+			if val == "" || strings.EqualFold(val, "any") {
+				continue
+			}
+			usesKeys := false
+			for _, list := range strings.Fields(val) {
+				for _, method := range strings.Split(list, ",") {
+					m, _, _ := strings.Cut(method, ":")
+					usesKeys = usesKeys || strings.EqualFold(m, "publickey")
+				}
+			}
+			if !usesKeys {
+				issues = append(issues, fmt.Sprintf("AuthenticationMethods %q does not include publickey, so the keys gh-sks serves are never used", val))
+			}
+		}
+	}
+	return issues
 }
 
 // Write prints the report for humans.
@@ -777,13 +809,20 @@ func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping,
 		return
 	}
 	configured := map[string]bool{}
+	mapped := map[string]bool{}
 	for _, m := range mappings {
 		configured[m.LinuxUser+"\x00"+m.GitHubUser] = true
+		mapped[m.LinuxUser] = true
 	}
 	for _, linuxUser := range users {
 		data, err := cache.Read(linuxUser)
 		if err != nil {
-			continue // reported by checkMappings for configured users
+			// checkMappings reports this for mapped Linux users; for
+			// others, keys that may still authorize logins went unseen.
+			if !mapped[linuxUser] {
+				r.problem("Cannot read cached keys for %s, which no mapping covers, so whether they still authorize logins was not checked: %v", linuxUser, err)
+			}
+			continue
 		}
 		counts := map[string]int{}
 		untagged := 0

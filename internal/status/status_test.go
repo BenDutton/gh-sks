@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/keycache"
 	"github.com/BenDutton/gh-sks/internal/setup"
 	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
@@ -1004,4 +1005,53 @@ func TestCacheComments(t *testing.T) {
 	if m := findMapping(t, r, "octocat"); m.CachedKeys != 0 {
 		t.Errorf("CachedKeys = %d, want commented-out keys ignored", m.CachedKeys)
 	}
+}
+
+func TestPubkeyAuthIssues(t *testing.T) {
+	for _, c := range []struct {
+		sshdT string
+		want  int
+	}{
+		{"pubkeyauthentication yes\nauthenticationmethods any\n", 0},
+		{"pubkeyauthentication no\n", 1},
+		{"authenticationmethods publickey,password publickey,keyboard-interactive\n", 0},
+		{"authenticationmethods password keyboard-interactive:pam\n", 1},
+		{"authenticationmethods password publickey:x\n", 0},
+		{"pubkeyauthentication no\nauthenticationmethods password\n", 2},
+	} {
+		if got := pubkeyAuthIssues([]byte(c.sshdT)); len(got) != c.want {
+			t.Errorf("pubkeyAuthIssues(%q) = %q, want %d issue(s)", c.sshdT, got, c.want)
+		}
+	}
+}
+
+// sshd that never tries public keys makes every gh-sks key useless, even
+// when AuthorizedKeysCommand is set correctly.
+func TestPubkeyAuthenticationDisabled(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+	f.sshdT["alice"] += "pubkeyauthentication no\n"
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "sshd for alice: PubkeyAuthentication is no, so the keys gh-sks serves are never used")
+}
+
+// A cache entry status cannot read was not checked for keys that still
+// authorize logins; for a Linux user no mapping covers, nothing else
+// reports it.
+func TestUnreadableUnmappedCacheEntry(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+	// A sparse file over keycache.MaxEntrySize cannot be read, even as root.
+	if err := os.WriteFile(filepath.Join(f.opts.Paths.CacheDir, "dave"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(f.opts.Paths.CacheDir, "dave"), keycache.MaxEntrySize+1); err != nil {
+		t.Fatal(err)
+	}
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "Cannot read cached keys for dave, which no mapping covers")
 }
