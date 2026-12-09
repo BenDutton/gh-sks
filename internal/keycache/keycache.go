@@ -191,6 +191,7 @@ func Active(data []byte, now time.Time) []byte {
 	type line struct {
 		text  string
 		entry Entry
+		id    string // key ID, also for untagged lines; "" if unknown
 	}
 	clean := Clean(data)
 	var live []line
@@ -207,19 +208,22 @@ func Active(data []byte, now time.Time) []byte {
 		if !e.Withheld && strings.HasPrefix(strings.TrimLeft(text, " \t"), "#") {
 			continue
 		}
-		if ok {
-			id := KeyID(e.Key)
-			if !slices.Contains(restrictions[id], e.From) {
-				restrictions[id] = append(restrictions[id], e.From)
-			}
+		// Untagged lines take part in conflicts too, so an untagged copy
+		// of a key can't be served beside a differently restricted one.
+		id := KeyID(e.Key)
+		if !ok {
+			id = untaggedKeyID(text)
 		}
-		live = append(live, line{text, e})
+		if id != "" && !slices.Contains(restrictions[id], e.From) {
+			restrictions[id] = append(restrictions[id], e.From)
+		}
+		live = append(live, line{text, e, id})
 	}
 	var out []byte
 	for _, l := range live {
 		text := l.text
-		id := KeyID(l.entry.Key)
-		if l.entry.Key != "" && len(restrictions[id]) > 1 {
+		id := l.id
+		if id != "" && len(restrictions[id]) > 1 {
 			continue
 		}
 		if l.entry.Withheld {
@@ -234,6 +238,20 @@ func Active(data []byte, now time.Time) []byte {
 		}
 	}
 	return out
+}
+
+// untaggedKeyID returns the key ID of a line without an owner tag, such as
+// a hand-added "[from="..."] <type> <base64>" line, or "" if the line does
+// not start with an SSH key type after its optional from= option.
+func untaggedKeyID(text string) string {
+	fields := strings.Fields(text)
+	if len(fields) > 0 && strings.HasPrefix(fields[0], fromOption) {
+		fields = fields[1:]
+	}
+	if len(fields) < 2 || !validKeyType(fields[0]) {
+		return ""
+	}
+	return fields[0] + " " + fields[1]
 }
 
 // KeyID identifies a public key by its type and base64 blob, ignoring any

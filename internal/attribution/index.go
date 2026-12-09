@@ -19,6 +19,10 @@ type Match struct {
 	// Cached is true if the key is in the cache now. Otherwise the match
 	// comes from the fingerprint history and the key has since been removed.
 	Cached bool
+	// Withheld is true for a cached key that 'gh-sks keys' does not serve
+	// now because the Linux user is granted it under conflicting from=
+	// restrictions.
+	Withheld bool
 	// FirstSeen is when a sync first saw the key, or zero if unknown (the
 	// key predates the history).
 	FirstSeen time.Time
@@ -35,8 +39,15 @@ type Index map[string][]Match
 // when its current period began; its earlier periods become history
 // matches.
 func NewIndex(cache keycache.Cache, historyPath string) (Index, error) {
+	return NewIndexAt(cache, historyPath, time.Now())
+}
+
+// NewIndexAt is NewIndex with Match.Withheld computed as 'gh-sks keys'
+// would serve the cache at now, so a conflict that cleared when one of its
+// grants expired is not reported.
+func NewIndexAt(cache keycache.Cache, historyPath string, now time.Time) (Index, error) {
 	idx := Index{}
-	cached, err := readCache(cache)
+	cached, err := readCache(cache, now)
 	if err != nil {
 		return nil, err
 	}
@@ -48,12 +59,31 @@ func NewIndex(cache keycache.Cache, historyPath string) (Index, error) {
 	}
 	open := openEntries(entries)
 	current := map[int]bool{}
+	// One owner can hold a key through several cached lines, one per from=
+	// restriction. Report it once: served if any line is served, with the
+	// latest expiration among the served lines (or all lines, if none is),
+	// where no expiration is the latest.
+	merged := map[ownerKey]int{} // -> position in idx[fp]
 	for _, c := range cached {
-		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Cached: true}
-		if i, ok := open[ownerKey{c.fp, c.linux, c.github}]; ok {
+		k := ownerKey{c.fp, c.linux, c.github}
+		if pos, dup := merged[k]; dup {
+			m := &idx[c.fp][pos]
+			switch {
+			case m.Withheld && !c.withheld:
+				m.Withheld, m.Expires = false, c.expires
+			case m.Withheld != c.withheld:
+			case m.Expires.IsZero():
+			case c.expires.IsZero() || c.expires.After(m.Expires):
+				m.Expires = c.expires
+			}
+			continue
+		}
+		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Cached: true, Withheld: c.withheld}
+		if i, ok := open[k]; ok {
 			m.FirstSeen = entries[i].FirstSeen
 			current[i] = true
 		}
+		merged[k] = len(idx[c.fp])
 		idx.add(c.fp, m)
 	}
 	for i, h := range entries {
@@ -95,16 +125,17 @@ func (idx Index) Lookup(fp string) []Match {
 }
 
 type cachedEntry struct {
-	fp      string
-	linux   string
-	github  string
-	expires time.Time
+	fp       string
+	linux    string
+	github   string
+	expires  time.Time
+	withheld bool // not served by 'gh-sks keys' now
 }
 
 // readCache parses every cache entry. Entries that are not regular files
 // or are too large are skipped: they cannot be trusted and sshd would not
 // accept keys from them either.
-func readCache(cache keycache.Cache) ([]cachedEntry, error) {
+func readCache(cache keycache.Cache, now time.Time) ([]cachedEntry, error) {
 	users, err := cache.Users()
 	if err != nil {
 		return nil, err
@@ -118,12 +149,20 @@ func readCache(cache keycache.Cache) ([]cachedEntry, error) {
 		if err != nil {
 			return nil, err
 		}
+		// What 'gh-sks keys' would serve now. Expired lines are not
+		// served either; Match.Expires reports those.
+		served := map[[2]string]bool{}
+		for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
+			if e, ok, err := keycache.ParseLine(line); ok && err == nil {
+				served[[2]string{keycache.KeyID(e.Key), e.GitHubUser}] = true
+			}
+		}
 		for _, line := range strings.Split(string(data), "\n") {
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
-			// Withheld keys are attributed too: 'gh-sks keys' can serve
-			// them again at login once their conflict clears.
+			// Withheld keys are attributed too, and marked: 'gh-sks keys'
+			// can serve them again at login once their conflict clears.
 			e, ok, err := keycache.ParseLine(line)
 			if !ok || err != nil {
 				continue
@@ -132,7 +171,8 @@ func readCache(cache keycache.Cache) ([]cachedEntry, error) {
 			if err != nil {
 				continue
 			}
-			out = append(out, cachedEntry{fp: fp, linux: name, github: e.GitHubUser, expires: e.Expires})
+			withheld := !served[[2]string{keycache.KeyID(e.Key), e.GitHubUser}]
+			out = append(out, cachedEntry{fp: fp, linux: name, github: e.GitHubUser, expires: e.Expires, withheld: withheld})
 		}
 	}
 	return out, nil

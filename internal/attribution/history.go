@@ -133,7 +133,7 @@ func recordHistory(path string, cache keycache.Cache, now time.Time, seed bool) 
 	}
 	now = now.UTC().Truncate(time.Second)
 	open := openEntries(entries)
-	cached, err := readCache(cache)
+	cached, err := readCache(cache, now)
 	if err != nil {
 		return err
 	}

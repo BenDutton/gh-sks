@@ -634,3 +634,19 @@ func TestRunDamagedCacheDropsRemovedGrantsDuringOutage(t *testing.T) {
 		t.Errorf("cache = %q, want cleared", got)
 	}
 }
+
+func TestRunClearsEntryThatWouldBeTooLarge(t *testing.T) {
+	opts, cache := setup(t, "alice octocat\n")
+	if _, err := cache.Write("alice", []string{"ssh-rsa OLD github:octocat"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{
+		"octocat": []string{"ssh-ed25519 " + strings.Repeat("A", keycache.MaxEntrySize)},
+	}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want size error")
+	}
+	if got := read(t, cache, "alice"); got != "" {
+		t.Errorf("alice = %q, want cleared", got)
+	}
+}

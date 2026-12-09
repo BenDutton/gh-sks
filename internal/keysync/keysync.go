@@ -267,6 +267,14 @@ func Run(ctx context.Context, opts Options) error {
 			continue
 		}
 		changed, err := opts.Cache.Write(name, keys)
+		if errors.Is(err, keycache.ErrTooLarge) {
+			// Keeping the old entry would keep grants the config has
+			// since removed or tightened. Clear it instead.
+			l.Error("Cached keys would exceed the size limit; clearing them", "keys", len(keys))
+			if _, rmErr := opts.Cache.Write(name, nil); rmErr != nil {
+				err = errors.Join(err, rmErr)
+			}
+		}
 		if err != nil {
 			failed++
 			l.Error("Failed to update cached keys", "err", err)

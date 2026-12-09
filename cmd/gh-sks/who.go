@@ -39,7 +39,7 @@ func (a *app) index(ctx context.Context) (attribution.Index, error) {
 			a.log.Warn("Reading keys without the cache lock; a sync in progress may make results inconsistent", "err", err)
 		}
 	}
-	return attribution.NewIndex(a.cache(), a.paths.HistoryFile)
+	return attribution.NewIndexAt(a.cache(), a.paths.HistoryFile, a.now())
 }
 
 // who looks up a key fingerprint, as sshd logs it, in the local cache and
@@ -84,6 +84,8 @@ func matchStatus(m attribution.Match, now time.Time) string {
 	switch {
 	case !m.Cached:
 		return "removed (last synced " + timeText(m.LastSeen) + ")"
+	case m.Withheld && (m.Expires.IsZero() || now.Before(m.Expires)):
+		return "withheld (conflicting from= restrictions)"
 	case m.Expires.IsZero():
 		return "active"
 	case !now.Before(m.Expires):

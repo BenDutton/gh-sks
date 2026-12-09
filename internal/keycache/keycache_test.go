@@ -314,6 +314,10 @@ func TestActiveReevaluatesWithheldLines(t *testing.T) {
 			`#gh-sks-withheld from="10.8.0.0/16, 203.0.113.7" ssh-ed25519 K github:octocat` + "\n", exp, ""},
 		{"unattributable damaged line", restricted + `#gh-sks-withheld from="10.8.0.0/16` + "\n" + other, exp, other},
 		{"untagged withheld line", "#gh-sks-withheld ssh-ed25519 K\n" + other, exp, other},
+		// An untagged copy is a grant sshd would honor, so it counts as
+		// a conflicting restriction even without an owner.
+		{"untagged unrestricted copy", restricted + "ssh-ed25519 K\n" + "ssh-rsa LEGACY\n", exp, "ssh-rsa LEGACY\n"},
+		{"untagged copy, other restriction", restricted + `from="10.9.0.0/16" ssh-ed25519 K` + "\n" + "ssh-rsa LEGACY\n", exp, "ssh-rsa LEGACY\n"},
 	} {
 		if got := string(Active([]byte(tc.data), tc.now)); got != tc.want {
 			t.Errorf("%s: Active = %q, want %q", tc.name, got, tc.want)

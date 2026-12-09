@@ -544,3 +544,34 @@ func TestSameSecondRecordingClosesRemovedPeriod(t *testing.T) {
 		t.Error("login in the gap attributed with certainty")
 	}
 }
+
+func TestIndexWithheldAndCoalescedEntries(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	soon := now.Add(time.Hour)
+	later := now.Add(48 * time.Hour)
+	restricted := keycache.Entry{Key: keyA, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	open := keycache.Entry{Key: keyA, GitHubUser: "contractor", Withheld: true}
+	// The same owner twice with different restrictions and expiries.
+	b1 := keycache.Entry{Key: keyB, GitHubUser: "octocat", From: "10.8.0.0/16", Expires: soon}
+	b2 := keycache.Entry{Key: keyB, GitHubUser: "octocat", From: "10.8.0.0/16", Expires: later}
+	c := writeCache(t, map[string]string{
+		"deploy": restricted.String() + "\n" + open.String() + "\n" + b1.String() + "\n" + b2.String() + "\n",
+	})
+	idx, err := NewIndexAt(c, filepath.Join(t.TempDir(), "fingerprints"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := idx.Lookup(fpA)
+	if len(got) != 2 {
+		t.Fatalf("Lookup(A) = %+v, want 2 matches", got)
+	}
+	for _, m := range got {
+		if !m.Cached || !m.Withheld {
+			t.Errorf("Lookup(A) match %+v: want cached and withheld", m)
+		}
+	}
+	got = idx.Lookup(fpB)
+	if len(got) != 1 || got[0].Withheld || !got[0].Expires.Equal(later) {
+		t.Errorf("Lookup(B) = %+v, want one served match expiring %v", got, later)
+	}
+}
