@@ -650,3 +650,20 @@ func TestRunClearsEntryThatWouldBeTooLarge(t *testing.T) {
 		t.Errorf("alice = %q, want cleared", got)
 	}
 }
+
+func TestRunDryRunReportsEntryThatWouldBeTooLarge(t *testing.T) {
+	opts, cache := setup(t, "alice octocat\n")
+	if _, err := cache.Write("alice", []string{"ssh-rsa OLD github:octocat"}); err != nil {
+		t.Fatal(err)
+	}
+	opts.DryRun = true
+	opts.Fetcher = fakeFetcher{
+		"octocat": []string{"ssh-ed25519 " + strings.Repeat("A", keycache.MaxEntrySize)},
+	}
+	if err := Run(context.Background(), opts); !errors.Is(err, keycache.ErrTooLarge) {
+		t.Fatalf("Run = %v, want ErrTooLarge", err)
+	}
+	if got, want := read(t, cache, "alice"), "ssh-rsa OLD github:octocat\n"; got != want {
+		t.Errorf("alice = %q, want untouched %q", got, want)
+	}
+}

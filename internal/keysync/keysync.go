@@ -249,6 +249,12 @@ func Run(ctx context.Context, opts Options) error {
 				have, _ = opts.Cache.Read(name)
 			}
 			want := keycache.Render(keys)
+			if len(want) > keycache.MaxEntrySize {
+				failed++
+				l.Error("[dry-run] Cached keys would exceed the size limit; would clear them", "keys", len(keys))
+				errs = append(errs, fmt.Errorf("%s: %w", name, keycache.ErrTooLarge))
+				continue
+			}
 			if string(have) == string(want) {
 				if !hadFailure {
 					unchanged++
