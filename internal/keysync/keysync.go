@@ -155,15 +155,20 @@ func Run(ctx context.Context, opts Options) error {
 
 	pairs := cfg.Pairs()
 
-	// On the first sync with history enabled (such as right after an
-	// upgrade), record the keys already cached before this sync replaces
-	// them, so logins with keys it rotates out can still be attributed.
+	// Record the keys cached before this sync replaces them. On the first
+	// sync with history enabled (such as right after an upgrade) this seeds
+	// the history, so logins with keys it rotates out can still be
+	// attributed. Otherwise it ends the periods of keys that are no longer
+	// served, so refreshing a key that went stale while syncs were stopped
+	// starts a new period instead of bridging the gap.
 	if !opts.DryRun && opts.HistoryPath != "" {
+		record := attribution.RecordHistory
 		if _, err := os.Lstat(opts.HistoryPath); errors.Is(err, fs.ErrNotExist) {
-			seedNow := opts.now()
-			if err := attribution.SeedHistory(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings, seedNow), seedNow); err != nil {
-				log.Warn("Failed to record fingerprint history", "path", opts.HistoryPath, "err", err)
-			}
+			record = attribution.SeedHistory
+		}
+		preNow := opts.now()
+		if err := record(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings, preNow), preNow); err != nil {
+			log.Warn("Failed to record fingerprint history", "path", opts.HistoryPath, "err", err)
 		}
 	}
 

@@ -56,8 +56,14 @@ func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now t
 	}
 	open := openEntries(entries)
 	current := map[int]bool{}
+	// lastRecorded is the most recent recording of the history: a served
+	// key with no open period began being served after it.
+	var lastRecorded time.Time
 	latest := map[ownerKey]int{}
 	for i, e := range entries {
+		if e.LastSeen.After(lastRecorded) {
+			lastRecorded = e.LastSeen
+		}
 		k := ownerKey{e.Fingerprint, e.LinuxUser, e.GitHubUser}
 		if j, ok := latest[k]; !ok || e.LastSeen.After(entries[j].LastSeen) {
 			latest[k] = i
@@ -70,6 +76,12 @@ func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now t
 			if i, ok := open[k]; ok {
 				m.FirstSeen = entries[i].FirstSeen
 				current[i] = true
+			} else {
+				// Served again (say max_stale was raised) or newly
+				// cached since the last recording: it holds the key
+				// from then on, and its earlier periods, if any, stay
+				// history matches.
+				m.FirstSeen = lastRecorded
 			}
 		} else if i, ok := latest[k]; ok {
 			// Its period may still be open if no sync has run since the

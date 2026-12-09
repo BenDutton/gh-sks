@@ -105,6 +105,11 @@ type ownerKey struct{ fp, linux, gh string }
 type Policies func(linuxUser string) keycache.Policy
 
 func (p Policies) serves(c cachedEntry, now time.Time) bool {
+	// An expired cached grant is refused at login even if the mapping has
+	// since been extended, until a sync rewrites it.
+	if !c.expires.IsZero() && !now.Before(c.expires) {
+		return false
+	}
 	if p == nil {
 		return true
 	}
@@ -137,8 +142,11 @@ func RecordHistory(path string, cache keycache.Cache, policies Policies, now tim
 	return recordHistory(path, cache, policies, now, false)
 }
 
-// SeedHistory records the served keys already in the cache when no history
-// exists yet. Their first-seen time is unknown, so it is left unset.
+// SeedHistory records the keys already in the cache when no history exists
+// yet. Their first-seen time is unknown, so it is left unset. Keys no longer
+// served (their mapping removed or expired, or past max_stale) are recorded
+// as closed periods ending now, so logins they made before this sync drops
+// them can still be attributed.
 func SeedHistory(path string, cache keycache.Cache, policies Policies, now time.Time) error {
 	return recordHistory(path, cache, policies, now, true)
 }
@@ -162,7 +170,8 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 		entries[i].Open = false
 	}
 	for _, c := range cached {
-		if !policies.serves(c, now) {
+		served := policies.serves(c, now)
+		if !served && !seed {
 			continue
 		}
 		k := ownerKey{c.fp, c.linux, c.github}
@@ -171,11 +180,13 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 			entries[i].Open = true
 			continue
 		}
-		e := HistoryEntry{Fingerprint: c.fp, LinuxUser: c.linux, GitHubUser: c.github, FirstSeen: now, LastSeen: now, Open: true}
+		e := HistoryEntry{Fingerprint: c.fp, LinuxUser: c.linux, GitHubUser: c.github, FirstSeen: now, LastSeen: now, Open: served}
 		if seed {
 			e.FirstSeen = time.Time{}
 		}
-		open[k] = len(entries)
+		if served {
+			open[k] = len(entries)
+		}
 		entries = append(entries, e)
 	}
 

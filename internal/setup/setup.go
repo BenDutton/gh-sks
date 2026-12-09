@@ -426,6 +426,22 @@ func (in *Installer) ensureConfig(uid, gid int) error {
 	if err := os.Chmod(p.ConfigDir, 0o755); err != nil {
 		return err
 	}
+	// The optional settings file is read by the same unprivileged commands
+	// as the mapping file, so repair an existing one the same way; an
+	// unreadable one would silently fall back to the default max_stale.
+	if p.SettingsFile != "" {
+		f, err := os.OpenFile(p.SettingsFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		switch {
+		case err == nil:
+			err = in.ensureConfigReadable(f, uid, gid, (*os.File).Chown)
+			f.Close()
+			if err != nil {
+				return err
+			}
+		case !errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("opening settings %s: %w", p.SettingsFile, err)
+		}
+	}
 	f, err := os.OpenFile(p.ConfigFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err == nil {
 		defer f.Close()

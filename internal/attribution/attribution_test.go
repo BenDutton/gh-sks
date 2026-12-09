@@ -641,3 +641,99 @@ func TestStaleCachedKeyIsNotAnOwner(t *testing.T) {
 		}
 	}
 }
+
+// A key served again after its period closed (max_stale raised, say) owns
+// it only from the last recording on, not across the gap.
+func TestResumedKeyDoesNotOwnTheGap(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(2 * time.Hour)
+	c := writeCache(t, map[string]string{
+		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "stale", Synced: t1}) + "\n" +
+			keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "fresh", Synced: t2}) + "\n",
+	})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	if err := os.WriteFile(hist, []byte(
+		fpA+" deploy stale - "+t1.Format(time.RFC3339)+" closed\n"+
+			fpA+" deploy fresh - "+t2.Format(time.RFC3339)+" open\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := NewIndex(c, hist, nil, t2.Add(time.Minute)) // both served now
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		at   time.Time
+		want []string
+	}{
+		{t1.Add(-time.Hour), []string{"fresh", "stale"}},
+		{t1.Add(30 * time.Minute), []string{"fresh"}}, // the gap
+		{t2.Add(time.Second), []string{"fresh", "stale"}},
+	} {
+		ms, _ := idx.LookupAt(fpA, "deploy", tc.at)
+		var names []string
+		for _, m := range ms {
+			names = append(names, m.GitHubUser)
+		}
+		slices.Sort(names)
+		names = slices.Compact(names)
+		if !slices.Equal(names, tc.want) {
+			t.Errorf("owners at %v = %v, want %v", tc.at, names, tc.want)
+		}
+	}
+}
+
+// A cached grant past its expiration is refused at login even if a current
+// mapping (extended by hand, say) grants the pair, so it owns nothing.
+func TestExpiredCachedGrantIsNotServed(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	c := writeCache(t, map[string]string{
+		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "contractor", Synced: t1, Expires: t1.Add(time.Hour)}) + "\n",
+	})
+	grantAll := Policies(func(string) keycache.Policy {
+		return func(string) (config.MaxStale, bool) { return config.MaxStale(-1), true }
+	})
+	idx, err := NewIndex(c, "", grantAll, t1.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 || got[0].Served {
+		t.Errorf("Lookup = %+v, want one unserved match", got)
+	}
+}
+
+// Seeding keeps keys that are cached but no longer served as closed
+// periods, since the sync that follows drops them from the cache.
+func TestSeedHistoryKeepsUnservedKeys(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	c := writeCache(t, map[string]string{
+		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "gone"}) + "\n" +
+			keycache.Line(keycache.Entry{Key: keyB, GitHubUser: "kept"}) + "\n",
+	})
+	policies := Policies(func(string) keycache.Policy {
+		return func(gh string) (config.MaxStale, bool) { return config.MaxStale(-1), gh == "kept" }
+	})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	if err := SeedHistory(hist, c, policies, now); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := now.Format(time.RFC3339)
+	for _, want := range []string{fpA + " deploy gone - " + ts + " closed", fpB + " deploy kept - " + ts + " open"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("history lacks %q:\n%s", want, b)
+		}
+	}
+	// A later recording does not keep unserved keys.
+	if err := os.Remove(hist); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordHistory(hist, c, policies, now); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(hist); strings.Contains(string(b), "gone") {
+		t.Errorf("RecordHistory recorded an unserved key:\n%s", b)
+	}
+}

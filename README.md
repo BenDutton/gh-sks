@@ -128,7 +128,7 @@ Versions without `max_stale` support likewise skip `max_stale=` lines as malform
 If sync keeps failing (GitHub unreachable, DNS or proxy broken, timer disabled), gh-sks would otherwise serve the last keys it cached indefinitely, including a key a user has since removed from GitHub. To prevent that, each GitHub user's cached keys stop being served once they haven't been refreshed by a successful sync within `max_stale`.
 
 - **Default:** `7d`. It applies to every mapping unless you set something else.
-- **Global setting:** put `max_stale = <duration>` in `/etc/gh-sks/gh-sks.conf` (create it if needed; `#` comments allowed):
+- **Global setting:** put `max_stale = <duration>` in `/etc/gh-sks/gh-sks.conf` (create it if needed; `#` comments allowed). The `gh-sks` service user must be able to read it, like the mapping file (for example `root:gh-sks` mode `0640`); `gh-sks install` fixes the permissions of an existing file, and a file the service cannot read falls back to the 7-day default with a warning in the sync log:
   ```
   max_stale = 72h
   ```

@@ -27,21 +27,24 @@ const readLockTimeout = 10 * time.Second
 // index loads the cache and fingerprint history under a shared cache lock,
 // so a sync committing at the same time cannot show a key's new owner
 // before the history records when that owner got it. If the lock cannot be
-// taken the index is still built, with a warning. policies judges which
-// cached keys logins accept now.
-func (a *app) index(ctx context.Context, policies attribution.Policies) (attribution.Index, error) {
+// taken the index is still built, with a warning. The mapping file and
+// settings are read under the same lock, and returned, so the index and the
+// statuses shown judge cached keys as logins did at that moment.
+func (a *app) index(ctx context.Context) (attribution.Index, func(linuxUser string) keycache.Policy, error) {
 	if a.paths.CacheLock != "" {
 		unlock, err := keysync.ReadLock(ctx, a.paths.CacheLock, readLockTimeout)
 		switch {
 		case err == nil:
 			defer unlock()
 		case ctx.Err() != nil:
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		default:
 			a.log.Warn("Reading keys without the cache lock; a sync in progress may make results inconsistent", "err", err)
 		}
 	}
-	return attribution.NewIndex(a.cache(), a.paths.HistoryFile, policies, a.now())
+	policies := a.loginPolicies()
+	idx, err := attribution.NewIndex(a.cache(), a.paths.HistoryFile, policies, a.now())
+	return idx, policies, err
 }
 
 // who looks up a key fingerprint, as sshd logs it, in the local cache and
@@ -54,8 +57,7 @@ func (a *app) who(ctx context.Context, args []string) error {
 	if !ok {
 		return usageError(fmt.Sprintf("%q is not a SHA256 key fingerprint (for example SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8)", args[0]))
 	}
-	policyFor := a.loginPolicies() // one read of the config for all users
-	idx, err := a.index(ctx, policyFor)
+	idx, policyFor, err := a.index(ctx)
 	if err != nil {
 		return err
 	}
@@ -132,7 +134,7 @@ func (a *app) logins(ctx context.Context, args []string) error {
 		fmt.Fprintf(a.stdout, "No SSH public-key logins in the journal (--since %s).\n", *since)
 		return nil
 	}
-	idx, err := a.index(ctx, a.loginPolicies())
+	idx, _, err := a.index(ctx)
 	if err != nil {
 		return err
 	}

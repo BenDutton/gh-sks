@@ -853,3 +853,31 @@ func TestRunHistoryEndsAtMaxStale(t *testing.T) {
 		t.Errorf("history = %q, want %q", b, closed)
 	}
 }
+
+// When syncs stop for longer than max_stale and then succeed, the refreshed
+// key starts a new period rather than extending the old one over the time
+// it was not served.
+func TestRunHistoryDoesNotBridgeStaleGap(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	opts, _ := setup(t, "deploy flaky max_stale=1h\n")
+	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	opts.Fetcher = fakeFetcher{"flaky": []string{key}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	later := testNow.Add(2 * time.Hour) // no sync ran in between
+	opts.Now = func() time.Time { return later }
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(opts.HistoryPath)
+	for _, want := range []string{
+		fp + " deploy flaky " + testNow.Format(time.RFC3339) + " " + testNow.Format(time.RFC3339) + " closed",
+		fp + " deploy flaky " + later.Format(time.RFC3339) + " " + later.Format(time.RFC3339) + " open",
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("history lacks %q:\n%s", want, b)
+		}
+	}
+}
