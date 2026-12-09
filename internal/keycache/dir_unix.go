@@ -23,6 +23,11 @@ func checkDir(dir string) error {
 	return nil
 }
 
+// OpenRegular opens a file in the service-writable state directory for
+// reading with the same protections as cache entries: symlinks, FIFOs and
+// other non-regular files are rejected with ErrNotRegular.
+func OpenRegular(path string) (*os.File, error) { return openEntry(path) }
+
 // openEntry opens a cache entry for reading without following a symlink and
 // rejects anything that is not a regular file, so a planted link or FIFO can
 // never make a reader disclose or block on another file.

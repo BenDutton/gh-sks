@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 	"strings"
+	"time"
 
+	"github.com/BenDutton/gh-sks/internal/attribution"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/keycache"
 )
@@ -15,6 +19,12 @@ type RemoveOptions struct {
 	ConfigPath    string
 	Cache         keycache.Cache
 	CacheLockPath string // see Options.CacheLockPath
+	// HistoryPath, if set and the history exists, is updated after the
+	// keys are revoked so their ownership period ends now. Otherwise a
+	// re-add synced before the next scheduled sync would extend the old
+	// period across the time access was revoked.
+	HistoryPath string
+	Logger      *slog.Logger
 	// AsCacheOwner, when set, runs fn with the credentials of the account
 	// that owns the cache. Remove uses it for everything that touches the
 	// cache directory (taking the lock and rewriting the entry) so a root
@@ -69,6 +79,20 @@ func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, er
 	}
 	if err := asOwner(func() error { return revoke(opts.Cache, m) }); err != nil {
 		return true, &RevokeError{Mapping: m, Err: err}
+	}
+	if opts.HistoryPath != "" {
+		// Attribution is a convenience: a failure here must not undo or
+		// hide a successful revocation. A missing history is left for the
+		// next sync to seed, so cached keys keep an unknown start.
+		err := asOwner(func() error {
+			if _, err := os.Lstat(opts.HistoryPath); err != nil {
+				return nil
+			}
+			return attribution.RecordHistory(opts.HistoryPath, opts.Cache, time.Now())
+		})
+		if err != nil && opts.Logger != nil {
+			opts.Logger.Warn("Failed to update fingerprint history", "path", opts.HistoryPath, "err", err)
+		}
 	}
 	return true, nil
 }
