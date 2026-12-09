@@ -36,6 +36,7 @@ sudo gh-sks add <linux_user> <github_user> --from 10.8.0.0/16,203.0.113.7
                                                 # allow logins only from these addresses
 sudo gh-sks remove <linux_user> <github_user>   # revoke access immediately (works offline)
 gh-sks list                                     # list current mappings
+gh-sks check [<file>|-]                         # validate a mapping file
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
 gh-sks keys <linux_user>                        # show cached keys for a user
@@ -58,6 +59,48 @@ ubuntu defunkt
 deploy torvalds
 deploy contractor expires=2025-06-30T17:00:00Z
 deploy ci from=10.8.0.0/16,203.0.113.7
+```
+
+### Checking the mapping file
+
+Sync skips a malformed line with only a journal warning, so a typo silently drops that grant. `gh-sks check` validates a file before it goes live, using the same parser as sync:
+
+```bash
+gh-sks check                                    # check /etc/gh-sks/github_authorized_users
+gh-sks check path/to/github_authorized_users    # check another file
+gh-sks check - < github_authorized_users        # read from stdin
+```
+
+It needs no root and doesn't touch the cache, the sshd config or GitHub. Each problem is printed as `<file>:<line>: <error|warning>: <message>`.
+
+- **Errors** are lines sync would skip: the wrong number of fields, an invalid Linux or GitHub username, an unknown or repeated `key=value` field, or a value that doesn't parse, such as a bad `expires=` timestamp.
+- **Warnings** are valid lines that are probably a mistake: a `<linux_user> <github_user>` pair listed more than once, a grant that has already expired, a Linux user that doesn't exist on this machine, and mappings to privileged accounts (`root`, user ID 0, or members of `sudo` or `wheel`).
+
+Accounts and group memberships are looked up with `getent` and `id`, so users from LDAP, SSSD and other account services count. If a lookup fails for any reason other than the account not existing, or `getent` or `id` isn't installed so only the local files could be read, `check` warns that it couldn't finish that check rather than passing it silently.
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | No errors (warnings allowed) |
+| 1 | At least one error, or any warning with `--strict` |
+| 2 | The file couldn't be read, or the arguments were wrong |
+
+Options: `--strict` fails on warnings too, `--quiet` (`-q`) prints nothing and only sets the exit status, and `--no-local` skips the checks against this machine's accounts, for a file prepared on another host or in CI.
+
+In CI, or anywhere the file is prepared away from the server:
+
+```bash
+gh-sks check --no-local --strict config/github_authorized_users
+```
+
+With Ansible, `validate` checks the new file before it replaces the old one:
+
+```yaml
+- name: Install gh-sks mappings
+  ansible.builtin.template:
+    src: github_authorized_users.j2
+    dest: /etc/gh-sks/github_authorized_users
+    mode: "0644"
+    validate: gh-sks check --quiet %s
 ```
 
 ### Temporary access
@@ -88,7 +131,8 @@ sudo gh-sks add deploy contractor --from 10.8.0.0/16,203.0.113.7
 - **Changing it:** run `gh-sks add` again for the same pair to replace the restriction, or without `--from` to remove it. Like `--expires`, re-adding sets both options at once, so pass both if you want to keep both. `gh-sks list` shows each mapping's restriction (`any` when unrestricted).
 - **Applying changes:** the restriction is stored with the cached keys, so a change takes effect at the next successful sync, or right away with `sudo gh-sks sync`. If GitHub is unreachable during a sync, the cached keys are kept and updated with the new restriction.
 - **The same key in several mappings:** sshd accepts a key if *any* of its lines permits the connection, so an unrestricted (or differently restricted) copy of a key would silently widen a restricted one. If one Linux user would receive the same public key from mappings with different restrictions (no restriction counts as one), gh-sks serves **none** of that key's lines and logs a warning naming the key's fingerprint, the GitHub users and the restrictions. The withheld lines stay in the cache as `#gh-sks-withheld` comments, which sshd ignores, so the key stays withheld even if a later sync can't reach GitHub for one of its owners. If a conflicting grant expires or is revoked with `gh-sks remove`, `gh-sks keys` serves the remaining grant's lines again at the next login, without waiting for a sync. This covers the same pair listed twice with different `from=` values and two GitHub accounts that share a key. Make the `from=` values agree, or remove one mapping, to restore access. A key that only appears under mappings with identical restrictions is served normally, and an expired mapping does not count.
-- **Invalid values:** `gh-sks add` refuses them. A line with an invalid `from=` in the file is skipped during sync with a warning that says why, so that mapping grants no access.
+- **Manual keys:** the restriction only covers keys gh-sks serves. A copy of the same key in `~/.ssh/authorized_keys` without `from=` still lets it log in from anywhere, so remove or restrict such copies yourself.
+- **Invalid values:** `gh-sks add` refuses them, and `gh-sks check` reports them. A line with an invalid `from=` in the file is skipped during sync with a warning that says why, so that mapping grants no access.
 
 **Downgrading:** older gh-sks versions do not check expirations at login and serve the cache as-is. They skip `expires=` lines in the config as malformed, so their first successful sync removes temporary grants. Until then, cached temporary keys keep working past their expiration. Before installing an older version, remove the `expires=` lines (or the temporary mappings) and run `sudo gh-sks sync`, or clear the cache with `sudo rm -f /var/lib/gh-sks/keys/*`.
 

@@ -203,6 +203,39 @@ func TestAddUpdatesExpiration(t *testing.T) {
 	}
 }
 
+func TestParseKeepsLineNumbers(t *testing.T) {
+	in := "# c\nalice octocat\n\ncarol\nbob defunkt expires=2030-01-01T00:00:00Z\ndave ghost expires=x expires=y\nerin ghost color=red\n"
+	f, err := Parse(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.Lines, []int{2, 5}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("Lines = %v, want %v", got, want)
+	}
+	want := []struct {
+		line int
+		text string
+		err  string
+	}{
+		{4, "carol", "got 1 field"},
+		{6, "dave ghost expires=x expires=y", "invalid expiration"},
+		{7, "erin ghost color=red", `unknown field "color"`},
+	}
+	if len(f.Malformed) != len(want) {
+		t.Fatalf("Malformed = %v", f.Malformed)
+	}
+	for i, w := range want {
+		got := f.Malformed[i]
+		if got.Line != w.line || got.Text != w.text || !strings.Contains(got.Err.Error(), w.err) {
+			t.Errorf("Malformed[%d] = %d %q %v; want %d %q ...%s...", i, got.Line, got.Text, got.Err, w.line, w.text, w.err)
+		}
+	}
+	f, _ = Parse(strings.NewReader("a b expires=2030-01-01T00:00:00Z expires=2030-01-01T00:00:00Z\n"))
+	if len(f.Malformed) != 1 || !strings.Contains(f.Malformed[0].Err.Error(), `duplicate field "expires"`) {
+		t.Errorf("duplicate expires: %v", f.Malformed)
+	}
+}
+
 func TestParseFrom(t *testing.T) {
 	for in, want := range map[string]string{
 		"10.8.0.0/16":                    "10.8.0.0/16",
@@ -262,7 +295,7 @@ func TestParseMappingsWithFrom(t *testing.T) {
 		t.Fatalf("mappings = %v, malformed = %v", f.Mappings, f.Malformed)
 	}
 	for _, bad := range f.Malformed {
-		if bad.Err == nil || bad.Line == "" {
+		if bad.Err == nil || bad.Text == "" || bad.Line == 0 {
 			t.Errorf("malformed line without reason: %+v", bad)
 		}
 	}
@@ -344,18 +377,12 @@ func TestParseFromLimitsEntries(t *testing.T) {
 	}
 }
 
-func TestParseOverlongLines(t *testing.T) {
-	// A line that fits the reader but exceeds MaxFromEntries is skipped as
-	// malformed; the rest of the file still loads.
-	in := "alice octocat from=" + strings.TrimSuffix(strings.Repeat("10.0.0.0/8,", 8192), ",") + "\nbob defunkt\n"
+func TestParseOverlongFrom(t *testing.T) {
+	// A hand-edited list beyond MaxFromEntries that still fits the line
+	// limit is skipped as malformed; the rest of the file still loads.
+	in := "alice octocat from=" + strings.TrimSuffix(strings.Repeat("10.0.0.0/8,", 4096), ",") + "\nbob defunkt\n"
 	f, err := Parse(strings.NewReader(in))
-	if err != nil || len(f.Mappings) != 1 || len(f.Malformed) != 1 {
-		t.Errorf("Parse = %d mappings, %d malformed, %v", len(f.Mappings), len(f.Malformed), err)
-	}
-	// One beyond the reader limit fails the read rather than silently
-	// dropping the lines after it.
-	in = "alice octocat from=" + strings.Repeat("10.0.0.0/8,", maxLine/11+1) + "\nbob defunkt\n"
-	if _, err := Parse(strings.NewReader(in)); err == nil {
-		t.Error("Parse accepted a line beyond the reader limit")
+	if err != nil || len(f.Mappings) != 1 || len(f.Malformed) != 1 || !strings.Contains(f.Malformed[0].Err.Error(), "too many source addresses") {
+		t.Errorf("Parse = %d mappings, %v, %v", len(f.Mappings), f.Malformed, err)
 	}
 }

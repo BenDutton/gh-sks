@@ -1,8 +1,9 @@
 // Package config reads and edits the gh-sks mapping file.
 //
-// The file contains one
-// "<linux_user> <github_username> [expires=<RFC 3339>] [from=<addresses>]"
-// mapping per line. Blank lines and lines starting with # are ignored.
+// The file contains one "<linux_user> <github_username> [key=value ...]"
+// mapping per line. Blank lines and lines starting with # are ignored. The
+// optional key=value fields may appear in any order; Fields lists the keys
+// that are recognised.
 package config
 
 import (
@@ -100,19 +101,8 @@ var expiryRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]
 func FormatExpiry(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
 // MaxFromEntries caps a source address list so a mapping line stays far
-// below the line length the mapping file reader accepts.
+// below the line length the mapping file reader accepts (64 KiB).
 const MaxFromEntries = 256
-
-// maxLine is the longest mapping file line the reader accepts. A line within
-// MaxFromEntries is at most about 11 KB; the margin lets an over-long
-// hand-edited line be reported as malformed instead of failing the read.
-const maxLine = 1 << 20
-
-func newScanner(r io.Reader) *bufio.Scanner {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(nil, maxLine)
-	return sc
-}
 
 // ParseFrom parses a comma-separated list of IPv4/IPv6 addresses and CIDR
 // ranges, such as 10.8.0.0/16,203.0.113.7, and returns it in canonical form:
@@ -203,14 +193,52 @@ func (m Mapping) Equal(o Mapping) bool {
 
 // File is the parsed content of a mapping file.
 type File struct {
-	Mappings  []Mapping
-	Malformed []BadLine
+	Mappings []Mapping
+	// Lines[i] is the 1-based line number of Mappings[i].
+	Lines []int
+	// Malformed lists the lines that are neither a mapping, a comment nor
+	// blank. They grant nothing.
+	Malformed []LineError
 }
 
-// BadLine is a mapping file line that could not be parsed.
-type BadLine struct {
-	Line string
+// LineError describes a malformed line of a mapping file.
+type LineError struct {
+	Line int    // 1-based line number
+	Text string // the line as written
 	Err  error
+}
+
+func (e LineError) Error() string { return fmt.Sprintf("line %d: %v", e.Line, e.Err) }
+
+func (e LineError) Unwrap() error { return e.Err }
+
+// Field describes an optional key=value field of a mapping line.
+type Field struct {
+	Key string
+	// Set validates value and stores it in m.
+	Set func(m *Mapping, value string) error
+}
+
+// Fields is the registry of optional key=value fields. A line with any other
+// key is malformed.
+var Fields = []Field{
+	{Key: "expires", Set: func(m *Mapping, v string) (err error) {
+		m.Expires, err = ParseExpiry(v)
+		return err
+	}},
+	{Key: "from", Set: func(m *Mapping, v string) (err error) {
+		m.From, err = ParseFrom(v)
+		return err
+	}},
+}
+
+func lookupField(key string) (Field, bool) {
+	for _, f := range Fields {
+		if f.Key == key {
+			return f, true
+		}
+	}
+	return Field{}, false
 }
 
 var githubUserRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
@@ -237,46 +265,50 @@ func parseLine(line string) (m Mapping, skip bool, err error) {
 		return Mapping{}, true, nil
 	}
 	fields := strings.Fields(trimmed)
-	if len(fields) < 2 || len(fields) > 4 {
-		return Mapping{}, false, fmt.Errorf("expected 2 to 4 fields, got %d", len(fields))
+	if len(fields) < 2 {
+		return Mapping{}, false, fmt.Errorf("expected <linux_user> <github_user> [key=value ...], got 1 field")
 	}
 	m, err = NewMapping(fields[0], fields[1])
 	if err != nil {
 		return Mapping{}, false, err
 	}
-	// The optional fields may appear in either order, each at most once.
-	var haveExpires, haveFrom bool
-	for _, f := range fields[2:] {
-		if v, ok := strings.CutPrefix(f, ExpiresPrefix); ok && !haveExpires {
-			haveExpires = true
-			if m.Expires, err = ParseExpiry(v); err != nil {
-				return Mapping{}, false, err
-			}
-		} else if v, ok := strings.CutPrefix(f, FromPrefix); ok && !haveFrom {
-			haveFrom = true
-			if m.From, err = ParseFrom(v); err != nil {
-				return Mapping{}, false, err
-			}
-		} else {
-			return Mapping{}, false, fmt.Errorf("unexpected field %q", f)
+	seen := map[string]bool{}
+	for _, kv := range fields[2:] {
+		key, val, ok := strings.Cut(kv, "=")
+		if !ok {
+			return Mapping{}, false, fmt.Errorf("unexpected field %q: want key=value", kv)
+		}
+		f, known := lookupField(key)
+		if !known {
+			return Mapping{}, false, fmt.Errorf("unknown field %q", key)
+		}
+		if seen[key] {
+			return Mapping{}, false, fmt.Errorf("duplicate field %q", key)
+		}
+		seen[key] = true
+		if err := f.Set(&m, val); err != nil {
+			return Mapping{}, false, err
 		}
 	}
 	return m, false, nil
 }
 
-// Parse reads mappings from r.
+// Parse reads mappings from r. Malformed lines are recorded in
+// File.Malformed rather than returned as an error, so one bad line never
+// stops the other mappings from working; the error is only for reading r.
 func Parse(r io.Reader) (File, error) {
 	var f File
-	sc := newScanner(r)
-	for sc.Scan() {
+	sc := bufio.NewScanner(r)
+	for n := 1; sc.Scan(); n++ {
 		line := sc.Text()
 		m, skip, err := parseLine(line)
 		switch {
 		case skip:
 		case err != nil:
-			f.Malformed = append(f.Malformed, BadLine{Line: line, Err: err})
+			f.Malformed = append(f.Malformed, LineError{Line: n, Text: line, Err: err})
 		default:
 			f.Mappings = append(f.Mappings, m)
+			f.Lines = append(f.Lines, n)
 		}
 	}
 	return f, sc.Err()
@@ -325,7 +357,7 @@ func Add(path string, m Mapping) (AddResult, error) {
 	}
 	var out bytes.Buffer
 	found, changed := false, false
-	sc := newScanner(bytes.NewReader(data))
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {
@@ -373,7 +405,7 @@ func Remove(path string, m Mapping) (bool, error) {
 	}
 	var out bytes.Buffer
 	removed := false
-	sc := newScanner(bytes.NewReader(data))
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {

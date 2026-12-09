@@ -96,7 +96,7 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("reading config: %w", err)
 	}
 	for _, bad := range cfg.Malformed {
-		log.Warn("Skipping malformed config line", "line", bad.Line, "err", bad.Err)
+		log.Warn("Skipping malformed config line", "line", bad.Line, "text", bad.Text, "err", bad.Err)
 	}
 	if len(cfg.Mappings) == 0 {
 		log.Info("No mappings configured", "config", opts.ConfigPath)
