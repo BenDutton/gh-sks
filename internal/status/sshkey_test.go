@@ -1,6 +1,8 @@
 package status
 
 import (
+	"crypto/ecdh"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"os"
@@ -74,5 +76,61 @@ func TestValidKeyAcceptsGeneratedKeys(t *testing.T) {
 		if line := strings.TrimSpace(string(pub)); !validKey(line + " github:octocat") {
 			t.Errorf("generated %s key rejected: %s", typ, line)
 		}
+	}
+}
+
+// sshd reads the key where the entry puts it; a valid pair in the comment
+// of a malformed entry must not make it count.
+func TestValidKeyPosition(t *testing.T) {
+	ed := wire([]byte("ssh-ed25519"), make([]byte, 32))
+	for _, c := range []struct {
+		line string
+		want bool
+	}{
+		{"ssh-ed25519 not-base64!! ssh-ed25519 " + ed + " github:octocat", false},
+		{"ssh-rsa " + ed + " ssh-ed25519 " + ed, false},
+		{`command="echo a b",no-pty ssh-ed25519 ` + ed + " github:octocat", true},
+		{`command="say \"hi there\"" ssh-ed25519 ` + ed, true},
+		{`command="unterminated ssh-ed25519 ` + ed, false},
+		{"garbage-options junk ssh-ed25519 " + ed, false},
+	} {
+		if got := validKey(c.line); got != c.want {
+			t.Errorf("validKey(%.70q) = %v, want %v", c.line, got, c.want)
+		}
+	}
+}
+
+// ECDSA blobs can keep valid base64 and field lengths yet carry a curve
+// name or point sshd rejects.
+func TestValidKeyECDSA(t *testing.T) {
+	priv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	point := priv.PublicKey().Bytes()
+	typ := []byte("ecdsa-sha2-nistp256")
+	offCurve := append([]byte(nil), point...)
+	offCurve[len(offCurve)-1] ^= 1
+	for _, c := range []struct {
+		name string
+		blob string
+		want bool
+	}{
+		{"valid", wire(typ, []byte("nistp256"), point), true},
+		{"bogus curve and point", wire(typ, []byte("bogus"), []byte("x")), false},
+		{"curve for another type", wire(typ, []byte("nistp384"), point), false},
+		{"point off the curve", wire(typ, []byte("nistp256"), offCurve), false},
+		{"compressed point", wire(typ, []byte("nistp256"), append([]byte{2}, point[1:33]...)), false},
+		{"sk valid", wire([]byte("sk-ecdsa-sha2-nistp256@openssh.com"), []byte("nistp256"), point, []byte("ssh:")), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			typName := "ecdsa-sha2-nistp256"
+			if strings.HasPrefix(c.name, "sk") {
+				typName = "sk-ecdsa-sha2-nistp256@openssh.com"
+			}
+			if got := validKey(typName + " " + c.blob + " github:octocat"); got != c.want {
+				t.Errorf("validKey = %v, want %v", got, c.want)
+			}
+		})
 	}
 }
