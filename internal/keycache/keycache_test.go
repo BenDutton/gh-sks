@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -140,6 +141,75 @@ func TestLineRoundTrip(t *testing.T) {
 	}
 }
 
+func TestActive(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	data := []byte("ssh-ed25519 PERM github:alice\n" +
+		"ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z\n" +
+		"ssh-ed25519 BAD github:carol expires=junk\n" +
+		"ssh-ed25519 ZERO github:erin expires=0001-01-01T00:00:00Z\n" +
+		"ssh-rsa LEGACY\n" +
+		"ssh-ed25519 NOEOL github:dave")
+
+	before := string(Active(data, exp.Add(-time.Second)))
+	want := "ssh-ed25519 PERM github:alice\n" +
+		"ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z\n" +
+		"ssh-rsa LEGACY\n" +
+		"ssh-ed25519 NOEOL github:dave\n"
+	if before != want {
+		t.Errorf("Active(before) = %q, want %q", before, want)
+	}
+
+	at := string(Active(data, exp))
+	want = "ssh-ed25519 PERM github:alice\nssh-rsa LEGACY\nssh-ed25519 NOEOL github:dave\n"
+	if at != want {
+		t.Errorf("Active(at expiry) = %q, want %q", at, want)
+	}
+	if got := Active(nil, exp); len(got) != 0 {
+		t.Errorf("Active(nil) = %q", got)
+	}
+}
+
+func TestReadRejectsOversizedEntry(t *testing.T) {
+	c := Cache{Dir: filepath.Join(t.TempDir(), "keys"), UID: -1, GID: -1}
+	if err := os.MkdirAll(c.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(c.Dir, "alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(MaxEntrySize + 1); err != nil { // sparse
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := c.Read("alice"); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("Read(oversized) err = %v, want ErrTooLarge", err)
+	}
+	// Write replaces it rather than failing.
+	if changed, err := c.Write("alice", []string{"ssh-ed25519 A"}); err != nil || !changed {
+		t.Fatalf("Write over oversized = %v, %v", changed, err)
+	}
+	if got, err := c.Read("alice"); err != nil || string(got) != "ssh-ed25519 A\n" {
+		t.Errorf("Read after Write = %q, %v", got, err)
+	}
+}
+
+// Write refuses content Read would reject, keeping the current entry, so a
+// sync can never leave sshd an entry it cannot read.
+func TestWriteRejectsOversizedContent(t *testing.T) {
+	c := Cache{Dir: filepath.Join(t.TempDir(), "keys"), UID: -1, GID: -1}
+	if _, err := c.Write("alice", []string{"ssh-ed25519 A"}); err != nil {
+		t.Fatal(err)
+	}
+	big := []string{"ssh-ed25519 " + strings.Repeat("A", MaxEntrySize)}
+	if changed, err := c.Write("alice", big); !errors.Is(err, ErrTooLarge) || changed {
+		t.Errorf("Write(oversized) = %v, %v; want ErrTooLarge", changed, err)
+	}
+	if got, err := c.Read("alice"); err != nil || string(got) != "ssh-ed25519 A\n" {
+		t.Errorf("entry after rejected write = %q, %v", got, err)
+	}
+}
+
 func TestEntryWithFromRoundTrip(t *testing.T) {
 	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
@@ -196,34 +266,6 @@ func TestActiveKeepsFromAndDropsDamagedOnes(t *testing.T) {
 	want = `from="10.8.0.0/16" ssh-ed25519 VPN github:alice` + "\n"
 	if got := string(Active(data, exp)); got != want {
 		t.Errorf("Active(at expiry) = %q, want %q", got, want)
-	}
-}
-
-func TestActive(t *testing.T) {
-	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
-	data := []byte("ssh-ed25519 PERM github:alice\n" +
-		"ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z\n" +
-		"ssh-ed25519 BAD github:carol expires=junk\n" +
-		"ssh-ed25519 ZERO github:erin expires=0001-01-01T00:00:00Z\n" +
-		"ssh-rsa LEGACY\n" +
-		"ssh-ed25519 NOEOL github:dave")
-
-	before := string(Active(data, exp.Add(-time.Second)))
-	want := "ssh-ed25519 PERM github:alice\n" +
-		"ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z\n" +
-		"ssh-rsa LEGACY\n" +
-		"ssh-ed25519 NOEOL github:dave\n"
-	if before != want {
-		t.Errorf("Active(before) = %q, want %q", before, want)
-	}
-
-	at := string(Active(data, exp))
-	want = "ssh-ed25519 PERM github:alice\nssh-rsa LEGACY\nssh-ed25519 NOEOL github:dave\n"
-	if at != want {
-		t.Errorf("Active(at expiry) = %q, want %q", at, want)
-	}
-	if got := Active(nil, exp); len(got) != 0 {
-		t.Errorf("Active(nil) = %q", got)
 	}
 }
 

@@ -1,0 +1,169 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/BenDutton/gh-sks/internal/attribution"
+	"github.com/BenDutton/gh-sks/internal/keysync"
+)
+
+// errNoMatch makes who exit 1 without logging, after printing its own
+// message to stderr.
+var errNoMatch = errors.New("no match")
+
+// readLockTimeout bounds how long who and logins wait for a sync or remove
+// to finish committing before reading without the lock.
+const readLockTimeout = 10 * time.Second
+
+// index loads the cache and fingerprint history under a shared cache lock,
+// so a sync committing at the same time cannot show a key's new owner
+// before the history records when that owner got it. If the lock cannot be
+// taken the index is still built, with a warning.
+func (a *app) index(ctx context.Context) (attribution.Index, error) {
+	if a.paths.CacheLock != "" {
+		unlock, err := keysync.ReadLock(ctx, a.paths.CacheLock, readLockTimeout)
+		switch {
+		case err == nil:
+			defer unlock()
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		default:
+			a.log.Warn("Reading keys without the cache lock; a sync in progress may make results inconsistent", "err", err)
+		}
+	}
+	return attribution.NewIndex(a.cache(), a.paths.HistoryFile)
+}
+
+// who looks up a key fingerprint, as sshd logs it, in the local cache and
+// fingerprint history. It never contacts GitHub.
+func (a *app) who(ctx context.Context, args []string) error {
+	if len(args) != 1 {
+		return usageError("usage: gh-sks who <SHA256 fingerprint>")
+	}
+	fp, ok := attribution.NormalizeFingerprint(args[0])
+	if !ok {
+		return usageError(fmt.Sprintf("%q is not a SHA256 key fingerprint (for example SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8)", args[0]))
+	}
+	idx, err := a.index(ctx)
+	if err != nil {
+		return err
+	}
+	// One line per Linux and GitHub user: the current grant if cached,
+	// otherwise the most recent removed period (Lookup sorts these first).
+	matches := slices.DeleteFunc(idx.Lookup(fp), func() func(attribution.Match) bool {
+		seen := map[[2]string]bool{}
+		return func(m attribution.Match) bool {
+			k := [2]string{m.LinuxUser, m.GitHubUser}
+			dup := seen[k]
+			seen[k] = true
+			return dup
+		}
+	}())
+	if len(matches) == 0 {
+		fmt.Fprintf(a.stderr, "gh-sks: no key managed by gh-sks has fingerprint %s\n", fp)
+		return errNoMatch
+	}
+	now := a.now()
+	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tSTATUS")
+	for _, m := range matches {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now))
+	}
+	return tw.Flush()
+}
+
+func matchStatus(m attribution.Match, now time.Time) string {
+	switch {
+	case !m.Cached:
+		return "removed (last synced " + timeText(m.LastSeen) + ")"
+	case m.Expires.IsZero():
+		return "active"
+	case !now.Before(m.Expires):
+		return "expired " + timeText(m.Expires)
+	default:
+		return "active until " + timeText(m.Expires)
+	}
+}
+
+func timeText(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+// logins reads sshd's "Accepted publickey" messages from the journal and
+// attributes each to the GitHub user whose key was used. Logging sshd's own
+// success message, rather than AuthorizedKeysCommand calls, avoids counting
+// key probes that never authenticate.
+func (a *app) logins(ctx context.Context, args []string) error {
+	const loginsUsage = usageError("usage: gh-sks logins [--since <time>]")
+	fset := flag.NewFlagSet("logins", flag.ContinueOnError)
+	fset.SetOutput(io.Discard)
+	since := fset.String("since", "-24h", "")
+	if err := fset.Parse(args); err != nil || fset.NArg() != 0 || strings.TrimSpace(*since) == "" {
+		return loginsUsage
+	}
+	// Read the journal before the cache and history, so ownership changes
+	// that preceded any login read here are already in the index.
+	logins, err := attribution.ReadLogins(ctx, a.journal, *since)
+	if err != nil {
+		return err
+	}
+	if len(logins) == 0 {
+		fmt.Fprintf(a.stdout, "No SSH public-key logins in the journal (--since %s).\n", *since)
+		return nil
+	}
+	idx, err := a.index(ctx)
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "TIME\tLINUX USER\tGITHUB USER\tFROM")
+	for _, l := range logins {
+		ts := "-"
+		if !l.Time.IsZero() {
+			ts = timeText(l.Time)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", ts, l.LinuxUser, loginOwner(idx, l), l.From)
+	}
+	return tw.Flush()
+}
+
+// loginOwner names the GitHub user(s) whose key was used for a login,
+// judged by who held the key at the login's time. Owners mapped to the Linux
+// user that logged in are preferred. A key that has since been removed is
+// marked "(removed)", and "(uncertain)" is added when the login came after
+// the last sync that saw the key, so it may already have been removed. Keys
+// gh-sks does not manage, or did not yet manage then, are "unknown".
+func loginOwner(idx attribution.Index, l attribution.Login) string {
+	matches, certain := idx.LookupAt(l.Fingerprint, l.LinuxUser, l.Time)
+	var names []string
+	seen := map[string]bool{}
+	for _, m := range matches {
+		// A cached match for a user sorts first and supersedes a history one.
+		if seen[m.GitHubUser] {
+			continue
+		}
+		seen[m.GitHubUser] = true
+		var notes []string
+		if !m.Cached {
+			notes = append(notes, "removed")
+		}
+		if !certain {
+			notes = append(notes, "uncertain")
+		}
+		name := m.GitHubUser
+		if len(notes) > 0 {
+			name += " (" + strings.Join(notes, ", ") + ")"
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return "unknown"
+	}
+	return strings.Join(names, ",")
+}

@@ -40,6 +40,8 @@ gh-sks check [<file>|-]                         # validate a mapping file
 sudo gh-sks sync                                # sync keys now (runs every 15m automatically)
 sudo gh-sks sync --dry-run                      # preview changes without writing
 gh-sks keys <linux_user>                        # show cached keys for a user
+gh-sks who <fingerprint>                        # show who owns a key fingerprint
+sudo gh-sks logins [--since <time>]             # show recent logins and their GitHub users
 sudo gh-sks update                              # update to the latest release
 sudo gh-sks uninstall                           # remove gh-sks, timer, sshd config, and cache
 ```
@@ -139,6 +141,39 @@ sudo gh-sks add deploy contractor --from 10.8.0.0/16,203.0.113.7
 Older versions also skip `from=` lines as malformed, so their first successful sync removes source-restricted mappings and their keys. Until then they serve the cached keys as-is; because the restriction is stored as the `from="..."` key option, sshd keeps enforcing it. If you want to keep these users' access on an older version, remove the `from=` field (accepting unrestricted logins) before downgrading and run `sudo gh-sks sync`.
 
 Older versions also don't withhold keys with conflicting restrictions. If a restricted mapping shares a key with an unrestricted mapping for the same Linux user, an older version skips the restricted mapping but still serves the key, without `from=`, through the unrestricted one. Before downgrading, remove the unrestricted mappings that share keys with restricted ones (the sync warnings name them) and run `sudo gh-sks sync`.
+
+### Who logged in?
+
+When several GitHub users share one Linux account, sshd's log shows only the key fingerprint:
+
+```
+Accepted publickey for deploy from 203.0.113.7 port 51234 ssh2: ED25519 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+```
+
+`gh-sks who` maps a fingerprint (with or without the `SHA256:` prefix) to the Linux and GitHub users it belongs to. It reads only the local cache, so it works offline, and it exits with status 1 when no key matches:
+
+```bash
+gh-sks who SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+```
+
+`gh-sks logins` reads sshd's `Accepted publickey` messages from the systemd journal (the last 24 hours by default) and attributes each one:
+
+```bash
+sudo gh-sks logins --since "2026-12-01"
+```
+
+```
+TIME                  LINUX USER  GITHUB USER  FROM
+2026-12-08T14:02:11Z  deploy      contractor   203.0.113.7
+2026-12-08T15:40:02Z  deploy      unknown      198.51.100.4
+```
+
+- `--since` takes anything `journalctl --since` accepts, such as `today`, `-2h`, or `2026-12-01 09:00`.
+- Entries are matched by sshd's syslog identifier (`sshd`, or `sshd-session` on OpenSSH 9.8+), so it works whether the service is named `ssh` or `sshd`. It needs no change to the sshd config.
+- Reading other services' journal entries needs root or membership in the `adm` or `systemd-journal` group. If sshd logs only to syslog (`/var/log/auth.log`, `/var/log/secure`), copy the fingerprint from there into `gh-sks who`.
+- Keys not managed by gh-sks, such as those in `~/.ssh/authorized_keys`, show as `unknown`.
+- Each sync records the fingerprints it cached, and each period during which a key was cached, in `/var/lib/gh-sks/fingerprints`. Entries are kept for 180 days after they were last seen.
+- Each login is matched against who held the key at that time, so a key that moved from one GitHub account to another is attributed to the account that had it. A key that was removed and added back is attributed only for the periods it was cached. Logins made with a key that has since been revoked are still attributed and marked `(removed)`. They are also marked `(uncertain)` when the login came after the last sync that saw the key, since the key may already have been removed by then.
 
 ## Requirements
 
