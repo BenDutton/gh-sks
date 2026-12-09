@@ -25,10 +25,10 @@ type Match struct {
 	// Served is true for a cached key that logins accept now. A key kept in
 	// the cache past its max_stale, or whose mapping is gone, is not.
 	Served bool
-	// StartUnknown is true for a served key with no open period in the
-	// history: it began being served (again) after the last recording, at a
-	// time no sync has recorded. FirstSeen is the earliest it could have.
-	StartUnknown bool
+	// MaybeSince, if set, is the earliest the period may have begun: the key
+	// was served (again) at some time between MaybeSince and FirstSeen that
+	// no recording saw, so logins in between are uncertain.
+	MaybeSince time.Time
 	// FirstSeen is when a sync first saw the key, or zero if unknown (the
 	// key predates the history).
 	FirstSeen time.Time
@@ -61,18 +61,14 @@ func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now t
 	open := openEntries(entries)
 	current := map[int]bool{}
 	// lastRecorded is the most recent recording of the history: a served
-	// key with no open period began being served after it.
+	// key with no period at all began being served after it.
 	var lastRecorded time.Time
-	latest := map[ownerKey]int{}
-	for i, e := range entries {
+	for _, e := range entries {
 		if e.LastSeen.After(lastRecorded) {
 			lastRecorded = e.LastSeen
 		}
-		k := ownerKey{e.Fingerprint, e.LinuxUser, e.GitHubUser}
-		if j, ok := latest[k]; !ok || e.LastSeen.After(entries[j].LastSeen) {
-			latest[k] = i
-		}
 	}
+	latest := latestEntries(entries)
 	for _, c := range cached {
 		k := ownerKey{c.fp, c.linux, c.github}
 		served, until := policies.serves(c, now)
@@ -80,7 +76,7 @@ func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now t
 		switch i, hasLatest := latest[k]; {
 		case served:
 			if i, ok := open[k]; ok {
-				m.FirstSeen = entries[i].FirstSeen
+				m.FirstSeen, m.MaybeSince = entries[i].FirstSeen, entries[i].MaybeSince
 				current[i] = true
 				break
 			}
@@ -88,22 +84,25 @@ func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now t
 				break // no history: the start is unknown, as before
 			}
 			// Served again (say max_stale was raised) or newly cached
-			// since the last recording. It may hold the key from the
-			// end of its last period (or the last recording, if it has
-			// none) on, but not when it started, so logins it covers in
-			// that interval are uncertain. Its earlier periods stay
-			// history matches.
-			m.StartUnknown = true
-			m.FirstSeen = lastRecorded
+			// since the last recording. It holds the key now, and may
+			// have since the end of its last period (or the last
+			// recording, if it has none), so logins in between are
+			// uncertain. Its earlier periods stay history matches.
+			m.FirstSeen, m.MaybeSince = now, lastRecorded
 			if hasLatest {
-				m.FirstSeen = entries[i].LastSeen
+				m.MaybeSince = entries[i].LastSeen
 			}
 		case hasLatest:
-			// Its period may still be open if no sync has run since the
-			// key stopped being served. It ends when logins stopped
-			// accepting it, if known, else at the last recording.
-			m.FirstSeen = entries[i].FirstSeen
-			m.LastSeen = endOf(entries[i].LastSeen, until, now)
+			m.FirstSeen, m.MaybeSince = entries[i].FirstSeen, entries[i].MaybeSince
+			m.LastSeen = entries[i].LastSeen
+			if entries[i].Open {
+				// No sync has run since the key stopped being served.
+				// Its period ends when logins stopped accepting it, if
+				// known, else at the last recording. A closed period
+				// keeps the end it was recorded with: today's policy
+				// says nothing about an earlier one.
+				m.LastSeen = endOf(m.LastSeen, until, now)
+			}
 			current[i] = true
 		default:
 			m.LastSeen = endOf(time.Time{}, until, now)
@@ -112,7 +111,7 @@ func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now t
 	}
 	for i, h := range entries {
 		if !current[i] {
-			idx.add(h.Fingerprint, Match{LinuxUser: h.LinuxUser, GitHubUser: h.GitHubUser, FirstSeen: h.FirstSeen, LastSeen: h.LastSeen})
+			idx.add(h.Fingerprint, Match{LinuxUser: h.LinuxUser, GitHubUser: h.GitHubUser, FirstSeen: h.FirstSeen, MaybeSince: h.MaybeSince, LastSeen: h.LastSeen})
 		}
 	}
 	return idx, nil
@@ -213,18 +212,26 @@ func rankAt(all []Match, t time.Time) ([]Match, bool) {
 		return all, true
 	}
 	var held, after []Match
+	unsure := false
 	for _, m := range all {
-		if !m.FirstSeen.IsZero() && t.Before(m.FirstSeen) {
+		// A period counts from FirstSeen, or from MaybeSince if it may have
+		// begun earlier, in which case logins before FirstSeen are uncertain.
+		start := m.FirstSeen
+		if !m.MaybeSince.IsZero() {
+			start = m.MaybeSince
+		}
+		if !start.IsZero() && t.Before(start) {
 			continue
 		}
 		if (m.Cached && m.Served) || !t.After(m.LastSeen) {
 			held = append(held, m)
+			unsure = unsure || (!m.MaybeSince.IsZero() && t.Before(m.FirstSeen))
 		} else {
 			after = append(after, m)
 		}
 	}
 	if len(held) > 0 {
-		return held, !slices.ContainsFunc(held, func(m Match) bool { return m.StartUnknown })
+		return held, !unsure
 	}
 	// No period covers t: the likeliest owner is whoever was seen most
 	// recently before it, since later periods have already been excluded.

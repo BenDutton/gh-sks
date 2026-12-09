@@ -163,6 +163,32 @@ func (p Pairs) Grants(linuxUser, githubUser string, now time.Time) bool {
 	return false
 }
 
+// ServedUntil reports whether logins accept the pair's keys last synced at
+// synced at now, by the same rules as Policy, and if not, when they stopped:
+// each line serves until the earlier of its expiration and its max_stale
+// cutoff, and the pair is served until the latest of those. until is zero
+// when the pair has no line, as when its keys stopped being served is then
+// not known.
+func (p Pairs) ServedUntil(linuxUser, githubUser string, synced time.Time, s Settings, now time.Time) (served bool, until time.Time) {
+	lines := p[keyOf(linuxUser, githubUser)]
+	global := s.MaxStale.Or(DefaultMaxStale)
+	for _, m := range lines {
+		end := m.Expires
+		if limit := m.MaxStale.Or(global); limit.Enabled() && !synced.IsZero() {
+			if cut := synced.Add(limit.Duration()); end.IsZero() || cut.Before(end) {
+				end = cut
+			}
+		}
+		if end.IsZero() || now.Before(end) {
+			return true, time.Time{}
+		}
+		if end.After(until) {
+			until = end
+		}
+	}
+	return false, until
+}
+
 // Policy returns the login policy for linuxUser's cached keys at now: the
 // limit for each GitHub user and whether a current mapping grants it. Its
 // type is keycache.Policy, which this package cannot name.

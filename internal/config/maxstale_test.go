@@ -267,3 +267,40 @@ func TestLoadRejectsFIFO(t *testing.T) {
 		}
 	}
 }
+
+// ServedUntil agrees with Policy on whether keys are served, and says when
+// they stopped from every line, expired ones included.
+func TestServedUntil(t *testing.T) {
+	synced := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	at := func(h int) time.Time { return synced.Add(time.Duration(h) * time.Hour) }
+	for _, tc := range []struct {
+		config string
+		now    time.Time
+		served bool
+		until  time.Time
+	}{
+		{"alice octocat max_stale=1h\n", at(3), false, at(1)},
+		{"alice octocat\n", at(3), true, time.Time{}},
+		// An expiring line with max_stale off outlasts a permanent 1h line.
+		{"alice octocat max_stale=off expires=2026-12-01T12:00:00Z\nalice octocat max_stale=1h\n", at(3), false, at(2)},
+		{"alice octocat max_stale=off expires=2026-12-01T12:00:00Z\nalice octocat max_stale=1h\n", at(1), true, time.Time{}},
+		{"alice octocat max_stale=1h\nalice octocat max_stale=off expires=2026-12-01T12:00:00Z\n", at(3), false, at(2)},
+		// The earlier of expiration and cutoff ends a line.
+		{"alice octocat max_stale=1h expires=2026-12-01T13:00:00Z\n", at(3), false, at(1)},
+		{"# removed\n", at(3), false, time.Time{}},
+	} {
+		f, err := Parse(strings.NewReader(tc.config))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pairs := f.Pairs()
+		served, until := pairs.ServedUntil("alice", "octocat", synced, Settings{}, tc.now)
+		if served != tc.served || !until.Equal(tc.until) {
+			t.Errorf("%q at %v: ServedUntil = %v, %v; want %v, %v", tc.config, tc.now, served, until, tc.served, tc.until)
+		}
+		limit, granted := pairs.Policy("alice", Settings{}, tc.now)("octocat")
+		if policyServes := granted && !limit.Stale(synced, tc.now); policyServes != served {
+			t.Errorf("%q at %v: Policy serves = %v, ServedUntil = %v", tc.config, tc.now, policyServes, served)
+		}
+	}
+}

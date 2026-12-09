@@ -39,13 +39,17 @@ type HistoryEntry struct {
 	// FirstSeen is when a sync first saw the key, or zero if it was already
 	// cached when the history began (so the start is unknown).
 	FirstSeen time.Time
-	LastSeen  time.Time
+	// MaybeSince, if set, is the earliest the period may have begun: the
+	// key was served again (say max_stale was raised) at some time between
+	// MaybeSince and FirstSeen that no recording saw.
+	MaybeSince time.Time
+	LastSeen   time.Time
 	// Open is true if the key was still cached at the last recording, so
 	// the next recording extends this period rather than starting one.
 	Open bool
 }
 
-const historyHeader = "# gh-sks fingerprint history: <fingerprint> <linux_user> <github_user> <first_seen|-> <last_seen> <open|closed>\n"
+const historyHeader = "# gh-sks fingerprint history: <fingerprint> <linux_user> <github_user> <first_seen|-|maybe_since~first_seen> <last_seen> <open|closed>\n"
 
 // ReadHistory reads the fingerprint history. A missing file is empty.
 // Malformed lines are skipped.
@@ -81,9 +85,16 @@ func ReadHistory(path string) (entries []HistoryEntry, err error) {
 		if !ok || !keycache.ValidUser(f[1]) || f[2] == "" {
 			continue
 		}
-		var first time.Time
+		var first, maybe time.Time
 		if f[3] != "-" {
-			if first, err = time.Parse(time.RFC3339, f[3]); err != nil {
+			firstText := f[3]
+			if m, fs, ok := strings.Cut(f[3], "~"); ok {
+				if maybe, err = time.Parse(time.RFC3339, m); err != nil {
+					continue
+				}
+				firstText = fs
+			}
+			if first, err = time.Parse(time.RFC3339, firstText); err != nil {
 				continue
 			}
 		}
@@ -91,44 +102,43 @@ func ReadHistory(path string) (entries []HistoryEntry, err error) {
 		if err != nil {
 			continue
 		}
-		entries = append(entries, HistoryEntry{Fingerprint: fp, LinuxUser: f[1], GitHubUser: strings.ToLower(f[2]), FirstSeen: first.UTC(), LastSeen: last.UTC(), Open: f[5] == "open"})
+		entries = append(entries, HistoryEntry{Fingerprint: fp, LinuxUser: f[1], GitHubUser: strings.ToLower(f[2]), FirstSeen: first.UTC(), MaybeSince: maybe.UTC(), LastSeen: last.UTC(), Open: f[5] == "open"})
 	}
 	return entries, nil
 }
 
 type ownerKey struct{ fp, linux, gh string }
 
-// Policies gives each Linux user's login policy, as 'gh-sks keys' applies
-// it. A key cached for a Linux user is only owned while its policy serves
-// it: a key kept past its max_stale, or whose mapping is gone, cannot be
-// used to log in. A nil Policies, or a nil policy, serves every key.
-type Policies func(linuxUser string) keycache.Policy
+// Policies reports whether logins accept, at now, the keys a GitHub user
+// had cached for a Linux user that were last synced at synced, as 'gh-sks
+// keys' decides it, and if not, when they stopped (zero if unknown, as when
+// the mapping was removed). A key is only owned while it is served: one kept
+// past its max_stale, or whose mapping is gone, cannot be used to log in. A
+// nil Policies serves every key whose cached grant has not expired.
+type Policies func(linuxUser, githubUser string, synced, now time.Time) (served bool, until time.Time)
 
-// serves reports whether logins accept c at now. For a key they refuse
-// because its grant expired or it passed max_stale, until is when that
-// happened, so a login made before it is still attributed to the key; it
-// is zero when the end is not known (the mapping was removed).
+// serves reports whether logins accept c at now and, if not, when they
+// stopped: the earlier of its cached grant's expiration and the end the
+// policies give, so a login before then is still attributed to the key.
 func (p Policies) serves(c cachedEntry, now time.Time) (served bool, until time.Time) {
 	// An expired cached grant is refused at login even if the mapping has
 	// since been extended, until a sync rewrites it.
-	if !c.expires.IsZero() && !now.Before(c.expires) {
-		return false, c.expires
+	served = c.expires.IsZero() || now.Before(c.expires)
+	if !served {
+		until = c.expires
 	}
 	if p == nil {
-		return true, time.Time{}
+		return served, until
 	}
-	policy := p(c.linux)
-	if policy == nil {
-		return true, time.Time{}
-	}
-	limit, granted := policy(c.github)
+	ok, end := p(c.linux, c.github, c.synced, now)
 	switch {
-	case !granted:
-		return false, time.Time{}
-	case limit.Stale(c.synced, now):
-		return false, c.synced.Add(limit.Duration())
+	case ok:
+	case served:
+		served, until = false, end
+	case !end.IsZero() && end.Before(until):
+		until = end
 	}
-	return true, time.Time{}
+	return served, until
 }
 
 // endOf returns when a period that was last seen served at last ended,
@@ -141,6 +151,19 @@ func endOf(last, until, now time.Time) time.Time {
 		return until.UTC().Truncate(time.Second)
 	}
 	return last
+}
+
+// latestEntries returns, for each owner, the index of its most recent
+// period.
+func latestEntries(entries []HistoryEntry) map[ownerKey]int {
+	latest := map[ownerKey]int{}
+	for i, e := range entries {
+		k := ownerKey{e.Fingerprint, e.LinuxUser, e.GitHubUser}
+		if j, ok := latest[k]; !ok || e.LastSeen.After(entries[j].LastSeen) {
+			latest[k] = i
+		}
+	}
+	return latest
 }
 
 // openEntries returns, for each owner, the index of its open period, if any.
@@ -157,11 +180,11 @@ func openEntries(entries []HistoryEntry) map[ownerKey]int {
 // RecordHistory notes that every key now in the cache and served by
 // policies was seen at now: an owner that was served at the previous
 // recording has its period extended, and any other starts a new period. A
-// key that is still cached but no longer served ends its period, so a login
-// is never attributed to it. Periods that ended more than HistoryRetention
-// ago are dropped.
+// key that is still cached but no longer served ends its period when it
+// stopped being served, so a later login is never attributed to it. Periods
+// that ended more than HistoryRetention ago are dropped.
 func RecordHistory(path string, cache keycache.Cache, policies Policies, now time.Time) error {
-	return recordHistory(path, cache, policies, now, false)
+	return recordHistory(path, cache, policies, now, recordAll)
 }
 
 // SeedHistory records the keys already in the cache when no history exists
@@ -171,10 +194,28 @@ func RecordHistory(path string, cache keycache.Cache, policies Policies, now tim
 // is known), so logins they made before this sync drops them can still be
 // attributed.
 func SeedHistory(path string, cache keycache.Cache, policies Policies, now time.Time) error {
-	return recordHistory(path, cache, policies, now, true)
+	return recordHistory(path, cache, policies, now, recordSeed)
 }
 
-func recordHistory(path string, cache keycache.Cache, policies Policies, now time.Time, seed bool) error {
+// CloseHistory ends the periods of cached keys that policies no longer
+// serve, and leaves every other period as it was. Call it before the cache
+// or the policies change (a sync's commit, an edit of the mapping file), so
+// a key that stopped being served under the old policy is not credited with
+// the time in between, and periods of keys the change removes keep their
+// last recorded sighting.
+func CloseHistory(path string, cache keycache.Cache, policies Policies, now time.Time) error {
+	return recordHistory(path, cache, policies, now, recordClose)
+}
+
+type recordMode int
+
+const (
+	recordAll recordMode = iota
+	recordSeed
+	recordClose
+)
+
+func recordHistory(path string, cache keycache.Cache, policies Policies, now time.Time, mode recordMode) error {
 	entries, err := ReadHistory(path)
 	// A symlink, special file or oversized file planted at path is
 	// replaced, not followed: the atomic rename below swaps the directory
@@ -184,45 +225,51 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 	}
 	now = now.UTC().Truncate(time.Second)
 	open := openEntries(entries)
+	latest := latestEntries(entries)
 	cached, err := readCache(cache)
 	if err != nil {
 		return err
 	}
 	// Every period closes unless its key is still cached and served now.
-	for i := range entries {
-		entries[i].Open = false
+	if mode != recordClose {
+		for i := range entries {
+			entries[i].Open = false
+		}
 	}
 	for _, c := range cached {
 		served, until := policies.serves(c, now)
 		k := ownerKey{c.fp, c.linux, c.github}
-		if !served {
+		i, isOpen := open[k]
+		switch {
+		case !served && isOpen:
 			// The period ends when logins stopped accepting the key, which
 			// may be after the last recording (at a max_stale cutoff).
-			if i, ok := open[k]; ok {
-				entries[i].LastSeen = endOf(entries[i].LastSeen, until, now)
-				delete(open, k)
-				continue
+			entries[i].LastSeen = endOf(entries[i].LastSeen, until, now)
+			entries[i].Open = false
+			delete(open, k)
+		case !served && mode == recordSeed:
+			e := HistoryEntry{Fingerprint: c.fp, LinuxUser: c.linux, GitHubUser: c.github, LastSeen: endOf(time.Time{}, until, now)}
+			if e.LastSeen.IsZero() {
+				e.LastSeen = now
 			}
-			if !seed {
-				continue
-			}
-		}
-		if i, ok := open[k]; ok {
+			entries = append(entries, e)
+		case !served, mode == recordClose:
+		case isOpen:
 			entries[i].LastSeen = now
 			entries[i].Open = true
-			continue
-		}
-		e := HistoryEntry{Fingerprint: c.fp, LinuxUser: c.linux, GitHubUser: c.github, FirstSeen: now, LastSeen: now, Open: served}
-		if !served && !until.IsZero() && until.Before(now) {
-			e.LastSeen = until.UTC().Truncate(time.Second)
-		}
-		if seed {
-			e.FirstSeen = time.Time{}
-		}
-		if served {
+		default:
+			e := HistoryEntry{Fingerprint: c.fp, LinuxUser: c.linux, GitHubUser: c.github, FirstSeen: now, LastSeen: now, Open: true}
+			if mode == recordSeed {
+				e.FirstSeen = time.Time{}
+			} else if j, ok := latest[k]; ok && !c.synced.IsZero() && !c.synced.After(entries[j].LastSeen) {
+				// The same keys, cached before the last period ended, are
+				// served again: a policy change, at a time between that
+				// end and now that no recording saw.
+				e.MaybeSince = entries[j].LastSeen
+			}
 			open[k] = len(entries)
+			entries = append(entries, e)
 		}
-		entries = append(entries, e)
 	}
 
 	cutoff := now.Add(-HistoryRetention)
@@ -234,6 +281,9 @@ func recordHistory(path string, cache keycache.Cache, policies Policies, now tim
 		first := "-"
 		if !e.FirstSeen.IsZero() {
 			first = e.FirstSeen.Format(time.RFC3339)
+			if !e.MaybeSince.IsZero() {
+				first = e.MaybeSince.Format(time.RFC3339) + "~" + first
+			}
 		}
 		state := "closed"
 		if e.Open {

@@ -158,16 +158,17 @@ func Run(ctx context.Context, opts Options) error {
 	// Record the keys cached before this sync replaces them. On the first
 	// sync with history enabled (such as right after an upgrade) this seeds
 	// the history, so logins with keys it rotates out can still be
-	// attributed. Otherwise it ends the periods of keys that are no longer
-	// served, so refreshing a key that went stale while syncs were stopped
-	// starts a new period instead of bridging the gap.
+	// attributed. Otherwise it only ends the periods of keys that are no
+	// longer served, so refreshing a key that went stale while syncs were
+	// stopped starts a new period instead of bridging the gap. Other
+	// periods keep their last sighting: a key this sync finds gone from
+	// GitHub was last seen by the previous sync, not now.
 	if !opts.DryRun && opts.HistoryPath != "" {
-		record := attribution.RecordHistory
+		record := attribution.CloseHistory
 		if _, err := os.Lstat(opts.HistoryPath); errors.Is(err, fs.ErrNotExist) {
 			record = attribution.SeedHistory
 		}
-		preNow := opts.now()
-		if err := record(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings, preNow), preNow); err != nil {
+		if err := record(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings), opts.now()); err != nil {
 			log.Warn("Failed to record fingerprint history", "path", opts.HistoryPath, "err", err)
 		}
 	}
@@ -344,8 +345,7 @@ func Run(ctx context.Context, opts Options) error {
 	if !opts.DryRun && opts.HistoryPath != "" {
 		// Attribution is a convenience: failing to record it must not fail
 		// the sync that keeps logins working.
-		recordNow := opts.now()
-		if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings, recordNow), recordNow); err != nil {
+		if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings), opts.now()); err != nil {
 			log.Warn("Failed to update fingerprint history", "path", opts.HistoryPath, "err", err)
 		}
 	}
@@ -391,11 +391,11 @@ func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]con
 // loadSettings reads the global settings, falling back to the built-in
 // defaults if the file cannot be read in full. Problems are logged when log
 // is non-nil.
-// historyPolicies judges cached keys as logins do at now, so the fingerprint
-// history ends a key's period once logins stop accepting it.
-func historyPolicies(pairs config.Pairs, settings config.Settings, now time.Time) attribution.Policies {
-	return func(linuxUser string) keycache.Policy {
-		return pairs.Policy(linuxUser, settings, now)
+// historyPolicies judges cached keys as logins do, so the fingerprint
+// history ends a key's period when logins stopped accepting it.
+func historyPolicies(pairs config.Pairs, settings config.Settings) attribution.Policies {
+	return func(linuxUser, githubUser string, synced, now time.Time) (bool, time.Time) {
+		return pairs.ServedUntil(linuxUser, githubUser, synced, settings, now)
 	}
 }
 

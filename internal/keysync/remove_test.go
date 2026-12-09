@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -415,5 +416,40 @@ func TestAddWaitsForCacheLock(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(opts.ConfigPath); string(data) != "alice octocat max_stale=off\n" {
 		t.Errorf("config after Add = %q", data)
+	}
+}
+
+// Add closes, under the old mapping file, the period of a key it had stopped
+// serving, and starts the period the edit restores at the edit, marked as
+// possibly earlier (a hand edit may have restored it first).
+func TestAddRecordsHistoryAroundTheEdit(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	// Add records at the real time: the key was synced 3h ago under a 1h
+	// limit, and last recorded then.
+	synced := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
+	cutoff := synced.Add(time.Hour)
+	opts, _ := setupRemove(t, "alice octocat max_stale=1h\n", map[string][]string{
+		"alice": {keycache.Line(keycache.Entry{Key: key, GitHubUser: "octocat", Synced: synced})},
+	})
+	hist := filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	ts := synced.Format(time.RFC3339)
+	if err := os.WriteFile(hist, []byte(fp+" alice octocat "+ts+" "+ts+" open\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ro := removeOpts(opts)
+	ro.HistoryPath = hist
+	m := mapping(t, "alice", "octocat")
+	m.MaxStale = config.MaxStaleOff
+	if _, err := Add(context.Background(), ro, m); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(hist)
+	got := string(b)
+	if want := fp + " alice octocat " + ts + " " + cutoff.Format(time.RFC3339) + " closed"; !strings.Contains(got, want) {
+		t.Errorf("history lacks %q:\n%s", want, got)
+	}
+	if want := fp + " alice octocat " + cutoff.Format(time.RFC3339) + "~"; !strings.Contains(got, want) || !strings.Contains(got, " open\n") {
+		t.Errorf("history lacks a resumed open period starting %q:\n%s", want, got)
 	}
 }

@@ -30,20 +30,20 @@ const readLockTimeout = 10 * time.Second
 // taken the index is still built, with a warning. The mapping file and
 // settings are read under the same lock, and returned, so the index and the
 // statuses shown judge cached keys as logins did at that moment.
-func (a *app) index(ctx context.Context) (attribution.Index, func(linuxUser string) keycache.Policy, error) {
+func (a *app) index(ctx context.Context) (attribution.Index, policySnapshot, error) {
 	if a.paths.CacheLock != "" {
 		unlock, err := keysync.ReadLock(ctx, a.paths.CacheLock, readLockTimeout)
 		switch {
 		case err == nil:
 			defer unlock()
 		case ctx.Err() != nil:
-			return nil, nil, ctx.Err()
+			return nil, policySnapshot{}, ctx.Err()
 		default:
 			a.log.Warn("Reading keys without the cache lock; a sync in progress may make results inconsistent", "err", err)
 		}
 	}
-	policies := a.loginPolicies()
-	idx, err := attribution.NewIndex(a.cache(), a.paths.HistoryFile, policies, a.now())
+	policies := a.policies()
+	idx, err := attribution.NewIndex(a.cache(), a.paths.HistoryFile, policies.history(), policies.now)
 	return idx, policies, err
 }
 
@@ -57,7 +57,7 @@ func (a *app) who(ctx context.Context, args []string) error {
 	if !ok {
 		return usageError(fmt.Sprintf("%q is not a SHA256 key fingerprint (for example SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8)", args[0]))
 	}
-	idx, policyFor, err := a.index(ctx)
+	idx, policies, err := a.index(ctx)
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func (a *app) who(ctx context.Context, args []string) error {
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tSTATUS")
 	for _, m := range matches {
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now, policyFor(m.LinuxUser)))
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now, policies.login(m.LinuxUser)))
 	}
 	return tw.Flush()
 }

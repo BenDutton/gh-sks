@@ -572,18 +572,7 @@ func TestStaleCachedKeyIsNotAnOwner(t *testing.T) {
 		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "stale", Synced: t1}) + "\n" +
 			keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "fresh", Synced: t1}) + "\n",
 	})
-	hour, err := config.ParseMaxStale("1h")
-	if err != nil {
-		t.Fatal(err)
-	}
-	policies := Policies(func(linuxUser string) keycache.Policy {
-		return func(githubUser string) (config.MaxStale, bool) {
-			if githubUser == "stale" {
-				return hour, true
-			}
-			return config.MaxStale(-1), true // off
-		}
-	})
+	policies := policiesFor(t, "deploy stale max_stale=1h\ndeploy fresh max_stale=off\n")
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	if err := RecordHistory(hist, c, policies, t1); err != nil {
 		t.Fatal(err)
@@ -700,9 +689,7 @@ func TestExpiredCachedGrantIsNotServed(t *testing.T) {
 	c := writeCache(t, map[string]string{
 		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "contractor", Synced: t1, Expires: t1.Add(time.Hour)}) + "\n",
 	})
-	grantAll := Policies(func(string) keycache.Policy {
-		return func(string) (config.MaxStale, bool) { return config.MaxStale(-1), true }
-	})
+	grantAll := policiesFor(t, "deploy contractor max_stale=off\n")
 	idx, err := NewIndex(c, "", grantAll, t1.Add(2*time.Hour))
 	if err != nil {
 		t.Fatal(err)
@@ -720,9 +707,7 @@ func TestSeedHistoryKeepsUnservedKeys(t *testing.T) {
 		"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "gone"}) + "\n" +
 			keycache.Line(keycache.Entry{Key: keyB, GitHubUser: "kept"}) + "\n",
 	})
-	policies := Policies(func(string) keycache.Policy {
-		return func(gh string) (config.MaxStale, bool) { return config.MaxStale(-1), gh == "kept" }
-	})
+	policies := policiesFor(t, "deploy kept max_stale=off\n")
 	hist := filepath.Join(t.TempDir(), "fingerprints")
 	if err := SeedHistory(hist, c, policies, now); err != nil {
 		t.Fatal(err)
@@ -746,5 +731,121 @@ func TestSeedHistoryKeepsUnservedKeys(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(hist); strings.Contains(string(b), "gone") {
 		t.Errorf("RecordHistory recorded an unserved key:\n%s", b)
+	}
+}
+
+// policiesFor judges cached keys by a mapping file's text, as sync does.
+func policiesFor(t *testing.T, mappings string) Policies {
+	t.Helper()
+	f, err := config.Parse(strings.NewReader(mappings))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs := f.Pairs()
+	return func(linuxUser, githubUser string, synced, now time.Time) (bool, time.Time) {
+		return pairs.ServedUntil(linuxUser, githubUser, synced, config.Settings{}, now)
+	}
+}
+
+// readHist returns the history file's contents.
+func readHist(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// A period ends when logins stopped accepting the key by every line of the
+// mapping file, expired ones included, and at the earlier of the max_stale
+// cutoff and the cached grant's expiration.
+func TestHistoryEndsWhenServiceEnded(t *testing.T) {
+	synced := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	at := func(h int) time.Time { return synced.Add(time.Duration(h) * time.Hour) }
+	for _, tc := range []struct {
+		name, mappings string
+		expires        time.Time
+		end            time.Time
+	}{
+		{"an expiring line with max_stale off outlasts a 1h line",
+			"deploy u max_stale=off expires=2026-12-01T12:00:00Z\ndeploy u max_stale=1h\n", time.Time{}, at(2)},
+		{"cutoff before the cached expiration",
+			"deploy u max_stale=1h expires=2026-12-01T15:00:00Z\n", at(3), at(1)},
+		{"cached expiration before the cutoff",
+			"deploy u max_stale=5h\n", at(3), at(3)},
+	} {
+		c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "u", Synced: synced, Expires: tc.expires}) + "\n"})
+		hist := filepath.Join(t.TempDir(), "fingerprints")
+		policies := policiesFor(t, tc.mappings)
+		if err := RecordHistory(hist, c, policies, synced); err != nil {
+			t.Fatal(err)
+		}
+		if err := RecordHistory(hist, c, policies, at(6)); err != nil {
+			t.Fatal(err)
+		}
+		want := fpA + " deploy u " + synced.Format(time.RFC3339) + " " + tc.end.Format(time.RFC3339) + " closed"
+		if got := readHist(t, hist); !strings.Contains(got, want) {
+			t.Errorf("%s: history lacks %q:\n%s", tc.name, want, got)
+		}
+	}
+}
+
+// A closed period keeps its recorded end: raising max_stale later says
+// nothing about when the key stopped being served then.
+func TestClosedPeriodKeepsItsEnd(t *testing.T) {
+	synced := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "u", Synced: synced}) + "\n"})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	if err := os.WriteFile(hist, []byte(fpA+" deploy u 2026-12-01T10:00:00Z 2026-12-01T11:00:00Z closed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Now 2h, but at 14:00 the key is still stale.
+	idx, err := NewIndex(c, hist, policiesFor(t, "deploy u max_stale=2h\n"), synced.Add(4*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 || !got[0].LastSeen.Equal(synced.Add(time.Hour)) {
+		t.Errorf("Lookup = %+v, want one match last seen at 11:00", got)
+	}
+}
+
+// A key served again after a hand edit (max_stale raised) at a time no
+// recording saw keeps that uncertainty once a recording starts its new
+// period, and the history file round-trips it.
+func TestResumedPeriodKeepsUncertainStart(t *testing.T) {
+	synced := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	at := func(h int) time.Time { return synced.Add(time.Duration(h) * time.Hour) }
+	c := writeCache(t, map[string]string{"deploy": keycache.Line(keycache.Entry{Key: keyA, GitHubUser: "u", Synced: synced}) + "\n"})
+	hist := filepath.Join(t.TempDir(), "fingerprints")
+	strict, loose := policiesFor(t, "deploy u max_stale=1h\n"), policiesFor(t, "deploy u max_stale=off\n")
+	for _, step := range []struct {
+		p  Policies
+		at time.Time
+	}{{strict, at(0)}, {strict, at(2)}, {loose, at(4)}} {
+		if err := RecordHistory(hist, c, step.p, step.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := fpA + " deploy u " + at(1).Format(time.RFC3339) + "~" + at(4).Format(time.RFC3339) + " " + at(4).Format(time.RFC3339) + " open"
+	if got := readHist(t, hist); !strings.Contains(got, want) {
+		t.Fatalf("history lacks %q:\n%s", want, got)
+	}
+	idx, err := NewIndex(c, hist, loose, at(5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		at             time.Time
+		owned, certain bool
+	}{
+		{at(0).Add(30 * time.Minute), true, true}, // first period
+		{at(3), true, false},                      // between cutoff and the recording
+		{at(4).Add(time.Minute), true, true},      // resumed period, recorded
+	} {
+		ms, certain := idx.LookupAt(fpA, "deploy", tc.at)
+		if owned := len(ms) > 0; owned != tc.owned || certain != tc.certain {
+			t.Errorf("at %v: owned %v certain %v, want %v %v (%+v)", tc.at, owned, certain, tc.owned, tc.certain, ms)
+		}
 	}
 }

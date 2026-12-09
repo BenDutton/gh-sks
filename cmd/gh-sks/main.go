@@ -617,13 +617,20 @@ func (a *app) keys(args []string) error {
 // global max_stale alone, and if the settings cannot be read, by the
 // built-in default, so a broken config never disables the check.
 func (a *app) loginPolicy(linuxUser string) keycache.Policy {
-	return a.loginPolicies()(linuxUser)
+	return a.policies().login(linuxUser)
 }
 
-// loginPolicies reads the mapping file and settings once and returns the
-// login policy for any Linux user from that one snapshot, for commands that
-// judge keys of several users.
-func (a *app) loginPolicies() func(linuxUser string) keycache.Policy {
+// policySnapshot is one read of the mapping file and settings, for commands
+// that judge keys of several users, or judge them in more than one way, and
+// must do so consistently.
+type policySnapshot struct {
+	readable bool
+	pairs    config.Pairs
+	settings config.Settings
+	now      time.Time
+}
+
+func (a *app) policies() policySnapshot {
 	// A loader that fails part-way returns what it parsed so far; discard
 	// it so a value before the failure (such as "off") is never honoured.
 	cfg, err := config.Load(a.paths.ConfigFile)
@@ -631,14 +638,34 @@ func (a *app) loginPolicies() func(linuxUser string) keycache.Policy {
 	if !readable {
 		cfg = config.File{}
 	}
-	settings := loadSettings(a.paths.SettingsFile)
-	pairs := cfg.Pairs()
-	now := a.now()
-	return func(linuxUser string) keycache.Policy {
-		return func(githubUser string) (config.MaxStale, bool) {
-			granted := !readable || pairs.Grants(linuxUser, githubUser, now)
-			return pairs.MaxStaleFor(linuxUser, githubUser, settings, now), granted
+	return policySnapshot{readable: readable, pairs: cfg.Pairs(), settings: loadSettings(a.paths.SettingsFile), now: a.now()}
+}
+
+// login is the policy 'gh-sks keys' applies to linuxUser's cached keys.
+func (s policySnapshot) login(linuxUser string) keycache.Policy {
+	if s.readable {
+		return s.pairs.Policy(linuxUser, s.settings, s.now)
+	}
+	return func(string) (config.MaxStale, bool) {
+		return s.settings.MaxStale.Or(config.DefaultMaxStale), true
+	}
+}
+
+// history judges, by the same rules as login, whether and until when cached
+// keys were served, for attributing logins.
+func (s policySnapshot) history() attribution.Policies {
+	if !s.readable {
+		// Logins then apply only the global limit.
+		limit := s.settings.MaxStale.Or(config.DefaultMaxStale)
+		return func(_, _ string, synced, now time.Time) (bool, time.Time) {
+			if limit.Stale(synced, now) {
+				return false, synced.Add(limit.Duration())
+			}
+			return true, time.Time{}
 		}
+	}
+	return func(linuxUser, githubUser string, synced, now time.Time) (bool, time.Time) {
+		return s.pairs.ServedUntil(linuxUser, githubUser, synced, s.settings, now)
 	}
 }
 

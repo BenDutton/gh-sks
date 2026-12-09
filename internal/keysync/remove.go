@@ -66,6 +66,7 @@ func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, er
 	}
 	defer unlock()
 
+	opts.updateHistory(attribution.CloseHistory)
 	removed, err := config.Remove(opts.ConfigPath, m)
 	if err != nil || !removed {
 		return false, err
@@ -73,33 +74,39 @@ func Remove(ctx context.Context, opts RemoveOptions, m config.Mapping) (bool, er
 	if err := asOwner(func() error { return revoke(opts.Cache, m) }); err != nil {
 		return true, &RevokeError{Mapping: m, Err: err}
 	}
-	if opts.HistoryPath != "" {
-		// Attribution is a convenience: a failure here must not undo or
-		// hide a successful revocation. A missing history is left for the
-		// next sync to seed, so cached keys keep an unknown start.
-		err := asOwner(func() error {
-			if _, err := os.Lstat(opts.HistoryPath); err != nil {
-				return nil
-			}
-			now := time.Now()
-			return attribution.RecordHistory(opts.HistoryPath, opts.Cache, opts.historyPolicies(now), now)
-		})
-		if err != nil && opts.Logger != nil {
-			opts.Logger.Warn("Failed to update fingerprint history", "path", opts.HistoryPath, "err", err)
-		}
-	}
+	opts.updateHistory(attribution.RecordHistory)
 	return true, nil
 }
 
-// historyPolicies judges cached keys by the config as it stands after an
-// edit. If the config cannot be read every cached key counts as served, as
-// before max_stale existed; the next sync corrects the history.
-func (opts RemoveOptions) historyPolicies(now time.Time) attribution.Policies {
-	cfg, err := config.Load(opts.ConfigPath)
-	if err != nil {
-		return nil
+// updateHistory applies record to the fingerprint history, if it exists,
+// judging cached keys by the mapping file as it stands. Remove and Add call
+// it with CloseHistory before editing the mapping file, so keys the old file
+// had stopped serving end their periods when they stopped rather than
+// later, and with RecordHistory after, so the history sees the moment a
+// change revokes or restores a key instead of the next sync.
+//
+// Attribution is a convenience: a failure is logged and never undoes or
+// hides the edit. A missing history is left for the next sync to seed, so
+// cached keys keep an unknown start. If the mapping file cannot be read,
+// every key with an unexpired grant counts as served; the next sync
+// corrects the history.
+func (opts RemoveOptions) updateHistory(record func(string, keycache.Cache, attribution.Policies, time.Time) error) {
+	if opts.HistoryPath == "" {
+		return
 	}
-	return historyPolicies(cfg.Pairs(), loadSettings(opts.SettingsPath, nil), now)
+	err := opts.asOwner()(func() error {
+		if _, err := os.Lstat(opts.HistoryPath); err != nil {
+			return nil
+		}
+		var policies attribution.Policies
+		if cfg, err := config.Load(opts.ConfigPath); err == nil {
+			policies = historyPolicies(cfg.Pairs(), loadSettings(opts.SettingsPath, nil))
+		}
+		return record(opts.HistoryPath, opts.Cache, policies, time.Now())
+	})
+	if err != nil && opts.Logger != nil {
+		opts.Logger.Warn("Failed to update fingerprint history", "path", opts.HistoryPath, "err", err)
+	}
 }
 
 // revoke drops m.GitHubUser's keys from m.LinuxUser's cache entry.
@@ -166,5 +173,10 @@ func Add(ctx context.Context, opts RemoveOptions, m config.Mapping) (config.AddR
 		return config.Unchanged, err
 	}
 	defer unlock()
-	return config.Add(opts.ConfigPath, m)
+	opts.updateHistory(attribution.CloseHistory)
+	res, err := config.Add(opts.ConfigPath, m)
+	if err == nil && res != config.Unchanged {
+		opts.updateHistory(attribution.RecordHistory)
+	}
+	return res, err
 }

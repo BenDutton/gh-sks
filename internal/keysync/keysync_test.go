@@ -882,3 +882,26 @@ func TestRunHistoryDoesNotBridgeStaleGap(t *testing.T) {
 		}
 	}
 }
+
+// A key a sync finds gone from GitHub was last seen by the previous sync:
+// recording the old cache before the commit must not move that sighting to
+// now, which would make logins in between look certain.
+func TestRunKeepsLastSightingOfRemovedKeys(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	opts, _ := setup(t, "deploy octocat\n")
+	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	opts.Fetcher = fakeFetcher{"octocat": []string{key}}
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"octocat": nil} // key deleted on GitHub
+	opts.Now = func() time.Time { return testNow.Add(2 * time.Hour) }
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	ts := testNow.Format(time.RFC3339)
+	if b, _ := os.ReadFile(opts.HistoryPath); !strings.Contains(string(b), fp+" deploy octocat "+ts+" "+ts+" closed") {
+		t.Errorf("history = %q, want the period to end at the first sync", b)
+	}
+}
