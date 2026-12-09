@@ -188,15 +188,21 @@ func Run(ctx context.Context, opts Options) error {
 			}
 			// Preserving keys means rebuilding every grant from the cache,
 			// withheld conflicts included. If the file is damaged, some of
-			// them can't be known, and a rebuild could drop the record that
-			// keeps a conflicting key withheld. Leave the file as it is,
-			// as for a cache that can't be read: 'gh-sks keys' won't
-			// release withheld keys from it, and the next sync that
-			// reaches GitHub replaces it.
+			// them can't be known: a rebuild could drop the record that
+			// keeps a conflicting key withheld, and keeping the file as it
+			// is would keep grants the config has since removed or
+			// tightened. Neither can be done safely, so clear the entry.
+			// The Linux user's GitHub logins stop until a sync reaches
+			// GitHub for all of its mappings and rebuilds it.
 			if !keycache.Clean(have) {
 				failed++
-				l.Error("Cached keys are damaged; leaving them unchanged until GitHub is reachable")
+				l.Error("Cached keys are damaged and GitHub is unreachable for some mappings; clearing them until a full sync succeeds")
 				errs = append(errs, fmt.Errorf("%s: cached keys are damaged", name))
+				if opts.DryRun {
+					l.Info("[dry-run] Would clear damaged cached keys")
+				} else if _, err := opts.Cache.Write(name, nil); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", name, err))
+				}
 				continue
 			}
 			cachedByUser = parseCachedKeys(have)

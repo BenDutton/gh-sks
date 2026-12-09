@@ -585,14 +585,17 @@ func TestRunDamagedWithheldLineSurvivesOutage(t *testing.T) {
 }
 
 // A damaged cache can't be rebuilt safely during an outage: whatever the
-// damage, the file is left as it is and nothing withheld is served.
-func TestRunLeavesDamagedCacheDuringOutage(t *testing.T) {
+// damage, the entry is cleared, so nothing withheld is served and no grant
+// the config has dropped survives.
+func TestRunClearsDamagedCacheDuringOutage(t *testing.T) {
 	const k = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOcto"
 	for name, blocker := range map[string]string{
-		"lost owner tag": `#gh-sks-withheld from="10.8.0.0/16" ` + k,
-		"split option":   `#gh-sks-withheld from="10.8.0.0/16, 203.0.113.7" ` + k + " github:octocat",
-		"damaged owner":  `#gh-sks-withheld from="10.8.0.0/16" ` + k + " gitub:octocat",
-		"damaged from":   `#gh-sks-withheld from="10.8.0.0/16 ` + k + " github:octocat",
+		"lost owner tag":  `#gh-sks-withheld from="10.8.0.0/16" ` + k,
+		"split option":    `#gh-sks-withheld from="10.8.0.0/16, 203.0.113.7" ` + k + " github:octocat",
+		"damaged owner":   `#gh-sks-withheld from="10.8.0.0/16" ` + k + " gitub:octocat",
+		"damaged from":    `#gh-sks-withheld from="10.8.0.0/16 ` + k + " github:octocat",
+		"misspelled from": `#gh-sks-withheld fron="10.8.0.0/16" ` + k + " github:octocat",
+		"misspelled mark": `#gh-sks-withheId from="10.8.0.0/16" ` + k + " github:octocat",
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts, cache := setup(t, "carol octocat from=10.8.0.0/16\ncarol shared\n")
@@ -600,18 +603,34 @@ func TestRunLeavesDamagedCacheDuringOutage(t *testing.T) {
 			if _, err := cache.Write("carol", lines); err != nil {
 				t.Fatal(err)
 			}
-			before := read(t, cache, "carol")
 			opts.Fetcher = fakeFetcher{"octocat": errors.New("timeout"), "shared": []string{k}}
 			err := Run(context.Background(), opts)
 			if err == nil || !strings.Contains(err.Error(), "damaged") {
 				t.Errorf("Run err = %v, want damaged-cache error", err)
 			}
-			if got := read(t, cache, "carol"); got != before {
-				t.Errorf("cache = %q, want unchanged %q", got, before)
-			}
-			if served := keycache.Active([]byte(before), time.Now()); len(served) != 0 {
-				t.Errorf("served = %q, want nothing", served)
+			if got := read(t, cache, "carol"); got != "" {
+				t.Errorf("cache = %q, want cleared", got)
 			}
 		})
+	}
+}
+
+// A damaged line must not keep a grant alive that the config has since
+// removed or tightened, even while GitHub is unreachable.
+func TestRunDamagedCacheDropsRemovedGrantsDuringOutage(t *testing.T) {
+	opts, cache := setup(t, "carol flaky from=10.8.0.0/16\n")
+	if _, err := cache.Write("carol", []string{
+		"ssh-rsa FLAKY github:flaky",  // the old, unrestricted grant
+		"ssh-rsa GONE github:removed", // a mapping no longer in the config
+		"garbage",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Fetcher = fakeFetcher{"flaky": errors.New("timeout")}
+	if err := Run(context.Background(), opts); err == nil {
+		t.Fatal("Run = nil, want error")
+	}
+	if got := read(t, cache, "carol"); got != "" {
+		t.Errorf("cache = %q, want cleared", got)
 	}
 }

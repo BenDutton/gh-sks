@@ -147,7 +147,9 @@ func Owner(line string) (key, githubUser string, ok bool) {
 
 // Clean reports whether every non-blank line of cached data is a line
 // that Entry.String could have written: tagged with its owner, with a valid
-// expiration and source restriction. Only sync writes the cache, so any
+// expiration and source restriction, and with a key that starts with an
+// SSH key type, so a damaged option or marker can't pass as part of the
+// key. Only sync writes the cache, so any
 // other line means it was damaged, and decisions that depend on knowing
 // every grant in it must fail closed.
 func Clean(data []byte) bool {
@@ -155,11 +157,19 @@ func Clean(data []byte) bool {
 		if strings.TrimSpace(text) == "" {
 			continue
 		}
-		if _, ok, err := ParseLine(text); !ok || err != nil {
+		e, ok, err := ParseLine(text)
+		if !ok || err != nil || !validKeyType(e.Key) {
 			return false
 		}
 	}
 	return true
+}
+
+// validKeyType reports whether key starts with an SSH public key type, as
+// the keys GitHub serves do (see internal/github).
+func validKeyType(key string) bool {
+	t, _, _ := strings.Cut(key, " ")
+	return strings.HasPrefix(t, "ssh-") || strings.HasPrefix(t, "ecdsa-") || strings.HasPrefix(t, "sk-")
 }
 
 // Active returns the lines of cached data that still authorize logins at
@@ -174,7 +184,9 @@ func Clean(data []byte) bool {
 // revoked it, they are served again without the withheld marker, so the
 // remaining grant does not wait for the next sync. That needs every grant
 // in the file to be known, so withheld lines are only ever released from
-// a Clean file; any damage keeps them all back until the next sync.
+// a Clean file; any damage keeps them all back until the next sync. While
+// a key's unexpired lines still carry different restrictions, none of its
+// lines is served, marked as withheld or not.
 func Active(data []byte, now time.Time) []byte {
 	type line struct {
 		text  string
@@ -191,6 +203,10 @@ func Active(data []byte, now time.Time) []byte {
 		if err != nil || (e.Withheld && !ok) || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
 			continue
 		}
+		// Other comment lines never authorize a login; don't pass them on.
+		if !e.Withheld && strings.HasPrefix(strings.TrimLeft(text, " \t"), "#") {
+			continue
+		}
 		if ok {
 			id := KeyID(e.Key)
 			if !slices.Contains(restrictions[id], e.From) {
@@ -202,8 +218,12 @@ func Active(data []byte, now time.Time) []byte {
 	var out []byte
 	for _, l := range live {
 		text := l.text
+		id := KeyID(l.entry.Key)
+		if l.entry.Key != "" && len(restrictions[id]) > 1 {
+			continue
+		}
 		if l.entry.Withheld {
-			if !clean || len(restrictions[KeyID(l.entry.Key)]) != 1 {
+			if !clean || len(restrictions[id]) != 1 {
 				continue
 			}
 			text = strings.TrimPrefix(strings.TrimLeft(text, " \t"), withheldPrefix)

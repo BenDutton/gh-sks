@@ -305,6 +305,11 @@ func TestActiveReevaluatesWithheldLines(t *testing.T) {
 		{"damaged line for another key", restricted + `from="bad" ssh-ed25519 OTHER github:z` + "\n", exp, ""},
 		{"conflicting line lost its owner tag", restricted + `#gh-sks-withheld from="10.9.0.0/16" ssh-ed25519 K` + "\n", exp, ""},
 		{"untagged plain line", restricted + "ssh-rsa LEGACY\n", exp, "ssh-rsa LEGACY\n"},
+		{"conflicting copy lost its marker", restricted + "ssh-ed25519 K github:shared\n" + other, exp, other},
+		{"misspelled from", "#gh-sks-withheld ssh-ed25519 K github:shared\n" +
+			`#gh-sks-withheld fron="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n", exp, ""},
+		{"misspelled marker", "#gh-sks-withheld ssh-ed25519 K github:shared\n" +
+			`#gh-sks-withheId from="10.8.0.0/16" ssh-ed25519 K github:octocat` + "\n", exp, ""},
 		{"option split by a space", "#gh-sks-withheld ssh-ed25519 K github:shared\n" +
 			`#gh-sks-withheld from="10.8.0.0/16, 203.0.113.7" ssh-ed25519 K github:octocat` + "\n", exp, ""},
 		{"unattributable damaged line", restricted + `#gh-sks-withheld from="10.8.0.0/16` + "\n" + other, exp, other},
@@ -340,7 +345,7 @@ func TestClean(t *testing.T) {
 	if !Clean([]byte(good)) || !Clean(nil) {
 		t.Error("Clean rejected sync-written data")
 	}
-	for _, bad := range []string{"ssh-rsa LEGACY", `from="bad" ssh-ed25519 K github:x`, "ssh-ed25519 K github:x expires=junk", "#gh-sks-withheld ssh-ed25519 K", "# a comment"} {
+	for _, bad := range []string{"ssh-rsa LEGACY", `fron="10.8.0.0/16" ssh-ed25519 K github:x`, "#gh-sks-withheId ssh-ed25519 K github:x", "rsa K github:x", `from="bad" ssh-ed25519 K github:x`, "ssh-ed25519 K github:x expires=junk", "#gh-sks-withheld ssh-ed25519 K", "# a comment"} {
 		if Clean([]byte(good + bad + "\n")) {
 			t.Errorf("Clean accepted %q", bad)
 		}
