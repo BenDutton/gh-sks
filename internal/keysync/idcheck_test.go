@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -817,7 +818,7 @@ func TestRunSharedFailureKeepsQueuePlace(t *testing.T) {
 	opts.Fetcher = fakeFetcher{"octocat": []string{"k"}}
 	opts.IDChecker = &fakeIDs{users: map[string]any{"octocat": github.ErrRateLimited}}
 	_ = Run(context.Background(), opts)
-	if rec := loadIDState(opts.IDStatePath, slog.New(slog.DiscardHandler)); !rec["octocat"].Tried.IsZero() {
+	if rec := loadIDState(opts.IDStatePath, slog.New(slog.NewTextHandler(io.Discard, nil))); !rec["octocat"].Tried.IsZero() {
 		t.Errorf("state = %+v, want no failed attempt recorded for a rate limit", rec)
 	}
 }
