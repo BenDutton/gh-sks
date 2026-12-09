@@ -10,12 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/setup"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
 
 func TestRunUsageAndVersion(t *testing.T) {
@@ -202,10 +205,178 @@ func TestListShowsExpiry(t *testing.T) {
 	if err := a.list(nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"EXPIRES", "never", "2025-06-30T15:00:00Z (expired)", "2025-07-01T00:00:00Z            any\n"} {
+	for _, want := range []string{"EXPIRES", "never", "2025-06-30T15:00:00Z (expired)", "2025-07-01T00:00:00Z "} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("list output missing %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestKeysEnforcesMaxStaleOffline(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "users")
+	settings := filepath.Join(dir, "gh-sks.conf")
+	if err := os.WriteFile(cfg, []byte("alice short max_stale=1h\nalice global\nalice never max_stale=off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cached := "ssh-ed25519 SHORT synced=2025-06-30T12:00:00Z github:short\n" +
+		"ssh-ed25519 GLOBAL synced=2025-06-30T12:00:00Z github:global\n" +
+		"ssh-ed25519 NEVER synced=2025-06-30T12:00:00Z github:never\n" +
+		"ssh-ed25519 UNMAPPED synced=2025-06-30T12:00:00Z github:removed\n" +
+		"ssh-ed25519 LEGACY github:global\n"
+	if err := os.WriteFile(filepath.Join(cacheDir, "alice"), []byte(cached), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	synced := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, SettingsFile: settings, CacheDir: cacheDir},
+		stdout: &out,
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	served := func(now time.Time) string {
+		t.Helper()
+		out.Reset()
+		a.clock = func() time.Time { return now }
+		if err := a.keys([]string{"alice"}); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			if f := strings.Fields(l); len(f) > 1 {
+				ids = append(ids, f[1])
+			}
+		}
+		return strings.Join(ids, ",")
+	}
+
+	// No settings file: built-in 7d for everything without max_stale.
+	// UNMAPPED's pair is not in the readable mapping file, so it is never
+	// served, even though it is fresh under the global limit.
+	if got := served(synced.Add(time.Hour - time.Second)); got != "SHORT,GLOBAL,NEVER,LEGACY" {
+		t.Errorf("before 1h = %s", got)
+	}
+	if got := served(synced.Add(time.Hour)); got != "GLOBAL,NEVER,LEGACY" {
+		t.Errorf("at 1h = %s", got)
+	}
+	if got := served(synced.Add(7 * 24 * time.Hour)); got != "NEVER,LEGACY" {
+		t.Errorf("at 7d = %s", got)
+	}
+	// The global setting applies at login without a sync.
+	if err := os.WriteFile(settings, []byte("max_stale = 2h\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := served(synced.Add(2 * time.Hour)); got != "NEVER,LEGACY" {
+		t.Errorf("at 2h with global 2h = %s", got)
+	}
+	// Missing config files fall back to the built-in default, not "off".
+	a.paths.ConfigFile = filepath.Join(dir, "missing")
+	a.paths.SettingsFile = filepath.Join(dir, "missing.conf")
+	if got := served(synced.Add(7 * 24 * time.Hour)); got != "LEGACY" {
+		t.Errorf("without config at 7d = %s", got)
+	}
+}
+
+func TestAddArgsMaxStale(t *testing.T) {
+	a := &app{clock: time.Now}
+	for args, want := range map[string]config.MaxStale{
+		"ubuntu octocat --max-stale 24h":                               config.MaxStale(24 * time.Hour),
+		"ubuntu octocat --max-stale=off":                               config.MaxStaleOff,
+		"--max-stale 7d ubuntu octocat":                                config.MaxStale(7 * 24 * time.Hour),
+		"ubuntu octocat":                                               0,
+		"ubuntu octocat --expires 2999-01-01T00:00:00Z --max-stale 1h": config.MaxStale(time.Hour),
+	} {
+		m, err := a.addArgs(strings.Fields(args))
+		if err != nil || m.MaxStale != want {
+			t.Errorf("addArgs(%q) = %+v, %v; want max_stale %v", args, m, err, want)
+		}
+	}
+	for _, args := range []string{
+		"ubuntu octocat --max-stale",
+		"ubuntu octocat --max-stale 0",
+		"ubuntu octocat --max-stale soon",
+		"ubuntu octocat --max-stale -1h",
+		"ubuntu octocat --max-stale 1h --max-stale 2h",
+	} {
+		var ue usageError
+		if _, err := a.addArgs(strings.Fields(args)); !errors.As(err, &ue) {
+			t.Errorf("addArgs(%q) err = %v, want usage error", args, err)
+		}
+	}
+}
+
+func TestListShowsMaxStale(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.WriteFile(cfg, []byte("alice fresh\nalice stale max_stale=1h\nalice old\nalice none max_stale=off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "alice"), []byte(
+		"ssh-ed25519 A synced=2025-06-30T12:00:00Z github:fresh\n"+
+			"ssh-ed25519 B synced=2025-06-30T12:00:00Z github:stale\n"+
+			"ssh-ed25519 C github:old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, CacheDir: cacheDir},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC) },
+	}
+	if err := a.list(nil); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(out.String(), "\n")
+	for i, want := range []string{
+		"MAX STALE",
+		"7d (default)  2025-06-30T12:00:00Z (max_stale cutoff 2025-07-07T12:00:00Z)",
+		"1h            2025-06-30T12:00:00Z (stale, not served)",
+		"7d (default)  unknown",
+		"off           -",
+	} {
+		if !strings.Contains(lines[i], want) {
+			t.Errorf("list line %d = %q, want it to contain %q", i, lines[i], want)
+		}
+	}
+}
+
+// With no keys cached for a mapping (none on GitHub, or removed), list takes
+// LAST SYNC from the sync state that 'gh-sks status' reads.
+func TestListFallsBackToSyncState(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	cacheDir := filepath.Join(dir, "keys")
+	stateFile := filepath.Join(dir, "status.json")
+	if err := os.WriteFile(cfg, []byte("alice nokeys\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	last := time.Date(2025, 6, 30, 14, 0, 0, 0, time.UTC)
+	st := &syncstate.State{Users: map[string]*syncstate.User{"nokeys": {Result: syncstate.ResultNoKeys, LastAttempt: last, LastSuccess: &last}}}
+	if err := syncstate.Save(stateFile, st, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, CacheDir: cacheDir, StateFile: stateFile},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC) },
+	}
+	if err := a.list(nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := "2025-06-30T14:00:00Z (no keys cached)"; !strings.Contains(out.String(), want) {
+		t.Errorf("list = %q, want it to contain %q", out.String(), want)
 	}
 }
 
@@ -375,6 +546,42 @@ func TestRemoveReportsMissingStateDirNotConfig(t *testing.T) {
 	}
 }
 
+// A config file that fails part-way through must not have the values read
+// before the failure honoured; login falls back to the built-in default.
+func TestKeysDiscardsPartiallyReadConfig(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A line longer than bufio.Scanner's limit makes both loaders fail
+	// after they have parsed the "off" before it.
+	long := "# " + strings.Repeat("x", 70*1024) + "\n"
+	cfg := filepath.Join(dir, "users")
+	settings := filepath.Join(dir, "gh-sks.conf")
+	if err := os.WriteFile(cfg, []byte("alice octocat max_stale=off\n"+long), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings, []byte("max_stale = off\n"+long), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "alice"), []byte("ssh-ed25519 A synced=2025-06-01T00:00:00Z github:octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, SettingsFile: settings, CacheDir: cacheDir},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 0, 0, 0, 0, time.UTC) },
+	}
+	if err := a.keys([]string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("keys = %q, want nothing (29 days old, past the 7d default)", out.String())
+	}
+}
+
 func TestCheckStdinCancelled(t *testing.T) {
 	r, w := io.Pipe() // never written: a read blocks until cancelled
 	defer w.Close()
@@ -391,6 +598,138 @@ func TestCheckStdinCancelled(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("check kept waiting on stdin after cancellation")
+	}
+}
+
+// Once a stricter per-mapping limit has cut a key off, removing or breaking
+// that mapping must not let the key back in under the looser global limit.
+func TestKeysWithholdsKeysOfRemovedMappings(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "users")
+	if err := os.WriteFile(filepath.Join(cacheDir, "alice"), []byte("ssh-ed25519 A synced=2025-06-30T12:00:00Z github:octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, CacheDir: cacheDir},
+		stdout: &out,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 14, 0, 0, 0, time.UTC) },
+	}
+	for _, tc := range []struct{ config, want string }{
+		{"alice octocat max_stale=1h\n", ""},                 // two hours old: cut off
+		{"# mapping removed by hand\n", ""},                  // must not revert to 7d
+		{"alice octocat max_stale=soon\n", ""},               // malformed line grants nothing
+		{"alice octocat expires=2025-06-30T13:00:00Z\n", ""}, // expired grant
+		{"alice octocat\n", "ssh-ed25519 A synced=2025-06-30T12:00:00Z github:octocat\n"},
+	} {
+		if err := os.WriteFile(cfg, []byte(tc.config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := a.keys([]string{"alice"}); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != tc.want {
+			t.Errorf("config %q: keys = %q, want %q", tc.config, out.String(), tc.want)
+		}
+	}
+}
+
+// who reports a cached key as active only if a login would accept it.
+func TestWhoAppliesLoginPolicy(t *testing.T) {
+	const (
+		keyA = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+		fpA  = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	)
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	cfg := filepath.Join(dir, "users")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "deploy"), []byte(keyA+" synced=2026-12-08T10:00:00Z github:contractor\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{CacheDir: cacheDir, ConfigFile: cfg},
+		stdout: &out,
+		stderr: &errBuf,
+		log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
+		clock:  func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },
+	}
+	for _, tc := range []struct{ config, want string }{
+		{"deploy contractor\n", "active"},
+		{"deploy contractor max_stale=1h\n", "not served (not synced since 2026-12-08T10:00:00Z, max_stale 1h)"},
+		{"# removed\n", "not served (no current mapping)"},
+	} {
+		if err := os.WriteFile(cfg, []byte(tc.config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := a.who(context.Background(), []string{fpA}); err != nil {
+			t.Fatal(err)
+		}
+		line := strings.Split(strings.TrimSpace(out.String()), "\n")[1]
+		if !strings.HasSuffix(line, tc.want) {
+			t.Errorf("config %q: who = %q, want status %q", tc.config, line, tc.want)
+		}
+	}
+}
+
+// logins attributes a login to a cached key only while logins accept it: a
+// key kept past its max_stale is owned only up to the last sync that saw it
+// served, and is marked as no longer served.
+func TestLoginsDoNotTreatStaleKeysAsHeld(t *testing.T) {
+	const (
+		keyA = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+		fpA  = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	)
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "keys")
+	cfg := filepath.Join(dir, "users")
+	hist := filepath.Join(dir, "fingerprints")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{
+		filepath.Join(cacheDir, "deploy"): keyA + " synced=2026-12-08T10:00:00Z github:stale\n" + keyA + " synced=2026-12-08T11:55:00Z github:fresh\n",
+		cfg:                               "deploy stale max_stale=1h\ndeploy fresh\n",
+		hist:                              fpA + " deploy stale 2026-12-08T09:00:00Z 2026-12-08T10:00:00Z open\n" + fpA + " deploy fresh 2026-12-08T09:00:00Z 2026-12-08T11:55:00Z open\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := func(ts string) string {
+		tm, _ := time.Parse(time.RFC3339, ts)
+		return strconv.FormatInt(tm.UnixMicro(), 10)
+	}
+	var out, errBuf bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{CacheDir: cacheDir, ConfigFile: cfg, HistoryFile: hist},
+		stdout: &out,
+		stderr: &errBuf,
+		log:    slog.New(slog.NewTextHandler(&errBuf, nil)),
+		clock:  func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },
+		journal: func(_ context.Context, w io.Writer, _ string, _ ...string) ([]byte, error) {
+			msg := func(ts string) string {
+				return `{"__REALTIME_TIMESTAMP":"` + at(ts) + `","_UID":"0","MESSAGE":"Accepted publickey for deploy from 203.0.113.7 port 1 ssh2: ED25519 ` + fpA + `"}` + "\n"
+			}
+			_, err := io.WriteString(w, msg("2026-12-08T09:30:00Z")+msg("2026-12-08T11:58:00Z"))
+			return nil, err
+		},
+	}
+	if err := a.logins(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[1], "fresh,stale (not served)") || !strings.Contains(lines[2], "  fresh  ") {
+		t.Errorf("logins =\n%s", out.String())
 	}
 }
 
@@ -448,7 +787,7 @@ func TestListShowsFrom(t *testing.T) {
 	if err := a.list(nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"FROM", "never                 any\n", "2025-07-01T00:00:00Z  10.8.0.0/16,203.0.113.7\n"} {
+	for _, want := range []string{"FROM", "never                 any                      7d", "2025-07-01T00:00:00Z  10.8.0.0/16,203.0.113.7  7d"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("list output missing %q:\n%s", want, out.String())
 		}
@@ -480,5 +819,28 @@ func TestKeysPrintsFromOption(t *testing.T) {
 	}
 	if out.String() != cached {
 		t.Errorf("keys = %q, want %q", out.String(), cached)
+	}
+}
+
+// list warns when it cannot read the settings, since the service account may
+// still apply a configured limit that list cannot show.
+func TestListWarnsWhenSettingsUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "users")
+	if err := os.WriteFile(cfg, []byte("alice octocat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	a := &app{
+		paths:  setup.Paths{ConfigFile: cfg, SettingsFile: dir}, // a directory cannot be read as a file
+		stdout: &out,
+		stderr: &errBuf,
+		clock:  func() time.Time { return time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC) },
+	}
+	if err := a.list(nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errBuf.String(), "built-in default") || !strings.Contains(out.String(), "7d (default)") {
+		t.Errorf("stderr = %q, stdout = %q; want a warning and the default shown", errBuf.String(), out.String())
 	}
 }

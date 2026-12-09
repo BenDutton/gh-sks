@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,7 +183,7 @@ func TestRunDoesNotRestoreMappingRemovedDuringFetch(t *testing.T) {
 	if err := Run(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := read(t, cache, "alice"), "ssh-rsa B github:defunkt\n"; got != want {
+	if got, want := read(t, cache, "alice"), "ssh-rsa B synced=2025-06-30T15:00:00Z github:defunkt\n"; got != want {
 		t.Errorf("alice after sync = %q, want %q (removed keys restored)", got, want)
 	}
 }
@@ -223,7 +224,7 @@ func TestRunCommitWaitsForRemove(t *testing.T) {
 	if got := read(t, cache, "alice"); got != "" {
 		t.Errorf("alice = %q, want no keys", got)
 	}
-	if got, want := read(t, cache, "bob"), "ssh-ed25519 A github:octocat\n"; got != want {
+	if got, want := read(t, cache, "bob"), "ssh-ed25519 A synced=2025-06-30T15:00:00Z github:octocat\n"; got != want {
 		t.Errorf("bob = %q, want %q", got, want)
 	}
 }
@@ -342,7 +343,7 @@ func TestRunCommitsExpiryChangedDuringFetch(t *testing.T) {
 	if err := Run(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := read(t, cache, "alice"), "ssh-ed25519 A github:octocat expires=2030-06-01T00:00:00Z\n"; got != want {
+	if got, want := read(t, cache, "alice"), "ssh-ed25519 A synced=2030-01-01T00:00:00Z github:octocat expires=2030-06-01T00:00:00Z\n"; got != want {
 		t.Errorf("alice = %q, want %q", got, want)
 	}
 }
@@ -353,9 +354,12 @@ func TestRunCommitsExpiryChangedDuringFetch(t *testing.T) {
 func TestRemoveClosesHistoryPeriod(t *testing.T) {
 	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 	opts, _ := setupRemove(t, "deploy contractor\n", map[string][]string{
-		"deploy": {keycache.Line(key, "contractor", time.Time{})},
+		"deploy": {keycache.Entry{Key: key, GitHubUser: "contractor", Expires: time.Time{}}.String()},
 	})
 	opts.HistoryPath = filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	// Remove stamps history with the real clock, so sync must use it too or
+	// the history's 180-day pruning drops the fixed test time's entries.
+	opts.Now = time.Now
 	opts.Fetcher = fakeFetcher{"contractor": []string{key}}
 	if err := Run(context.Background(), opts); err != nil {
 		t.Fatal(err)
@@ -380,6 +384,124 @@ func TestRemoveClosesHistoryPeriod(t *testing.T) {
 	}
 	if hist, err := attribution.ReadHistory(opts.HistoryPath); err != nil || len(hist) != 2 {
 		t.Errorf("history after re-add = %+v, %v; want 2 periods", hist, err)
+	}
+}
+
+// Add edits the config only while holding the cache lock, so a sync that is
+// committing cannot apply the policy Add is replacing.
+func TestAddWaitsForCacheLock(t *testing.T) {
+	opts, _ := setupRemove(t, "alice octocat max_stale=1d\n", nil)
+	unlock, err := waitLock(context.Background(), opts.CacheLockPath, -1, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mapping(t, "alice", "octocat")
+	m.MaxStale = config.MaxStaleOff
+	done := make(chan error, 1)
+	go func() {
+		_, err := Add(context.Background(), removeOpts(opts), m)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("Add finished while the cache lock was held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if data, _ := os.ReadFile(opts.ConfigPath); string(data) != "alice octocat max_stale=1d\n" {
+		t.Errorf("config changed while the cache lock was held: %q", data)
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(opts.ConfigPath); string(data) != "alice octocat max_stale=off\n" {
+		t.Errorf("config after Add = %q", data)
+	}
+}
+
+// Add closes, under the old mapping file, the period of a key it had stopped
+// serving, and starts the period the edit restores exactly at the edit.
+func TestAddRecordsHistoryAroundTheEdit(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	// Add records at the real time: the key was synced 3h ago under a 1h
+	// limit, and last recorded then.
+	synced := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
+	cutoff := synced.Add(time.Hour)
+	opts, _ := setupRemove(t, "alice octocat max_stale=1h\n", map[string][]string{
+		"alice": {keycache.Entry{Key: key, GitHubUser: "octocat", Synced: synced}.String()},
+	})
+	hist := filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	ts := synced.Format(time.RFC3339)
+	if err := os.WriteFile(hist, []byte(fp+" alice octocat "+ts+" "+ts+" open\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ro := removeOpts(opts)
+	ro.HistoryPath = hist
+	m := mapping(t, "alice", "octocat")
+	m.MaxStale = config.MaxStaleOff
+	if _, err := Add(context.Background(), ro, m); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(hist)
+	got := string(b)
+	if want := fp + " alice octocat " + ts + " " + cutoff.Format(time.RFC3339) + " closed"; !strings.Contains(got, want) {
+		t.Errorf("history lacks %q:\n%s", want, got)
+	}
+	if !strings.Contains(got, " open\n") || strings.Contains(got, "Z~") {
+		t.Errorf("history lacks an open period starting at the edit:\n%s", got)
+	}
+}
+
+// historyAfterAdd seeds a history with one open period for a key synced 3h
+// ago and last seen then, applies Add, and returns the history.
+func historyAfterAdd(t *testing.T, cfg string, m config.Mapping) (got, fp string, synced time.Time) {
+	t.Helper()
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+	synced = time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
+	opts, _ := setupRemove(t, cfg, map[string][]string{
+		"alice": {keycache.Entry{Key: key, GitHubUser: "octocat", Synced: synced}.String()},
+	})
+	hist := filepath.Join(filepath.Dir(opts.ConfigPath), "fingerprints")
+	ts := synced.Format(time.RFC3339)
+	if err := os.WriteFile(hist, []byte(fp+" alice octocat "+ts+" "+ts+" open\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ro := removeOpts(opts)
+	ro.HistoryPath = hist
+	if _, err := Add(context.Background(), ro, m); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(hist)
+	return string(b), fp, synced
+}
+
+// An edit fetches nothing, so adding an unrelated mapping must not move a
+// served key's last sighting.
+func TestAddLeavesUnrelatedSightings(t *testing.T) {
+	got, fp, synced := historyAfterAdd(t, "alice octocat max_stale=off\n", mapping(t, "bob", "defunkt"))
+	ts := synced.Format(time.RFC3339)
+	if want := fp + " alice octocat " + ts + " " + ts + " open"; !strings.Contains(got, want) {
+		t.Errorf("history lacks %q:\n%s", want, got)
+	}
+}
+
+// Tightening max_stale stops serving a key at the edit, not at the cutoff
+// the new limit implies: the old limit served it until then.
+func TestAddTighteningEndsPeriodAtTheEdit(t *testing.T) {
+	m := mapping(t, "alice", "octocat")
+	m.MaxStale = config.MaxStale(time.Hour)
+	before := time.Now().UTC().Truncate(time.Second)
+	got, fp, synced := historyAfterAdd(t, "alice octocat max_stale=off\n", m)
+	prefix := fp + " alice octocat " + synced.Format(time.RFC3339) + " "
+	i := strings.Index(got, prefix)
+	if i < 0 || !strings.Contains(got[i:], " closed") {
+		t.Fatalf("history lacks a closed period:\n%s", got)
+	}
+	end, err := time.Parse(time.RFC3339, strings.Fields(got[i+len(prefix):])[0])
+	if err != nil || end.Before(before) {
+		t.Errorf("period ends at %v (%v), want the edit, not the 1h cutoff %v", end, err, synced.Add(time.Hour))
 	}
 }
 
@@ -422,7 +544,7 @@ func TestRevokeKeepsOthersDamagedLines(t *testing.T) {
 	if want := lines[0] + "\n" + lines[1] + "\n"; string(b) != want {
 		t.Errorf("carol = %q, want %q", b, want)
 	}
-	if served := keycache.Active(b, time.Now()); len(served) != 0 {
+	if served := keycache.Active(b, time.Now(), nil); len(served) != 0 {
 		t.Errorf("served = %q, want nothing", served)
 	}
 }

@@ -113,7 +113,12 @@ type Mapping struct {
 	Result      syncstate.Result // empty if never fetched
 	LastSuccess *time.Time
 	Error       string
-	CachedKeys  int // -1 if the cache could not be read
+	CachedKeys  int // keys logins accept now; -1 if the cache could not be read
+	// MaxStale is the limit that applies to the mapping's cached keys.
+	MaxStale config.MaxStale
+	// Synced is when the cached keys were last fetched, by the cache, and
+	// zero if none are cached or they predate sync tracking.
+	Synced time.Time
 }
 
 // Report is the outcome of a status check.
@@ -226,11 +231,12 @@ func Check(ctx context.Context, opts Options) *Report {
 	// A sync may have finished while we waited; take the report time after
 	// the wait so its timestamps are not shown as being in the future.
 	r.Now = opts.Now()
-	mappings := r.checkConfig(opts)
+	mappings, pol := r.checkConfig(opts)
 	st := r.checkState(opts)
-	r.checkMappings(opts, mappings, st, consistent)
-	r.checkUnconfiguredCache(opts, mappings, consistent)
+	r.checkMappings(opts, mappings, pol, st, consistent)
+	r.checkUnconfiguredCache(opts, mappings, pol, consistent)
 	r.checkCacheAccess(opts)
+	r.checkPolicyAccess(opts)
 	if release != nil {
 		release()
 	}
@@ -255,16 +261,39 @@ func runOutput(ctx context.Context, name string, args ...string) ([]byte, error)
 	return out, err
 }
 
-func (r *Report) checkConfig(opts Options) []config.Mapping {
+// policy judges cached keys as 'gh-sks keys' does, from the same mapping
+// file and settings.
+type policy struct {
+	readable bool
+	pairs    config.Pairs
+	settings config.Settings
+	now      time.Time
+}
+
+// login is the policy 'gh-sks keys' applies to linuxUser's cached keys: if
+// the mapping file is readable, pairs it no longer grants are withheld, and
+// keys past their max_stale are withheld either way.
+func (p policy) login(linuxUser string) keycache.Policy {
+	if p.readable {
+		return p.pairs.Policy(linuxUser, p.settings, p.now)
+	}
+	return func(string) (config.MaxStale, bool) {
+		return p.settings.MaxStale.Or(config.DefaultMaxStale), true
+	}
+}
+
+func (r *Report) checkConfig(opts Options) ([]config.Mapping, policy) {
+	pol := policy{settings: r.checkSettings(opts), now: r.Now}
 	cfg, err := config.Load(opts.Paths.ConfigFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		r.problem("Config file not found: %s; run 'sudo gh-sks install'", opts.Paths.ConfigFile)
-		return nil
+		return nil, pol
 	}
 	if err != nil {
 		r.problem("Cannot read config %s: %v", opts.Paths.ConfigFile, err)
-		return nil
+		return nil, pol
 	}
+	pol.readable, pol.pairs = true, cfg.Pairs()
 	for _, line := range cfg.Malformed {
 		r.problem("Malformed config line ignored: %q", line)
 	}
@@ -283,7 +312,7 @@ func (r *Report) checkConfig(opts Options) []config.Mapping {
 			out[i].Expires = m.Expires
 		}
 	}
-	return out
+	return out, pol
 }
 
 func (r *Report) checkState(opts Options) *syncstate.State {
@@ -334,11 +363,26 @@ func (r *Report) checkLinuxUsers(opts Options, mappings []config.Mapping) {
 	}
 }
 
-func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *syncstate.State, consistent bool) {
+// checkSettings reads the global settings as 'gh-sks keys' does: a file
+// that cannot be read in full leaves the built-in defaults in force.
+func (r *Report) checkSettings(opts Options) config.Settings {
+	s, warnings, err := config.LoadSettings(opts.Paths.SettingsFile)
+	if err != nil {
+		r.problem("Cannot read settings %s, so the built-in max_stale (%s) applies: %v", opts.Paths.SettingsFile, config.DefaultMaxStale, err)
+		return config.Settings{}
+	}
+	for _, w := range warnings {
+		r.problem("Settings %s: %s", opts.Paths.SettingsFile, w)
+	}
+	return s
+}
+
+func (r *Report) checkMappings(opts Options, mappings []config.Mapping, pol policy, st *syncstate.State, consistent bool) {
 	cache := keycache.Cache{Dir: opts.Paths.CacheDir, UID: -1, GID: -1}
 	type cached struct {
 		byGrant  map[grant]int          // keys that still authorize logins
 		withheld map[grant]withheldKeys // live keys 'gh-sks keys' holds back
+		synced   map[string]time.Time   // oldest sync time per GitHub user
 		err      error
 	}
 	cachedFor := map[string]cached{}
@@ -355,7 +399,8 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 		c, ok := cachedFor[m.LinuxUser]
 		if !ok {
 			data, err := cache.Read(m.LinuxUser)
-			c = cached{byGrant: activeKeysByGrant(data, r.Now), withheld: withheldKeysByGrant(data, r.Now), err: err}
+			login := pol.login(m.LinuxUser)
+			c = cached{byGrant: activeKeysByGrant(data, r.Now, login), withheld: withheldKeysByGrant(data, r.Now, login), synced: keycache.SyncTimes(data), err: err}
 			cachedFor[m.LinuxUser] = c
 			if err != nil {
 				r.problem("Cannot read cached keys for %s: %v", m.LinuxUser, err)
@@ -369,19 +414,23 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			// checkUnconfiguredCache reports.
 			ms.CachedKeys = c.byGrant[grant{m.GitHubUser, m.From}]
 		}
+		ms.MaxStale = pol.pairs.MaxStaleFor(m.LinuxUser, m.GitHubUser, pol.settings, r.Now)
+		synced, haveSynced := c.synced[m.GitHubUser]
+		ms.Synced = synced
 
 		var u *syncstate.User
 		if st != nil {
 			u = st.Users[m.GitHubUser]
 		}
 
-		// Expired grants are skipped by sync and filtered by 'gh-sks keys',
-		// so they are expected to have no usable keys. Any fetch history
-		// recorded before the expiration (or for another, active mapping
-		// of the same GitHub user) is still shown.
-		// If the expiration was shortened after the last sync, the cache can
-		// still hold keys tagged with the old, later expiration (or none),
-		// and those keep authorizing logins until the next sync.
+		// Expired grants are skipped by sync, and 'gh-sks keys' withholds
+		// their keys once no unexpired line grants the pair, even when the
+		// cache still tags them with an older, later expiration (or none).
+		// If another line of the pair (with another from= value) is still
+		// unexpired, the keys cached under this grant's restriction keep
+		// authorizing logins until the next sync rewrites them. Any fetch
+		// history recorded before the expiration (or for another, active
+		// mapping of the same GitHub user) is still shown.
 		if m.Expired(r.Now) {
 			ms.Status = "expired"
 			if u != nil {
@@ -395,11 +444,30 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			continue
 		}
 
+		// Keys that have not synced within max_stale stay cached, but
+		// logins refuse them, whatever the fetch history says or whether
+		// there is one: the cached sync times alone decide.
+		pastMaxStale := haveSynced && ms.MaxStale.Stale(synced, r.Now)
+		cacheAge := func() {
+			if !haveSynced || synced.IsZero() || !ms.MaxStale.Enabled() {
+				return
+			}
+			cutoff := synced.Add(ms.MaxStale.Duration())
+			switch {
+			case pastMaxStale:
+				ms.Status += " (past max_stale, not served)"
+				r.problem("%s: cached keys last synced %s are past max_stale %s and no longer authorize logins (cutoff %s); fix the sync or raise max_stale", label, ago(r.Now, synced), ms.MaxStale, stamp(r.Now, cutoff))
+			case r.Now.Sub(synced) >= ms.MaxStale.Duration()/2:
+				r.problem("%s: cached keys last synced %s stop authorizing logins at %s (max_stale %s) unless a sync succeeds", label, ago(r.Now, synced), stamp(r.Now, cutoff), ms.MaxStale)
+			}
+		}
+
 		if u == nil {
 			ms.Status = "not synced"
 			if st != nil {
 				r.problem("%s: not fetched yet; run 'sudo gh-sks sync'", label)
 			}
+			cacheAge()
 			r.Mappings = append(r.Mappings, ms)
 			continue
 		}
@@ -417,7 +485,9 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			// means keys GitHub no longer lists, such as a removed key,
 			// still authorize logins.
 			switch {
-			case !consistent:
+			case !consistent, pastMaxStale:
+				// Keys withheld for max_stale are reported below,
+				// not as missing.
 			case ms.CachedKeys < u.Keys && ms.CachedKeys+c.withheld[grant{m.GitHubUser, m.From}].total() >= u.Keys:
 				ms.Status = "withheld keys"
 				r.reportWithheld(label, m.LinuxUser, c.withheld[grant{m.GitHubUser, m.From}])
@@ -447,6 +517,7 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			}
 			r.problem("%s: last fetch failed (%s); %d cached key(s) still in use, %s", label, u.Error, max(ms.CachedKeys, 0), last)
 		}
+		cacheAge()
 		if u.Result != syncstate.ResultOK {
 			r.reportWithheld(label, m.LinuxUser, c.withheld[grant{m.GitHubUser, m.From}])
 		}
@@ -642,7 +713,7 @@ func (r *Report) Write(w io.Writer) error {
 		fmt.Fprintln(bw, "  No mappings configured.")
 	} else {
 		tw := tabwriter.NewWriter(bw, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "  LINUX USER\tGITHUB USER\tFROM\tSTATUS\tCACHED KEYS\tLAST SUCCESSFUL FETCH")
+		fmt.Fprintln(tw, "  LINUX USER\tGITHUB USER\tFROM\tSTATUS\tCACHED KEYS\tMAX STALE\tLAST SUCCESSFUL FETCH")
 		for _, m := range r.Mappings {
 			keys := fmt.Sprint(m.CachedKeys)
 			if m.CachedKeys < 0 {
@@ -658,7 +729,11 @@ func (r *Report) Write(w io.Writer) error {
 			if from == "" {
 				from = "any"
 			}
-			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, from, m.Status, keys, last)
+			limit := "-"
+			if m.MaxStale.Set() {
+				limit = m.MaxStale.String()
+			}
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, from, m.Status, keys, limit, last)
 		}
 		tw.Flush()
 	}
@@ -801,11 +876,12 @@ func until(now, t time.Time) string {
 // canonical from= value ("" if unrestricted).
 type grant struct{ gh, from string }
 
-// activeKeysByGrant counts cached keys per grant, ignoring keys whose grant
-// has expired since 'gh-sks keys' no longer serves them.
-func activeKeysByGrant(data []byte, now time.Time) map[grant]int {
+// activeKeysByGrant counts cached keys per grant that 'gh-sks keys' still
+// serves under policy, ignoring keys whose grant has expired, whose mapping
+// is gone, or which are past their max_stale.
+func activeKeysByGrant(data []byte, now time.Time, policy keycache.Policy) map[grant]int {
 	counts := map[grant]int{}
-	for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
+	for _, line := range strings.Split(string(keycache.Active(data, now, policy)), "\n") {
 		if ignoredBySSHD(line) || !validKey(line) {
 			continue
 		}
@@ -837,13 +913,16 @@ func (r *Report) reportWithheld(label, linuxUser string, w withheldKeys) {
 }
 
 // withheldKeysByGrant counts, per grant, the distinct unexpired keys that
-// sync withheld and that 'gh-sks keys' does not serve now.
-func withheldKeysByGrant(data []byte, now time.Time) map[grant]withheldKeys {
+// sync withheld and that 'gh-sks keys' does not serve now under policy.
+// Keys policy refuses (past max_stale, or no longer granted) are not
+// counted: they are not served whatever their restrictions.
+func withheldKeysByGrant(data []byte, now time.Time, policy keycache.Policy) map[grant]withheldKeys {
 	served := map[string]bool{}
-	for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
+	for _, line := range strings.Split(string(keycache.Active(data, now, policy)), "\n") {
 		served[line] = true
 	}
-	conflicting := keycache.Conflicting(data, now)
+	accept := policy.Accepts(now)
+	conflicting := keycache.Conflicting(data, now, accept)
 	type withheldKey struct {
 		g  grant
 		id string
@@ -852,7 +931,7 @@ func withheldKeysByGrant(data []byte, now time.Time) map[grant]withheldKeys {
 	counts := map[grant]withheldKeys{}
 	for _, line := range strings.Split(string(data), "\n") {
 		e, ok, err := keycache.ParseLine(line)
-		if !ok || err != nil || !e.Withheld || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
+		if !ok || err != nil || !e.Withheld || (!e.Expires.IsZero() && !now.Before(e.Expires)) || (accept != nil && !accept(e)) {
 			continue
 		}
 		e.Withheld = false
@@ -889,10 +968,10 @@ func ignoredBySSHD(line string) bool {
 }
 
 // checkUnconfiguredCache reports cached keys that still authorize logins but
-// belong to no configured mapping, for example after a mapping was deleted
-// from the config by hand. 'gh-sks keys' serves the cache without consulting
-// the config, so these keep working until the next sync revokes them.
-func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping, consistent bool) {
+// belong to no configured mapping. 'gh-sks keys' withholds keys whose
+// mapping is gone while it can read the config, so these are keys it serves
+// because the config is unreadable, and keys gh-sks did not add.
+func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping, pol policy, consistent bool) {
 	if !consistent {
 		return
 	}
@@ -922,7 +1001,7 @@ func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping,
 		counts := map[string]int{}
 		outdated := map[grant]int{}
 		untagged := 0
-		for _, line := range strings.Split(string(keycache.Active(data, r.Now)), "\n") {
+		for _, line := range strings.Split(string(keycache.Active(data, r.Now, pol.login(linuxUser))), "\n") {
 			if ignoredBySSHD(line) || !validKey(line) {
 				continue
 			}

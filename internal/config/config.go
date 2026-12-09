@@ -43,6 +43,8 @@ type Mapping struct {
 	// From, when non-empty, limits the grant to clients connecting from these
 	// addresses. It is a canonical address list as returned by ParseFrom.
 	From string
+	// MaxStale, when set, overrides the global max_stale for this grant.
+	MaxStale MaxStale
 }
 
 // String formats m as a mapping file line.
@@ -53,6 +55,9 @@ func (m Mapping) String() string {
 	}
 	if m.From != "" {
 		s += " " + FromPrefix + m.From
+	}
+	if m.MaxStale.Set() {
+		s += " " + MaxStalePrefix + m.MaxStale.String()
 	}
 	return s
 }
@@ -236,6 +241,10 @@ var Fields = []Field{
 		m.From, err = ParseFrom(v)
 		return err
 	}},
+	{Key: "max_stale", Set: func(m *Mapping, v string) (err error) {
+		m.MaxStale, err = ParseMaxStale(v)
+		return err
+	}},
 }
 
 func lookupField(key string) (Field, bool) {
@@ -322,7 +331,7 @@ func Parse(r io.Reader) (File, error) {
 
 // Load reads and parses the mapping file at path.
 func Load(path string) (File, error) {
-	fh, err := os.Open(path)
+	fh, err := openRegular(path)
 	if err != nil {
 		return File{}, err
 	}
@@ -334,19 +343,18 @@ func Load(path string) (File, error) {
 type AddResult int
 
 const (
-	// Unchanged means an equivalent mapping with the same expiration and
-	// source address restriction exists.
+	// Unchanged means an equivalent mapping with the same options exists.
 	Unchanged AddResult = iota
 	// Added means a new mapping line was appended.
 	Added
-	// Updated means existing lines for the pair now carry m's expiration and
-	// source address restriction.
+	// Updated means existing lines for the pair now carry m's options.
 	Updated
 )
 
 // Add appends m to the file at path, creating it if needed. If the pair is
-// already mapped, its lines are rewritten with m's expiration and source
-// address restriction instead, so re-adding a pair changes or clears them.
+// already mapped, its lines are rewritten with m's expiration, source
+// address restriction and max_stale instead, so re-adding a pair changes or
+// clears them.
 func Add(path string, m Mapping) (AddResult, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return Unchanged, err
@@ -368,7 +376,7 @@ func Add(path string, m Mapping) (AddResult, error) {
 		line := sc.Text()
 		if existing, skip, err := parseLine(line); !skip && err == nil && existing.Equal(m) {
 			found = true
-			if !existing.Expires.Equal(m.Expires) || existing.From != m.From {
+			if !existing.Expires.Equal(m.Expires) || existing.From != m.From || existing.MaxStale != m.MaxStale {
 				changed = true
 				line = m.String()
 			}

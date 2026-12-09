@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/BenDutton/gh-sks/internal/attribution"
+	"github.com/BenDutton/gh-sks/internal/keycache"
 	"github.com/BenDutton/gh-sks/internal/keysync"
 )
 
@@ -26,20 +27,24 @@ const readLockTimeout = 10 * time.Second
 // index loads the cache and fingerprint history under a shared cache lock,
 // so a sync committing at the same time cannot show a key's new owner
 // before the history records when that owner got it. If the lock cannot be
-// taken the index is still built, with a warning.
-func (a *app) index(ctx context.Context) (attribution.Index, error) {
+// taken the index is still built, with a warning. The mapping file and
+// settings are read under the same lock, and returned, so the index and the
+// statuses shown judge cached keys as logins did at that moment.
+func (a *app) index(ctx context.Context) (attribution.Index, policySnapshot, error) {
 	if a.paths.CacheLock != "" {
 		unlock, err := keysync.ReadLock(ctx, a.paths.CacheLock, readLockTimeout)
 		switch {
 		case err == nil:
 			defer unlock()
 		case ctx.Err() != nil:
-			return nil, ctx.Err()
+			return nil, policySnapshot{}, ctx.Err()
 		default:
 			a.log.Warn("Reading keys without the cache lock; a sync in progress may make results inconsistent", "err", err)
 		}
 	}
-	return attribution.NewIndexAt(a.cache(), a.paths.HistoryFile, a.now())
+	policies := a.policies()
+	idx, err := attribution.NewIndex(a.cache(), a.paths.HistoryFile, policies.history(), policies.now)
+	return idx, policies, err
 }
 
 // who looks up a key fingerprint, as sshd logs it, in the local cache and
@@ -52,7 +57,7 @@ func (a *app) who(ctx context.Context, args []string) error {
 	if !ok {
 		return usageError(fmt.Sprintf("%q is not a SHA256 key fingerprint (for example SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8)", args[0]))
 	}
-	idx, err := a.index(ctx)
+	idx, policies, err := a.index(ctx)
 	if err != nil {
 		return err
 	}
@@ -75,12 +80,24 @@ func (a *app) who(ctx context.Context, args []string) error {
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tSTATUS")
 	for _, m := range matches {
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now))
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now, policies.login(m.LinuxUser)))
 	}
 	return tw.Flush()
 }
 
-func matchStatus(m attribution.Match, now time.Time) string {
+// matchStatus describes m as of now. A cached key is only "active" if a
+// login would accept it: policy (the same one 'gh-sks keys' applies) may
+// withhold it because its mapping is gone or it is past max_stale.
+func matchStatus(m attribution.Match, now time.Time, policy keycache.Policy) string {
+	if m.Cached && (m.Expires.IsZero() || now.Before(m.Expires)) && policy != nil {
+		limit, granted := policy(m.GitHubUser)
+		switch {
+		case !granted:
+			return "not served (no current mapping)"
+		case limit.Stale(m.Synced, now):
+			return "not served (not synced since " + timeText(m.Synced) + ", max_stale " + limit.String() + ")"
+		}
+	}
 	switch {
 	case !m.Cached:
 		return "removed (last synced " + timeText(m.LastSeen) + ")"
@@ -121,7 +138,7 @@ func (a *app) logins(ctx context.Context, args []string) error {
 		fmt.Fprintf(a.stdout, "No SSH public-key logins in the journal (--since %s).\n", *since)
 		return nil
 	}
-	idx, err := a.index(ctx)
+	idx, _, err := a.index(ctx)
 	if err != nil {
 		return err
 	}
@@ -141,7 +158,9 @@ func (a *app) logins(ctx context.Context, args []string) error {
 // judged by who held the key at the login's time. Owners mapped to the Linux
 // user that logged in are preferred. A key that has since been removed is
 // marked "(removed)", and "(uncertain)" is added when the login came after
-// the last sync that saw the key, so it may already have been removed. Keys
+// the last sync that saw the key, so it may already have been removed. A key
+// still cached but no longer accepted (past max_stale, or its mapping gone)
+// is marked "(not served)", as its owner is only known up to then. Keys
 // gh-sks does not manage, or did not yet manage then, are "unknown".
 func loginOwner(idx attribution.Index, l attribution.Login) string {
 	matches, certain := idx.LookupAt(l.Fingerprint, l.LinuxUser, l.Time)
@@ -154,8 +173,11 @@ func loginOwner(idx attribution.Index, l attribution.Login) string {
 		}
 		seen[m.GitHubUser] = true
 		var notes []string
-		if !m.Cached {
+		switch {
+		case !m.Cached:
 			notes = append(notes, "removed")
+		case !m.Served:
+			notes = append(notes, "not served")
 		}
 		if !certain {
 			notes = append(notes, "uncertain")

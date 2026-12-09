@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/BenDutton/gh-sks/internal/config"
 )
 
 func TestCache(t *testing.T) {
@@ -118,26 +120,83 @@ func TestCacheNeverFollowsSymlinkedEntry(t *testing.T) {
 
 func TestLineRoundTrip(t *testing.T) {
 	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	synced := time.Date(2025, 6, 29, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		expires time.Time
-		line    string
+		synced, expires time.Time
+		line            string
 	}{
-		{time.Time{}, "ssh-ed25519 AAAA github:octocat"},
-		{exp, "ssh-ed25519 AAAA github:octocat expires=2025-06-30T15:00:00Z"},
+		{time.Time{}, time.Time{}, "ssh-ed25519 AAAA github:octocat"},
+		{time.Time{}, exp, "ssh-ed25519 AAAA github:octocat expires=2025-06-30T15:00:00Z"},
+		{synced, time.Time{}, "ssh-ed25519 AAAA synced=2025-06-29T12:00:00Z github:octocat"},
+		{synced, exp, "ssh-ed25519 AAAA synced=2025-06-29T12:00:00Z github:octocat expires=2025-06-30T15:00:00Z"},
 	} {
-		if got := Line("ssh-ed25519 AAAA", "octocat", tc.expires); got != tc.line {
+		in := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", Synced: tc.synced, Expires: tc.expires}
+		if got := in.String(); got != tc.line {
 			t.Errorf("Line = %q, want %q", got, tc.line)
 		}
 		e, ok, err := ParseLine(tc.line)
-		if err != nil || !ok || e.Key != "ssh-ed25519 AAAA" || e.GitHubUser != "octocat" || !e.Expires.Equal(tc.expires) || e.From != "" {
+		if err != nil || !ok || e.Key != in.Key || e.GitHubUser != "octocat" || !e.Expires.Equal(tc.expires) || !e.Synced.Equal(tc.synced) || e.From != "" {
 			t.Errorf("ParseLine(%q) = %+v, %v, %v", tc.line, e, ok, err)
 		}
 	}
 	if _, ok, err := ParseLine("ssh-ed25519 AAAA"); ok || err != nil {
 		t.Errorf("ParseLine(untagged) ok=%v err=%v", ok, err)
 	}
-	if _, _, err := ParseLine("ssh-ed25519 AAAA github:x expires=junk"); err == nil {
-		t.Error("ParseLine accepted malformed expiration")
+	for _, bad := range []string{
+		"ssh-ed25519 AAAA github:x expires=junk",
+		"ssh-ed25519 AAAA synced=junk github:x",
+	} {
+		if _, _, err := ParseLine(bad); err == nil {
+			t.Errorf("ParseLine(%q) accepted a malformed timestamp", bad)
+		}
+	}
+}
+
+// legacyParseLine is ParseLine as released before sync times were recorded.
+// Downgraded installs parse the cache with it.
+func legacyParseLine(line string) (key, githubUser string, expires time.Time, ok bool, err error) {
+	fields := strings.Fields(line)
+	n := len(fields)
+	if n > 0 {
+		if v, found := strings.CutPrefix(fields[n-1], config.ExpiresPrefix); found {
+			if expires, err = config.ParseExpiry(v); err != nil {
+				return "", "", time.Time{}, false, err
+			}
+			n--
+		}
+	}
+	if n < 3 {
+		return "", "", expires, false, nil
+	}
+	user, found := strings.CutPrefix(fields[n-1], ownerPrefix)
+	if !found || user == "" {
+		return "", "", expires, false, nil
+	}
+	return strings.Join(fields[:n-1], " "), strings.ToLower(user), expires, true, nil
+}
+
+func TestLegacyParserReadsSyncedLines(t *testing.T) {
+	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	synced := time.Date(2025, 6, 29, 12, 0, 0, 0, time.UTC)
+	for _, expires := range []time.Time{{}, exp} {
+		line := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "octocat", Synced: synced, Expires: expires}.String()
+		key, user, gotExp, ok, err := legacyParseLine(line)
+		// The old parser must still find the owner and the expiration; it
+		// sees synced= as part of the key's comment.
+		if err != nil || !ok || user != "octocat" || !gotExp.Equal(expires) ||
+			key != "ssh-ed25519 AAAA synced=2025-06-29T12:00:00Z" {
+			t.Errorf("legacyParseLine(%q) = %q, %q, %v, %v, %v", line, key, user, gotExp, ok, err)
+		}
+		// When an old version preserves that key during an outage it writes
+		// it back as "<key> github:<user> [expires=...]", which the current
+		// parser reads as the original entry.
+		back := key + " " + ownerPrefix + user
+		if !gotExp.IsZero() {
+			back += " " + config.ExpiresPrefix + config.FormatExpiry(gotExp)
+		}
+		if back != line {
+			t.Errorf("legacy round trip = %q, want %q", back, line)
+		}
 	}
 }
 
@@ -150,7 +209,7 @@ func TestActive(t *testing.T) {
 		"ssh-rsa LEGACY\n" +
 		"ssh-ed25519 NOEOL github:dave")
 
-	before := string(Active(data, exp.Add(-time.Second)))
+	before := string(Active(data, exp.Add(-time.Second), nil))
 	want := "ssh-ed25519 PERM github:alice\n" +
 		"ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z\n" +
 		"ssh-rsa LEGACY\n" +
@@ -159,13 +218,57 @@ func TestActive(t *testing.T) {
 		t.Errorf("Active(before) = %q, want %q", before, want)
 	}
 
-	at := string(Active(data, exp))
+	at := string(Active(data, exp, nil))
 	want = "ssh-ed25519 PERM github:alice\nssh-rsa LEGACY\nssh-ed25519 NOEOL github:dave\n"
 	if at != want {
 		t.Errorf("Active(at expiry) = %q, want %q", at, want)
 	}
-	if got := Active(nil, exp); len(got) != 0 {
+	if got := Active(nil, exp, nil); len(got) != 0 {
 		t.Errorf("Active(nil) = %q", got)
+	}
+}
+
+func TestActiveMaxStale(t *testing.T) {
+	synced := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	data := []byte("ssh-ed25519 DAY synced=2025-06-30T12:00:00Z github:day\n" +
+		"ssh-ed25519 OFF synced=2025-06-30T12:00:00Z github:off\n" +
+		"ssh-ed25519 OLD github:day\n" +
+		"ssh-ed25519 BADSYNC synced=junk github:day\n")
+	limits := func(gh string) (config.MaxStale, bool) {
+		if gh == "off" {
+			return config.MaxStaleOff, true
+		}
+		return config.MaxStale(24 * time.Hour), true
+	}
+
+	before := string(Active(data, synced.Add(24*time.Hour-time.Second), limits))
+	want := "ssh-ed25519 DAY synced=2025-06-30T12:00:00Z github:day\n" +
+		"ssh-ed25519 OFF synced=2025-06-30T12:00:00Z github:off\n" +
+		"ssh-ed25519 OLD github:day\n"
+	if before != want {
+		t.Errorf("Active(before cutoff) = %q, want %q", before, want)
+	}
+	// At the cutoff the 24h key is withheld. "off" never expires, and a
+	// line cached before sync times were recorded stays fresh.
+	at := string(Active(data, synced.Add(24*time.Hour), limits))
+	want = "ssh-ed25519 OFF synced=2025-06-30T12:00:00Z github:off\n" +
+		"ssh-ed25519 OLD github:day\n"
+	if at != want {
+		t.Errorf("Active(at cutoff) = %q, want %q", at, want)
+	}
+}
+
+// Keys whose grant the policy no longer has are withheld however fresh they
+// are; untagged lines cannot be attributed and are left alone.
+func TestActiveWithholdsUngranted(t *testing.T) {
+	now := time.Date(2025, 6, 30, 12, 0, 0, 0, time.UTC)
+	data := []byte("ssh-ed25519 KEEP synced=2025-06-30T12:00:00Z github:kept\n" +
+		"ssh-ed25519 GONE synced=2025-06-30T12:00:00Z github:gone\n" +
+		"ssh-rsa UNTAGGED\n")
+	policy := func(gh string) (config.MaxStale, bool) { return config.MaxStaleOff, gh != "gone" }
+	want := "ssh-ed25519 KEEP synced=2025-06-30T12:00:00Z github:kept\nssh-rsa UNTAGGED\n"
+	if got := string(Active(data, now, policy)); got != want {
+		t.Errorf("Active = %q, want %q", got, want)
 	}
 }
 
@@ -260,11 +363,11 @@ func TestActiveKeepsFromAndDropsDamagedOnes(t *testing.T) {
 		`from="10.8.0.0/16 ssh-ed25519 BROKEN github:dave` + "\n")
 	want := `from="10.8.0.0/16" ssh-ed25519 VPN github:alice` + "\n" +
 		`from="10.8.0.0/16" ssh-ed25519 TEMP github:bob expires=2025-06-30T15:00:00Z` + "\n"
-	if got := string(Active(data, exp.Add(-time.Second))); got != want {
+	if got := string(Active(data, exp.Add(-time.Second), nil)); got != want {
 		t.Errorf("Active(before) = %q, want %q", got, want)
 	}
 	want = `from="10.8.0.0/16" ssh-ed25519 VPN github:alice` + "\n"
-	if got := string(Active(data, exp)); got != want {
+	if got := string(Active(data, exp, nil)); got != want {
 		t.Errorf("Active(at expiry) = %q, want %q", got, want)
 	}
 }
@@ -319,7 +422,7 @@ func TestActiveReevaluatesWithheldLines(t *testing.T) {
 		{"untagged unrestricted copy", restricted + "ssh-ed25519 K\n" + "ssh-rsa LEGACY\n", exp, "ssh-rsa LEGACY\n"},
 		{"untagged copy, other restriction", restricted + `from="10.9.0.0/16" ssh-ed25519 K` + "\n" + "ssh-rsa LEGACY\n", exp, "ssh-rsa LEGACY\n"},
 	} {
-		if got := string(Active([]byte(tc.data), tc.now)); got != tc.want {
+		if got := string(Active([]byte(tc.data), tc.now, nil)); got != tc.want {
 			t.Errorf("%s: Active = %q, want %q", tc.name, got, tc.want)
 		}
 	}
@@ -363,8 +466,29 @@ func TestConflicting(t *testing.T) {
 		`#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 L github:a` + "\n" +
 		"#gh-sks-withheld ssh-ed25519 L github:b expires=2025-06-01T00:00:00Z\n" +
 		"ssh-rsa M github:c\n"
-	got := Conflicting([]byte(data), now)
+	got := Conflicting([]byte(data), now, nil)
 	if !got["ssh-ed25519 K"] || len(got) != 1 {
 		t.Errorf("Conflicting = %v, want only ssh-ed25519 K", got)
+	}
+}
+
+// A grant past its max_stale is not served, so it no longer conflicts: the
+// remaining grant's withheld lines are served again at login, as when a
+// conflicting grant expires.
+func TestActiveReleasesKeyWhenConflictingGrantIsStale(t *testing.T) {
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	stale := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "old", Synced: now.Add(-2 * time.Hour), From: "10.8.0.0/16", Withheld: true}
+	fresh := Entry{Key: "ssh-ed25519 AAAA", GitHubUser: "new", Synced: now, Withheld: true}
+	data := []byte(stale.String() + "\n" + fresh.String() + "\n")
+	hourly := Policy(func(string) (config.MaxStale, bool) { return config.MaxStale(time.Hour), true })
+	if got := string(Active(data, now, nil)); got != "" {
+		t.Errorf("Active without policy = %q, want the conflicting key withheld", got)
+	}
+	fresh.Withheld = false
+	if got, want := string(Active(data, now, hourly)), fresh.String()+"\n"; got != want {
+		t.Errorf("Active = %q, want %q", got, want)
+	}
+	if got := Conflicting(data, now, hourly.Accepts(now)); len(got) != 0 {
+		t.Errorf("Conflicting = %v, want none", got)
 	}
 }

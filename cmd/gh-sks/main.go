@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,6 +32,7 @@ import (
 	"github.com/BenDutton/gh-sks/internal/selfupdate"
 	"github.com/BenDutton/gh-sks/internal/setup"
 	"github.com/BenDutton/gh-sks/internal/status"
+	"github.com/BenDutton/gh-sks/internal/syncstate"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -41,12 +43,14 @@ const usage = `Usage: gh-sks <command> [arguments]
 Let GitHub users log in over SSH using the public keys on their GitHub account.
 
 Commands:
-  add <linux_user> <github_user> [--expires <time>] [--from <addresses>]
+  add <linux_user> <github_user> [--expires <time>] [--from <addresses>] [--max-stale <duration>]
                                       Allow a GitHub user to log in as a Linux user,
                                       optionally until an RFC 3339 time such as
-                                      2025-06-30T17:00:00Z, and only from IPv4/IPv6
+                                      2025-06-30T17:00:00Z, only from IPv4/IPv6
                                       addresses or CIDR ranges such as
-                                      10.8.0.0/16,203.0.113.7
+                                      10.8.0.0/16,203.0.113.7, and with its own limit
+                                      on how long keys are served without a
+                                      successful sync (e.g. 24h, 7d or off)
   remove <linux_user> <github_user>   Remove a mapping
   list                                List configured mappings
   check [--strict] [--quiet] [--no-local] [<file>|-]
@@ -112,7 +116,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var err error
 	switch cmd {
 	case "add":
-		err = a.add(rest)
+		err = a.add(ctx, rest)
 	case "remove":
 		err = a.remove(ctx, rest)
 	case "list":
@@ -200,10 +204,13 @@ func mappingArgs(cmd string, args []string) (config.Mapping, error) {
 	return m, nil
 }
 
-const addUsage = usageError("usage: gh-sks add <linux_user> <github_user> [--expires <RFC 3339 time>] [--from <addresses>]")
+const addUsage = usageError("usage: gh-sks add <linux_user> <github_user> [--expires <RFC 3339 time>] [--from <addresses>] [--max-stale <duration|off>]")
 
-// addArgs parses add's arguments. --expires and --from may appear before or
-// after the positional arguments, as "--flag X" or "--flag=X".
+// addFlags are the options add accepts.
+var addFlags = []string{"expires", "from", "max-stale"}
+
+// addArgs parses add's arguments. Flags may appear before or after the
+// positional arguments, as "--flag X" or "--flag=X".
 func (a *app) addArgs(args []string) (config.Mapping, error) {
 	var pos []string
 	flags := map[string]string{}
@@ -211,7 +218,7 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 		arg := args[i]
 		name, val, hasVal := strings.Cut(arg, "=")
 		name = strings.TrimPrefix(strings.TrimPrefix(name, "-"), "-")
-		if !strings.HasPrefix(arg, "-") || (name != "expires" && name != "from") {
+		if !strings.HasPrefix(arg, "-") || !slices.Contains(addFlags, name) {
 			if strings.HasPrefix(arg, "-") {
 				return config.Mapping{}, addUsage
 			}
@@ -242,6 +249,11 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 			return config.Mapping{}, usageError(err.Error())
 		}
 	}
+	if v, ok := flags["max-stale"]; ok {
+		if m.MaxStale, err = config.ParseMaxStale(v); err != nil {
+			return config.Mapping{}, usageError(err.Error())
+		}
+	}
 	if expires, ok := flags["expires"]; ok {
 		if m.Expires, err = config.ParseExpiry(expires); err != nil {
 			return config.Mapping{}, usageError(err.Error())
@@ -253,7 +265,28 @@ func (a *app) addArgs(args []string) (config.Mapping, error) {
 	return m, nil
 }
 
-func (a *app) add(args []string) error {
+// editOptions configures a config edit that holds the cache lock, so it
+// cannot interleave with a sync's commit.
+func (a *app) editOptions() keysync.RemoveOptions {
+	opts := keysync.RemoveOptions{
+		ConfigPath:    a.paths.ConfigFile,
+		Cache:         a.cache(),
+		CacheLockPath: a.paths.CacheLock,
+		HistoryPath:   a.paths.HistoryFile,
+		SettingsPath:  a.paths.SettingsFile,
+		Logger:        a.log,
+	}
+	// The cache tree is writable by the service account, so never touch it
+	// with root credentials: a compromised service account could plant
+	// links there pointing at root-only files.
+	if opts.Cache.UID >= 0 && opts.Cache.GID >= 0 {
+		uid, gid := opts.Cache.UID, opts.Cache.GID
+		opts.AsCacheOwner = func(fn func() error) error { return asUser(uid, gid, fn) }
+	}
+	return opts
+}
+
+func (a *app) add(ctx context.Context, args []string) error {
 	m, err := a.addArgs(args)
 	if err != nil {
 		return err
@@ -264,11 +297,19 @@ func (a *app) add(args []string) error {
 	if _, err := user.Lookup(m.LinuxUser); err != nil {
 		a.log.Warn("Linux user does not exist on this system", "linux_user", m.LinuxUser)
 	}
-	res, err := config.Add(a.paths.ConfigFile, m)
+	ctx, cancel := context.WithTimeout(ctx, removeLockTimeout)
+	defer cancel()
+	res, err := keysync.Add(ctx, a.editOptions(), m)
 	if err != nil {
 		return err
 	}
 	attrs := []any{"linux_user", m.LinuxUser, "github_user", m.GitHubUser, "expires", expiresText(m.Expires), "from", fromText(m.From)}
+	if m.MaxStale.Set() {
+		attrs = append(attrs, "max_stale", m.MaxStale.String())
+	}
+	if m.MaxStale.Enabled() && m.MaxStale.Duration() < time.Hour {
+		a.log.Warn("max_stale is under an hour; a few missed syncs will lock this user out", "max_stale", m.MaxStale.String())
+	}
 	switch res {
 	case config.Unchanged:
 		a.log.Warn("Mapping already exists", attrs...)
@@ -292,21 +333,7 @@ func (a *app) remove(ctx context.Context, args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, removeLockTimeout)
 	defer cancel()
-	opts := keysync.RemoveOptions{
-		ConfigPath:    a.paths.ConfigFile,
-		Cache:         a.cache(),
-		CacheLockPath: a.paths.CacheLock,
-		HistoryPath:   a.paths.HistoryFile,
-		Logger:        a.log,
-	}
-	// The cache tree is writable by the service account, so never touch it
-	// with root credentials: a compromised service account could plant
-	// links there pointing at root-only files.
-	if opts.Cache.UID >= 0 && opts.Cache.GID >= 0 {
-		uid, gid := opts.Cache.UID, opts.Cache.GID
-		opts.AsCacheOwner = func(fn func() error) error { return asUser(uid, gid, fn) }
-	}
-	removed, err := keysync.Remove(ctx, opts, m)
+	removed, err := keysync.Remove(ctx, a.editOptions(), m)
 	var re *keysync.RevokeError
 	switch {
 	case errors.As(err, &re):
@@ -352,17 +379,67 @@ func (a *app) list(args []string) error {
 		fmt.Fprintln(a.stdout, "No mappings configured.")
 		return nil
 	}
+	pairs := cfg.Pairs()
+	settings, _, err := config.LoadSettings(a.paths.SettingsFile)
+	if err != nil {
+		// The service account may still read it (root:gh-sks 0640), so
+		// logins may apply another limit than shown here.
+		fmt.Fprintf(a.stderr, "gh-sks: cannot read %s, so MAX STALE shows the built-in default; run with sudo to see the configured limit: %v\n", a.paths.SettingsFile, err)
+		settings = config.Settings{}
+	}
+	cache := keycache.Cache{Dir: a.paths.CacheDir, UID: -1, GID: -1}
+	synced := map[string]map[string]time.Time{} // linux user -> github user -> oldest sync
+	// The sync state records each GitHub user's last successful fetch even
+	// when nothing is cached for it (no keys on GitHub, or the keys were
+	// removed), so LAST SYNC is shown then too. It is optional.
+	var state *syncstate.State
+	if a.paths.StateFile != "" {
+		state, _ = syncstate.Load(a.paths.StateFile)
+	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	now := a.now()
-	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES\tFROM")
+	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES\tFROM\tMAX STALE\tLAST SYNC")
 	for _, m := range cfg.Mappings {
 		exp := expiresText(m.Expires)
 		if m.Expired(now) {
 			exp += " (expired)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp, fromText(m.From))
+		limit := pairs.MaxStaleFor(m.LinuxUser, m.GitHubUser, settings, now)
+		limitText := limit.String()
+		if !m.MaxStale.Set() {
+			limitText += " (default)"
+		}
+		if _, ok := synced[m.LinuxUser]; !ok && a.paths.CacheDir != "" {
+			synced[m.LinuxUser] = cachedSyncTimes(cache, m.LinuxUser)
+		}
+		last, known := synced[m.LinuxUser][m.GitHubUser]
+		lastText := "-"
+		switch {
+		case known && last.IsZero():
+			lastText = "unknown (cached by an older version)"
+		case known && limit.Stale(last, now):
+			lastText = config.FormatExpiry(last) + " (stale, not served)"
+		case known && limit.Enabled():
+			lastText = config.FormatExpiry(last) + " (max_stale cutoff " + config.FormatExpiry(last.Add(limit.Duration())) + ")"
+		case known:
+			lastText = config.FormatExpiry(last)
+		case state != nil && state.Users[m.GitHubUser] != nil && state.Users[m.GitHubUser].LastSuccess != nil:
+			lastText = config.FormatExpiry(*state.Users[m.GitHubUser].LastSuccess) + " (no keys cached)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp, fromText(m.From), limitText, lastText)
 	}
 	return tw.Flush()
+}
+
+// cachedSyncTimes returns, for each GitHub user with keys cached for
+// linuxUser, the oldest time those keys were synced. A zero time means the
+// keys predate sync tracking. Unreadable caches yield no entries.
+func cachedSyncTimes(c keycache.Cache, linuxUser string) map[string]time.Time {
+	data, err := c.Read(linuxUser)
+	if err != nil {
+		return map[string]time.Time{}
+	}
+	return keycache.SyncTimes(data)
 }
 
 func fromText(from string) string {
@@ -527,6 +604,7 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	}
 	return keysync.Run(ctx, keysync.Options{
 		ConfigPath:    a.paths.ConfigFile,
+		SettingsPath:  a.paths.SettingsFile,
 		Cache:         a.cache(),
 		LockPath:      a.paths.LockFile,
 		CacheLockPath: a.paths.CacheLock,
@@ -541,9 +619,9 @@ func (a *app) sync(ctx context.Context, args []string) error {
 
 // keys is invoked by sshd for every public-key login attempt. It only reads
 // the local cache so logins never depend on GitHub being reachable, and it
-// drops keys whose grant has expired so expiry does not wait for a sync.
-// Keys from source-restricted grants carry a from="..." option that sshd
-// enforces.
+// drops keys whose grant has expired, or which have not synced within their
+// max_stale, so neither limit waits for a sync. Keys from source-restricted
+// grants carry a from="..." option that sshd enforces.
 func (a *app) keys(args []string) error {
 	if len(args) != 1 {
 		return usageError("usage: gh-sks keys <linux_user>")
@@ -552,8 +630,81 @@ func (a *app) keys(args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = a.stdout.Write(keycache.Active(data, a.now()))
+	if len(data) == 0 {
+		return nil
+	}
+	_, err = a.stdout.Write(keycache.Active(data, a.now(), a.loginPolicy(args[0])))
 	return err
+}
+
+// loginPolicy decides, from the mapping file and global settings, which of
+// linuxUser's cached keys may be served. When the mapping file is readable,
+// keys whose pair it no longer grants are withheld, so removing or breaking
+// a mapping can never serve keys under a looser fallback limit. Neither file
+// is required: if the mapping file cannot be read, keys are judged by the
+// global max_stale alone, and if the settings cannot be read, by the
+// built-in default, so a broken config never disables the check.
+func (a *app) loginPolicy(linuxUser string) keycache.Policy {
+	return a.policies().login(linuxUser)
+}
+
+// policySnapshot is one read of the mapping file and settings, for commands
+// that judge keys of several users, or judge them in more than one way, and
+// must do so consistently.
+type policySnapshot struct {
+	readable bool
+	pairs    config.Pairs
+	settings config.Settings
+	now      time.Time
+}
+
+func (a *app) policies() policySnapshot {
+	// A loader that fails part-way returns what it parsed so far; discard
+	// it so a value before the failure (such as "off") is never honoured.
+	cfg, err := config.Load(a.paths.ConfigFile)
+	readable := err == nil
+	if !readable {
+		cfg = config.File{}
+	}
+	return policySnapshot{readable: readable, pairs: cfg.Pairs(), settings: loadSettings(a.paths.SettingsFile), now: a.now()}
+}
+
+// login is the policy 'gh-sks keys' applies to linuxUser's cached keys.
+func (s policySnapshot) login(linuxUser string) keycache.Policy {
+	if s.readable {
+		return s.pairs.Policy(linuxUser, s.settings, s.now)
+	}
+	return func(string) (config.MaxStale, bool) {
+		return s.settings.MaxStale.Or(config.DefaultMaxStale), true
+	}
+}
+
+// history judges, by the same rules as login, whether and until when cached
+// keys were served, for attributing logins.
+func (s policySnapshot) history() attribution.Policies {
+	if !s.readable {
+		// Logins then apply only the global limit.
+		limit := s.settings.MaxStale.Or(config.DefaultMaxStale)
+		return func(_, _ string, synced, now time.Time) (bool, time.Time) {
+			if limit.Stale(synced, now) {
+				return false, synced.Add(limit.Duration())
+			}
+			return true, time.Time{}
+		}
+	}
+	return func(linuxUser, githubUser string, synced, now time.Time) (bool, time.Time) {
+		return s.pairs.ServedUntil(linuxUser, githubUser, synced, s.settings, now)
+	}
+}
+
+// loadSettings reads the global settings, or returns the built-in defaults
+// if the file cannot be read in full.
+func loadSettings(path string) config.Settings {
+	s, _, err := config.LoadSettings(path)
+	if err != nil {
+		return config.Settings{}
+	}
+	return s
 }
 
 // errUnhealthy makes 'gh-sks status' exit non-zero after printing problems,

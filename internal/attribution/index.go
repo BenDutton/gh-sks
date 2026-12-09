@@ -16,9 +16,19 @@ type Match struct {
 	// Expires is the cached grant's expiration (zero if none). Only set
 	// for cached matches.
 	Expires time.Time
+	// Synced is when a cached key was last fetched from GitHub (zero if
+	// unknown). Only set for cached matches.
+	Synced time.Time
 	// Cached is true if the key is in the cache now. Otherwise the match
 	// comes from the fingerprint history and the key has since been removed.
 	Cached bool
+	// Served is true for a cached key that logins accept now. A key kept in
+	// the cache past its max_stale, or whose mapping is gone, is not.
+	Served bool
+	// MaybeSince, if set, is the earliest the period may have begun: the key
+	// was served (again) at some time between MaybeSince and FirstSeen that
+	// no recording saw, so logins in between are uncertain.
+	MaybeSince time.Time
 	// Withheld is true for a cached key that 'gh-sks keys' does not serve
 	// now because the Linux user is granted it under conflicting from=
 	// restrictions.
@@ -30,8 +40,8 @@ type Match struct {
 	// FirstSeen is when a sync first saw the key, or zero if unknown (the
 	// key predates the history).
 	FirstSeen time.Time
-	// LastSeen is when a sync last saw the key in the cache. Only set for
-	// history matches.
+	// LastSeen is when a sync last saw the key in the cache and served. Set
+	// for history matches and for cached keys that are no longer served.
 	LastSeen time.Time
 }
 
@@ -39,19 +49,14 @@ type Match struct {
 type Index map[string][]Match
 
 // NewIndex builds an index from the cache and, if historyPath is not empty,
-// the fingerprint history. For a key still cached, the history supplies
-// when its current period began; its earlier periods become history
-// matches.
-func NewIndex(cache keycache.Cache, historyPath string) (Index, error) {
-	return NewIndexAt(cache, historyPath, time.Now())
-}
-
-// NewIndexAt is NewIndex with Match.Withheld computed as 'gh-sks keys'
-// would serve the cache at now, so a conflict that cleared when one of its
-// grants expired is not reported.
-func NewIndexAt(cache keycache.Cache, historyPath string, now time.Time) (Index, error) {
+// the fingerprint history, judging which cached keys are served by policies
+// at now. For a key still served, the history supplies when its current
+// period began; its earlier periods become history matches. A key cached
+// but no longer served takes its most recent period from the history, so
+// logins are attributed to it only up to when it was last seen served.
+func NewIndex(cache keycache.Cache, historyPath string, policies Policies, now time.Time) (Index, error) {
 	idx := Index{}
-	cached, err := readCache(cache, now)
+	cached, err := readCache(cache, policies, now)
 	if err != nil {
 		return nil, err
 	}
@@ -63,37 +68,58 @@ func NewIndexAt(cache keycache.Cache, historyPath string, now time.Time) (Index,
 	}
 	open := openEntries(entries)
 	current := map[int]bool{}
-	// One owner can hold a key through several cached lines, one per from=
-	// restriction. Report it once: served if any line is served, with the
-	// latest expiration among the served lines (or all lines, if none is),
-	// where no expiration is the latest.
-	merged := map[ownerKey]int{} // -> position in idx[fp]
+	// lastRecorded is the most recent recording of the history: a served
+	// key with no period at all began being served after it.
+	var lastRecorded time.Time
+	for _, e := range entries {
+		if e.LastSeen.After(lastRecorded) {
+			lastRecorded = e.LastSeen
+		}
+	}
+	latest := latestEntries(entries)
 	for _, c := range cached {
 		k := ownerKey{c.fp, c.linux, c.github}
-		if pos, dup := merged[k]; dup {
-			m := &idx[c.fp][pos]
-			switch {
-			case m.Withheld && !c.withheld:
-				m.Withheld, m.Damaged, m.Expires = false, false, c.expires
-			case m.Withheld != c.withheld:
-			case m.Expires.IsZero():
-			case c.expires.IsZero() || c.expires.After(m.Expires):
-				// Take the reason along with the expiry it belongs to.
-				m.Expires, m.Damaged = c.expires, c.damaged
+		served, until := c.served, c.until
+		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Synced: c.synced, Cached: true, Served: served, Withheld: c.withheld, Damaged: c.damaged}
+		switch i, hasLatest := latest[k]; {
+		case served:
+			if i, ok := open[k]; ok {
+				m.FirstSeen, m.MaybeSince = entries[i].FirstSeen, entries[i].MaybeSince
+				current[i] = true
+				break
 			}
-			continue
-		}
-		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Cached: true, Withheld: c.withheld, Damaged: c.damaged}
-		if i, ok := open[k]; ok {
-			m.FirstSeen = entries[i].FirstSeen
+			if len(entries) == 0 {
+				break // no history: the start is unknown, as before
+			}
+			// Served again (say max_stale was raised) or newly cached
+			// since the last recording. It holds the key now, and may
+			// have since the end of its last period (or the last
+			// recording, if it has none), so logins in between are
+			// uncertain. Its earlier periods stay history matches.
+			m.FirstSeen, m.MaybeSince = now, lastRecorded
+			if hasLatest {
+				m.MaybeSince = entries[i].LastSeen
+			}
+		case hasLatest:
+			m.FirstSeen, m.MaybeSince = entries[i].FirstSeen, entries[i].MaybeSince
+			m.LastSeen = entries[i].LastSeen
+			if entries[i].Open {
+				// No sync has run since the key stopped being served.
+				// Its period ends when logins stopped accepting it, if
+				// known, else at the last recording. A closed period
+				// keeps the end it was recorded with: today's policy
+				// says nothing about an earlier one.
+				m.LastSeen = endOf(m.LastSeen, until, now)
+			}
 			current[i] = true
+		default:
+			m.LastSeen = endOf(time.Time{}, until, now)
 		}
-		merged[k] = len(idx[c.fp])
 		idx.add(c.fp, m)
 	}
 	for i, h := range entries {
 		if !current[i] {
-			idx.add(h.Fingerprint, Match{LinuxUser: h.LinuxUser, GitHubUser: h.GitHubUser, FirstSeen: h.FirstSeen, LastSeen: h.LastSeen})
+			idx.add(h.Fingerprint, Match{LinuxUser: h.LinuxUser, GitHubUser: h.GitHubUser, FirstSeen: h.FirstSeen, MaybeSince: h.MaybeSince, LastSeen: h.LastSeen})
 		}
 	}
 	return idx, nil
@@ -134,14 +160,24 @@ type cachedEntry struct {
 	linux    string
 	github   string
 	expires  time.Time
-	withheld bool // not served by 'gh-sks keys' now
-	damaged  bool // withheld only because the cache file is damaged
+	synced   time.Time
+	served   bool      // logins accept the key now, as policies judge it
+	until    time.Time // if not served, when logins stopped accepting it (zero if unknown)
+	withheld bool      // not served by 'gh-sks keys' now
+	damaged  bool      // withheld only because the cache file is damaged
 }
 
-// readCache parses every cache entry. Entries that are not regular files
-// or are too large are skipped: they cannot be trusted and sshd would not
-// accept keys from them either.
-func readCache(cache keycache.Cache, now time.Time) ([]cachedEntry, error) {
+// readCache parses every cache entry, judging each key by policies at now.
+// Entries that are not regular files or are too large are skipped: they
+// cannot be trusted and sshd would not accept keys from them either.
+//
+// One owner can hold a key through several cached lines, one per from=
+// restriction. It is reported once: served if any line is served, taking
+// the expiration, sync time and withheld state of the line that serves it
+// longest (a line that is not withheld over one that is, then the latest
+// expiration, where none is the latest), and, if no line is served, ending
+// when the last of them stopped being served.
+func readCache(cache keycache.Cache, policies Policies, now time.Time) ([]cachedEntry, error) {
 	users, err := cache.Users()
 	if err != nil {
 		return nil, err
@@ -155,15 +191,23 @@ func readCache(cache keycache.Cache, now time.Time) ([]cachedEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		// What 'gh-sks keys' would serve now. Expired lines are not
-		// served either; Match.Expires reports those.
+		judge := func(e keycache.Entry) cachedEntry {
+			c := cachedEntry{linux: name, github: e.GitHubUser, expires: e.Expires, synced: e.Synced}
+			c.served, c.until = policies.serves(c, now)
+			return c
+		}
+		// What 'gh-sks keys' would serve now. Lines it refuses for their
+		// expiration or max_stale are not served either; Match.Served and
+		// Match.Expires report those.
+		accept := func(e keycache.Entry) bool { return judge(e).served }
 		served := map[[2]string]bool{}
-		for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
+		for _, line := range strings.Split(string(keycache.ActiveFunc(data, now, accept)), "\n") {
 			if e, ok, err := keycache.ParseLine(line); ok && err == nil {
 				served[[2]string{keycache.KeyID(e.Key), e.GitHubUser}] = true
 			}
 		}
-		conflicting := keycache.Conflicting(data, now)
+		conflicting := keycache.Conflicting(data, now, accept)
+		merged := map[ownerKey]int{} // -> position in out
 		for _, line := range strings.Split(string(data), "\n") {
 			if strings.TrimSpace(line) == "" {
 				continue
@@ -178,9 +222,40 @@ func readCache(cache keycache.Cache, now time.Time) ([]cachedEntry, error) {
 			if err != nil {
 				continue
 			}
-			withheld := !served[[2]string{keycache.KeyID(e.Key), e.GitHubUser}]
-			damaged := withheld && e.Withheld && !conflicting[keycache.KeyID(e.Key)]
-			out = append(out, cachedEntry{fp: fp, linux: name, github: e.GitHubUser, expires: e.Expires, withheld: withheld, damaged: damaged})
+			c := judge(e)
+			c.fp = fp
+			// A key logins refuse for its expiration or max_stale is
+			// reported as such, not as withheld.
+			c.withheld = c.served && !served[[2]string{keycache.KeyID(e.Key), e.GitHubUser}]
+			c.damaged = c.withheld && e.Withheld && !conflicting[keycache.KeyID(e.Key)]
+			k := ownerKey{fp, name, e.GitHubUser}
+			pos, dup := merged[k]
+			if !dup {
+				merged[k] = len(out)
+				out = append(out, c)
+				continue
+			}
+			m := &out[pos]
+			until := m.until
+			if c.until.After(until) {
+				until = c.until
+			}
+			switch {
+			case m.served != c.served:
+				if c.served {
+					*m = c
+				}
+			case m.withheld != c.withheld:
+				if m.withheld {
+					*m = c
+				}
+			case m.expires.IsZero():
+			case c.expires.IsZero() || c.expires.After(m.expires):
+				*m = c
+			}
+			if !m.served {
+				m.until = until
+			}
 		}
 	}
 	return out, nil
@@ -208,18 +283,26 @@ func rankAt(all []Match, t time.Time) ([]Match, bool) {
 		return all, true
 	}
 	var held, after []Match
+	unsure := false
 	for _, m := range all {
-		if !m.FirstSeen.IsZero() && t.Before(m.FirstSeen) {
+		// A period counts from FirstSeen, or from MaybeSince if it may have
+		// begun earlier, in which case logins before FirstSeen are uncertain.
+		start := m.FirstSeen
+		if !m.MaybeSince.IsZero() {
+			start = m.MaybeSince
+		}
+		if !start.IsZero() && t.Before(start) {
 			continue
 		}
-		if m.Cached || !t.After(m.LastSeen) {
+		if (m.Cached && m.Served) || !t.After(m.LastSeen) {
 			held = append(held, m)
+			unsure = unsure || (!m.MaybeSince.IsZero() && t.Before(m.FirstSeen))
 		} else {
 			after = append(after, m)
 		}
 	}
 	if len(held) > 0 {
-		return held, true
+		return held, !unsure
 	}
 	// No period covers t: the likeliest owner is whoever was seen most
 	// recently before it, since later periods have already been excluded.

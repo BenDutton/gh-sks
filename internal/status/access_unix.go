@@ -214,3 +214,37 @@ func (r *Report) checkCacheAccess(opts Options) {
 		}
 	}
 }
+
+// checkPolicyAccess checks that the service account can read the mapping
+// file and settings. 'gh-sks keys' reads both as that account to decide
+// which cached keys to serve; status usually runs as root, so what it reads
+// itself may not be what logins apply. Without the mapping file, logins
+// serve cached keys of removed or expired mappings under the global
+// max_stale; without the settings, the built-in max_stale applies.
+func (r *Report) checkPolicyAccess(opts Options) {
+	acct, err := opts.ServiceAccount()
+	if err != nil {
+		return // reported once by Check
+	}
+	for _, f := range []struct{ path, effect string }{
+		{opts.Paths.ConfigFile, "so 'gh-sks keys' cannot see which mappings exist: it serves cached keys of removed or expired mappings under the global max_stale"},
+		{opts.Paths.SettingsFile, "so 'gh-sks keys' applies the built-in max_stale instead of the configured one"},
+	} {
+		if f.path == "" {
+			continue
+		}
+		if _, err := os.Stat(f.path); err != nil {
+			continue // missing: reported elsewhere, or optional
+		}
+		final, blocked, ok := acct.reach(f.path)
+		switch {
+		case !ok:
+		case blocked != "":
+			r.problem("%s cannot traverse %s, %s; run '%s'", acct.Name, blocked, f.effect, acct.grantHint(blocked, permSearch))
+		default:
+			if fi, err := os.Stat(final); err == nil && !acct.allows(fi, permRead) {
+				r.problem("%s cannot read %s (mode %04o), %s; run 'sudo gh-sks install' or '%s'", acct.Name, f.path, fi.Mode().Perm(), f.effect, acct.grantHint(final, permRead))
+			}
+		}
+	}
+}

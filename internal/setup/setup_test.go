@@ -574,6 +574,22 @@ func TestEnsureConfigRejectsSymlinkAndUpdatesGroupRead(t *testing.T) {
 	if got, _ := os.ReadFile(cfgLink); string(got) != wantBody {
 		t.Errorf("config contents = %q, want %q", got, wantBody)
 	}
+
+	// An existing settings file is repaired the same way.
+	settings := filepath.Join(cfgDir, "gh-sks.conf")
+	if err := os.WriteFile(settings, []byte("max_stale = 1h\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(settings, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in.Paths.SettingsFile = settings
+	if err := in.ensureConfig(os.Getuid()+100, os.Getgid()); err != nil {
+		t.Fatalf("ensureConfig() with settings err = %v", err)
+	}
+	if fi, err := os.Stat(settings); err != nil || fi.Mode().Perm() != 0o640 {
+		t.Errorf("settings mode = %v, %v; want 0640", fi, err)
+	}
 }
 
 func TestReloadSSHD(t *testing.T) {

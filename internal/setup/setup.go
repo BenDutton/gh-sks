@@ -37,40 +37,43 @@ const ServiceUser = "gh-sks"
 
 // Paths holds every filesystem location gh-sks touches.
 type Paths struct {
-	Binary      string
-	ConfigDir   string
-	ConfigFile  string
-	StateDir    string
-	CacheDir    string
-	LockFile    string
-	StateFile   string
-	HistoryFile string
-	CacheLock   string
-	SystemdDir  string
-	SSHDConfig  string
-	SSHDDropIn  string
-	LegacyGlobs []string
-	PasswdFile  string
-	LegacyLock  string
+	Binary     string
+	ConfigDir  string
+	ConfigFile string
+	// SettingsFile holds global options such as max_stale. It is optional.
+	SettingsFile string
+	StateDir     string
+	CacheDir     string
+	LockFile     string
+	StateFile    string
+	HistoryFile  string
+	CacheLock    string
+	SystemdDir   string
+	SSHDConfig   string
+	SSHDDropIn   string
+	LegacyGlobs  []string
+	PasswdFile   string
+	LegacyLock   string
 }
 
 // Default is the standard installation layout.
 var Default = Paths{
-	Binary:      "/usr/local/bin/gh-sks",
-	ConfigDir:   "/etc/gh-sks",
-	ConfigFile:  "/etc/gh-sks/github_authorized_users",
-	StateDir:    "/var/lib/gh-sks",
-	CacheDir:    "/var/lib/gh-sks/keys",
-	LockFile:    "/var/lib/gh-sks/sync.lock",
-	StateFile:   "/var/lib/gh-sks/status.json",
-	HistoryFile: "/var/lib/gh-sks/fingerprints",
-	CacheLock:   "/var/lib/gh-sks/cache.lock",
-	SystemdDir:  "/etc/systemd/system",
-	SSHDConfig:  "/etc/ssh/sshd_config",
-	SSHDDropIn:  "/etc/ssh/sshd_config.d/10-gh-sks.conf",
-	LegacyGlobs: legacy.DefaultGlobs,
-	PasswdFile:  "/etc/passwd",
-	LegacyLock:  "/var/lock/gh-sks.lock",
+	Binary:       "/usr/local/bin/gh-sks",
+	ConfigDir:    "/etc/gh-sks",
+	ConfigFile:   "/etc/gh-sks/github_authorized_users",
+	SettingsFile: "/etc/gh-sks/gh-sks.conf",
+	StateDir:     "/var/lib/gh-sks",
+	CacheDir:     "/var/lib/gh-sks/keys",
+	LockFile:     "/var/lib/gh-sks/sync.lock",
+	StateFile:    "/var/lib/gh-sks/status.json",
+	HistoryFile:  "/var/lib/gh-sks/fingerprints",
+	CacheLock:    "/var/lib/gh-sks/cache.lock",
+	SystemdDir:   "/etc/systemd/system",
+	SSHDConfig:   "/etc/ssh/sshd_config",
+	SSHDDropIn:   "/etc/ssh/sshd_config.d/10-gh-sks.conf",
+	LegacyGlobs:  legacy.DefaultGlobs,
+	PasswdFile:   "/etc/passwd",
+	LegacyLock:   "/var/lock/gh-sks.lock",
 }
 
 const configTemplate = `# /etc/gh-sks/github_authorized_users
@@ -78,7 +81,8 @@ const configTemplate = `# /etc/gh-sks/github_authorized_users
 # Maps Linux users to GitHub usernames whose public SSH keys may be used
 # to log in as that Linux user.
 #
-# Format: <linux_user> <github_username> [expires=<RFC 3339 time>] [from=<addresses>]
+# Format: <linux_user> <github_username> [expires=<RFC 3339 time>]
+#         [from=<addresses>] [max_stale=<duration>]
 # One mapping per line. Blank lines and comments (lines starting with #)
 # are ignored. A GitHub user can be mapped to multiple Linux users and
 # vice versa. A mapping with expires= stops authorizing new logins at
@@ -86,11 +90,17 @@ const configTemplate = `# /etc/gh-sks/github_authorized_users
 # only accepts logins from the listed IPv4/IPv6 addresses and CIDR
 # ranges, e.g. from=10.8.0.0/16,203.0.113.7.
 #
+# Cached keys stop being served if they have not synced from GitHub within
+# max_stale (default 7d, or max_stale in /etc/gh-sks/gh-sks.conf). Set
+# max_stale= on a mapping to override it, e.g. max_stale=24h, or
+# max_stale=off to disable the check.
+#
 # Examples:
 # azureuser octocat
 # azureuser defunkt
 # deploy torvalds expires=2025-06-30T17:00:00Z
 # deploy contractor from=10.8.0.0/16,203.0.113.7
+# deploy ci-bot max_stale=off
 `
 
 // SSHDDropIn returns the sshd configuration that delegates key lookup to
@@ -421,6 +431,22 @@ func (in *Installer) ensureConfig(uid, gid int) error {
 	}
 	if err := os.Chmod(p.ConfigDir, 0o755); err != nil {
 		return err
+	}
+	// The optional settings file is read by the same unprivileged commands
+	// as the mapping file, so repair an existing one the same way; an
+	// unreadable one would silently fall back to the default max_stale.
+	if p.SettingsFile != "" {
+		f, err := os.OpenFile(p.SettingsFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		switch {
+		case err == nil:
+			err = in.ensureConfigReadable(f, uid, gid, (*os.File).Chown)
+			f.Close()
+			if err != nil {
+				return err
+			}
+		case !errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("opening settings %s: %w", p.SettingsFile, err)
+		}
 	}
 	f, err := os.OpenFile(p.ConfigFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err == nil {

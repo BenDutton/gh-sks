@@ -37,8 +37,11 @@ type Fetcher interface {
 // Options configures a sync run.
 type Options struct {
 	ConfigPath string
-	Cache      keycache.Cache
-	LockPath   string // ignored in dry-run mode
+	// SettingsPath is the global settings file (gh-sks.conf). A missing
+	// file or empty path means built-in defaults.
+	SettingsPath string
+	Cache        keycache.Cache
+	LockPath     string // ignored in dry-run mode
 	// HistoryPath, if set, is the fingerprint history file updated after
 	// each sync so past logins can be attributed after a key is removed.
 	// Ignored in dry-run mode.
@@ -75,7 +78,10 @@ type fetchResult struct {
 // Run performs one sync. The config is the source of truth: mappings missing
 // from it lose their cached keys. A transient fetch failure preserves cached
 // keys only for the failing configured GitHub user so an outage cannot lock
-// anyone out or retain keys from removed mappings.
+// anyone out or retain keys from removed mappings. Preserved keys keep the
+// time they were last fetched, so only users fetched in this run are
+// refreshed. Keys older than their max_stale are kept but logged; logins
+// refuse them.
 func Run(ctx context.Context, opts Options) error {
 	log := opts.Logger
 	if log == nil {
@@ -155,6 +161,14 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 	for _, bad := range cfg.Malformed {
 		log.Warn("Skipping malformed config line", "line", bad.Line, "text", bad.Text, "err", bad.Err)
 	}
+	// When the settings are reloaded before committing, report problems
+	// from that read, which is the one applied, so each is logged once.
+	reload := !opts.DryRun && opts.CacheLockPath != ""
+	var settingsLog *slog.Logger
+	if !reload {
+		settingsLog = log
+	}
+	settings := loadSettings(opts.SettingsPath, settingsLog)
 	if len(cfg.Mappings) == 0 {
 		log.Info("No mappings configured", "config", opts.ConfigPath)
 	}
@@ -168,7 +182,7 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 		record(rec.st, results, cfg.Mappings)
 	}
 
-	if !opts.DryRun && opts.CacheLockPath != "" {
+	if reload {
 		unlock, err := waitLock(ctx, opts.CacheLockPath, opts.Cache.UID, opts.Cache.GID)
 		if err != nil {
 			return err
@@ -188,6 +202,9 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 		if err != nil {
 			return fmt.Errorf("reading config: %w", err)
 		}
+		// Resolve max_stale from the same, current files.
+		cfg = latest
+		settings = loadSettings(opts.SettingsPath, log)
 		active, expiry = activeMappings(latest.Mappings, now, nil)
 		active = slices.DeleteFunc(active, func(m config.Mapping) bool {
 			_, ok := results[m.GitHubUser]
@@ -195,17 +212,32 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 		})
 	}
 
-	// On the first sync with history enabled (such as right after an
-	// upgrade), record the keys already cached before this sync replaces
-	// them, so logins with keys it rotates out can still be attributed.
+	pairs := cfg.Pairs()
+
+	// Record the keys cached before this sync replaces them. On the first
+	// sync with history enabled (such as right after an upgrade) this seeds
+	// the history, so logins with keys it rotates out can still be
+	// attributed. Otherwise it records only what changed since the last
+	// recording, judged by the old cache: a key that went stale while
+	// syncs were stopped ends its period at its cutoff, and a key served
+	// again after a hand edit starts one marked as possibly earlier, before
+	// this sync's fetch overwrites its sync time. Other periods keep their
+	// last sighting: a key this sync finds gone from GitHub was last seen by
+	// the previous sync, not now.
 	if !opts.DryRun && opts.HistoryPath != "" {
+		note := attribution.NoteChanges
 		if _, err := os.Lstat(opts.HistoryPath); errors.Is(err, fs.ErrNotExist) {
-			if err := attribution.SeedHistory(opts.HistoryPath, opts.Cache, opts.now()); err != nil {
-				log.Warn("Failed to record fingerprint history", "path", opts.HistoryPath, "err", err)
-			}
+			note = attribution.SeedHistory
+		}
+		if err := note(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings), opts.now()); err != nil {
+			log.Warn("Failed to record fingerprint history", "path", opts.HistoryPath, "err", err)
 		}
 	}
 
+	// Judge cached keys by the time they are written, not when the sync
+	// started: fetching can take minutes, and logins already apply the
+	// current time.
+	commitNow := opts.now()
 	userMappings := map[string][]config.Mapping{}
 	fetched := map[string]bool{}
 	for _, m := range active {
@@ -233,7 +265,7 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 			}
 		}
 
-		var cachedByUser map[string][]string
+		var cachedByUser map[string][]keycache.Entry
 		var have []byte
 		if hadFailure {
 			var err error
@@ -275,25 +307,60 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 			if m.From != "" {
 				ml = ml.With("from", m.From)
 			}
-			var src []string
 			switch {
 			case errors.Is(r.err, github.ErrNotFound):
 				ml.Warn("GitHub user not found (HTTP 404)")
 			case r.err != nil:
-				ml.Error("Failed to fetch keys; keeping cached keys", "err", r.err)
+				kept := cachedByUser[gh]
+				if len(kept) == 0 {
+					ml.Error("Failed to fetch keys; no cached keys to keep", "err", r.err)
+					break
+				}
+				// Keys cached before sync times were recorded have none.
+				// Start their clock now instead of cutting them off.
+				synced := oldestSynced(kept)
+				if synced.IsZero() {
+					// Use the time of this write, after all fetches,
+					// so a slow sync does not eat into the grace.
+					synced = commitNow
+				}
+				limit := pairs.MaxStaleFor(name, gh, settings, commitNow)
+				ml.Error("Failed to fetch keys", "last_synced", config.FormatExpiry(synced), "err", r.err)
+				// Stale keys stay in the cache with their sync time; logins
+				// refuse them. Deleting them here could race an admin
+				// raising max_stale (logins read it directly), and would lose
+				// keys that a higher limit or the next successful sync would
+				// restore.
+				switch {
+				case limit.Stale(synced, commitNow):
+					ml.Error("Cached keys are older than max_stale and are no longer served",
+						"last_synced", config.FormatExpiry(synced), "max_stale", limit.String(),
+						"cutoff", config.FormatExpiry(synced.Add(limit.Duration())))
+				case limit.Enabled() && commitNow.Sub(synced) >= limit.Duration()/2:
+					ml.Warn("Keeping cached keys, but they will stop being served at the cutoff unless a sync succeeds",
+						"last_synced", config.FormatExpiry(synced), "max_stale", limit.String(),
+						"cutoff", config.FormatExpiry(synced.Add(limit.Duration())))
+				default:
+					ml.Info("Keeping cached keys")
+				}
 				// Re-tag preserved keys with the current expiration and
 				// source restriction so a change takes effect even while
-				// GitHub is down. This includes keys withheld for a
+				// GitHub is down, but keep their sync time so the outage
+				// does not extend it. This includes keys withheld for a
 				// conflict, so a conflict stays detected during an outage.
-				src = cachedByUser[gh]
+				for _, e := range kept {
+					if e.Synced.IsZero() {
+						e.Synced = synced
+					}
+					entries = append(entries, keycache.Entry{Key: e.Key, GitHubUser: gh, Synced: e.Synced, Expires: exp, From: m.From})
+				}
 			case len(r.keys) == 0:
 				ml.Warn("GitHub user has no public SSH keys")
 			default:
 				ml.Debug("Fetched keys", "keys", len(r.keys))
-				src = r.keys
-			}
-			for _, k := range src {
-				entries = append(entries, keycache.Entry{Key: k, GitHubUser: gh, Expires: exp, From: m.From})
+				for _, k := range r.keys {
+					entries = append(entries, keycache.Entry{Key: k, GitHubUser: gh, Synced: r.at, Expires: exp, From: m.From})
+				}
 			}
 		}
 		markConflicts(entries, l)
@@ -382,7 +449,7 @@ func run(ctx context.Context, opts Options, log *slog.Logger, rec *recorder) (re
 	if !opts.DryRun && opts.HistoryPath != "" {
 		// Attribution is a convenience: failing to record it must not fail
 		// the sync that keeps logins working.
-		if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, opts.now()); err != nil {
+		if err := attribution.RecordHistory(opts.HistoryPath, opts.Cache, historyPolicies(pairs, settings), opts.now()); err != nil {
 			log.Warn("Failed to update fingerprint history", "path", opts.HistoryPath, "err", err)
 		}
 	}
@@ -427,6 +494,33 @@ func activeMappings(ms []config.Mapping, now time.Time, log *slog.Logger) ([]con
 		}
 	}
 	return active, expiry
+}
+
+// historyPolicies judges cached keys as logins do, so the fingerprint
+// history ends a key's period when logins stopped accepting it.
+func historyPolicies(pairs config.Pairs, settings config.Settings) attribution.Policies {
+	return func(linuxUser, githubUser string, synced, now time.Time) (bool, time.Time) {
+		return pairs.ServedUntil(linuxUser, githubUser, synced, settings, now)
+	}
+}
+
+// loadSettings reads the global settings, falling back to the built-in
+// defaults if the file cannot be read in full. Problems are logged when log
+// is non-nil.
+func loadSettings(path string, log *slog.Logger) config.Settings {
+	s, warnings, err := config.LoadSettings(path)
+	if err != nil {
+		if log != nil {
+			log.Warn("Cannot read settings file; using built-in defaults", "path", path, "err", err)
+		}
+		return config.Settings{}
+	}
+	if log != nil {
+		for _, w := range warnings {
+			log.Warn(w, "path", path)
+		}
+	}
+	return s
 }
 
 func fetchAll(ctx context.Context, f Fetcher, mappings []config.Mapping, concurrency int, now func() time.Time) map[string]fetchResult {
@@ -486,21 +580,45 @@ func record(st *syncstate.State, results map[string]fetchResult, configured []co
 	st.Retain(keep)
 }
 
-// parseCachedKeys returns the bare keys in cached data grouped by the GitHub
-// user they came from, without their expiration or source restriction.
-// Keys withheld for a conflict are included. Run only calls it on a
-// keycache.Clean file, so every line is attributed.
-func parseCachedKeys(data []byte) map[string][]string {
-	byUser := map[string][]string{}
+// parseCachedKeys returns the entries in cached data grouped by the GitHub
+// user they came from, one per key: a key cached under several source
+// restrictions keeps the oldest of their sync times. Keys withheld for a
+// conflict are included. Run only calls it on a keycache.Clean file, so
+// every line is attributed.
+func parseCachedKeys(data []byte) map[string][]keycache.Entry {
+	byUser := map[string][]keycache.Entry{}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if e, ok, err := keycache.ParseLine(line); ok && err == nil && !slices.Contains(byUser[e.GitHubUser], e.Key) {
-			byUser[e.GitHubUser] = append(byUser[e.GitHubUser], e.Key)
+		e, ok, err := keycache.ParseLine(line)
+		if !ok || err != nil {
+			continue
+		}
+		i := slices.IndexFunc(byUser[e.GitHubUser], func(c keycache.Entry) bool { return c.Key == e.Key })
+		switch {
+		case i < 0:
+			byUser[e.GitHubUser] = append(byUser[e.GitHubUser], e)
+		case e.Synced.IsZero(), e.Synced.Before(byUser[e.GitHubUser][i].Synced):
+			byUser[e.GitHubUser][i].Synced = e.Synced
 		}
 	}
 	return byUser
+}
+
+// oldestSynced returns the earliest sync time among entries, or zero if any
+// entry has none.
+func oldestSynced(entries []keycache.Entry) time.Time {
+	var oldest time.Time
+	for i, e := range entries {
+		if e.Synced.IsZero() {
+			return time.Time{}
+		}
+		if i == 0 || e.Synced.Before(oldest) {
+			oldest = e.Synced
+		}
+	}
+	return oldest
 }
 
 // markConflicts withholds every entry for a key that one Linux user would

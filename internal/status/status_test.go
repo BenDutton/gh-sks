@@ -463,7 +463,8 @@ func TestExpiringGrants(t *testing.T) {
 }
 
 // A shortened expiration that passes before the next sync leaves keys in the
-// cache under their old expiration; status must not call that healthy.
+// cache under their old expiration (or none). 'gh-sks keys' withholds them
+// because the config no longer grants the pair, so they are not counted.
 func TestExpiredGrantWithActiveCachedKeys(t *testing.T) {
 	// now is 2026-06-01T12:00:00Z; the config now expires the grant at 11:00,
 	// but the last sync cached keys with a later expiration and with none.
@@ -473,10 +474,11 @@ func TestExpiredGrantWithActiveCachedKeys(t *testing.T) {
 	f.state(t, synced(2*time.Minute, map[string]*syncstate.User{"octocat": ok(2*time.Minute, 1)}))
 
 	r := Check(context.Background(), f.opts)
-	assertProblem(t, r, "alice <- octocat: grant expired 1h0m ago but 1 cached key(s) still authorize logins; run 'sudo gh-sks sync'")
-	assertProblem(t, r, "bob <- octocat: grant expired 1h0m ago but 1 cached key(s) still authorize logins")
+	if len(r.Problems) != 0 {
+		t.Errorf("problems = %q, want none", r.Problems)
+	}
 	for _, m := range r.Mappings {
-		if m.Status != "expired (keys still active)" || m.CachedKeys != 1 {
+		if m.Status != "expired" || m.CachedKeys != 0 {
 			t.Errorf("%s <- %s = %+v", m.LinuxUser, m.GitHubUser, m)
 		}
 	}
@@ -627,12 +629,11 @@ func TestUnconfiguredCachedGrants(t *testing.T) {
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 
 	r := Check(context.Background(), f.opts)
-	assertProblem(t, r, "alice <- defunkt: not in the config but 1 cached key(s) still authorize logins; run 'sudo gh-sks sync' to revoke them")
+	// 'gh-sks keys' withholds tagged keys whose mapping is gone, so only
+	// the key gh-sks did not add still authorizes logins.
 	assertProblem(t, r, "alice: 1 cached key(s) not added by gh-sks still authorize logins")
-	// carol's expired key is no longer served, so only one counts.
-	assertProblem(t, r, "carol <- ghost: not in the config but 1 cached key(s) still authorize logins")
-	if len(r.Problems) != 3 {
-		t.Errorf("problems = %q, want 3", r.Problems)
+	if len(r.Problems) != 1 {
+		t.Errorf("problems = %q, want 1", r.Problems)
 	}
 	if m := findMapping(t, r, "octocat"); m.Status != "ok" || m.CachedKeys != 1 {
 		t.Errorf("configured mapping = %+v", m)
@@ -1134,6 +1135,94 @@ func TestMalformedCachedKey(t *testing.T) {
 	}
 }
 
+// Keys that have not synced within max_stale stay cached, but 'gh-sks keys'
+// refuses them: status counts them as unusable and reports the cutoff, and
+// warns once half the limit has passed.
+func TestMaxStale(t *testing.T) {
+	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	f := newFixture(t, "alice octocat max_stale=1h\nbob octocat max_stale=4h\n")
+	syncedAt := now.Add(-3 * time.Hour).Format(time.RFC3339)
+	f.cache(t, "alice", key+" synced="+syncedAt+" github:octocat\n")
+	f.cache(t, "bob", key+" synced="+syncedAt+" github:octocat\n")
+	f.state(t, synced(5*time.Minute, map[string]*syncstate.User{
+		"octocat": {Result: syncstate.ResultError, LastAttempt: *at(5 * time.Minute), LastSuccess: at(3 * time.Hour), Error: "dial tcp: i/o timeout"},
+	}, "github octocat: dial tcp: i/o timeout"))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: cached keys last synced 3h0m ago are past max_stale 1h and no longer authorize logins")
+	assertProblem(t, r, "bob <- octocat: cached keys last synced 3h0m ago stop authorizing logins at")
+	for _, m := range r.Mappings {
+		switch m.LinuxUser {
+		case "alice":
+			if m.CachedKeys != 0 || !strings.Contains(m.Status, "past max_stale") || m.MaxStale.String() != "1h" {
+				t.Errorf("alice = %+v, want no usable keys, past max_stale", m)
+			}
+		case "bob":
+			if m.CachedKeys != 1 || strings.Contains(m.Status, "past max_stale") || m.MaxStale.String() != "4h" {
+				t.Errorf("bob = %+v, want 1 usable key", m)
+			}
+		}
+	}
+	var out bytes.Buffer
+	if err := r.Write(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "MAX STALE") {
+		t.Errorf("output lacks a MAX STALE column:\n%s", out.String())
+	}
+}
+
+// A successful fetch whose keys have since passed max_stale leaves them
+// cached but withheld: they are reported as past max_stale, not missing.
+// The cache's sync times alone decide, so the report does not depend on
+// the fetch history.
+func TestMaxStaleWithoutMissingOrHistory(t *testing.T) {
+	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	f := newFixture(t, "alice octocat max_stale=1h\nbob ghost max_stale=1h\n")
+	syncedAt := now.Add(-3 * time.Hour).Format(time.RFC3339)
+	f.cache(t, "alice", key+" synced="+syncedAt+" github:octocat\n")
+	f.cache(t, "bob", key+" synced="+syncedAt+" github:ghost\n")
+	// octocat's last fetch succeeded (3h ago); ghost has no fetch history.
+	f.state(t, synced(3*time.Hour, map[string]*syncstate.User{"octocat": ok(3*time.Hour, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: cached keys last synced 3h0m ago are past max_stale 1h")
+	assertProblem(t, r, "bob <- ghost: cached keys last synced 3h0m ago are past max_stale 1h")
+	for _, p := range r.Problems {
+		if strings.Contains(p, "none cached") || strings.Contains(p, "are cached") {
+			t.Errorf("withheld keys reported as missing: %q", p)
+		}
+	}
+}
+
+// 'gh-sks keys' reads the mapping file and settings as the service account,
+// so status reports files that account cannot read.
+func TestPolicyFilesUnreadableByServiceAccount(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	settings := filepath.Join(filepath.Dir(f.opts.Paths.ConfigFile), "gh-sks.conf")
+	write(t, settings, "max_stale = 1h\n")
+	f.opts.Paths.SettingsFile = settings
+	for _, p := range []string{f.opts.Paths.ConfigFile, settings} {
+		if err := os.Chmod(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// t.TempDir creates 0700 directories; let any account traverse them,
+	// so only the files' own modes are in question.
+	for d := filepath.Dir(f.opts.Paths.ConfigFile); d != filepath.Clean(os.TempDir()) && d != "/"; d = filepath.Dir(d) {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An account that neither owns the files nor shares their group.
+	f.opts.ServiceAccount = func() (*Account, error) {
+		return &Account{Name: "gh-sks", UID: os.Getuid() + 1000, GIDs: []int{os.Getgid() + 1000}}, nil
+	}
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "gh-sks cannot read "+f.opts.Paths.ConfigFile)
+	assertProblem(t, r, "gh-sks cannot read "+settings)
+}
+
 func TestWithheldKeys(t *testing.T) {
 	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
 	f := newFixture(t, "alice octocat from=10.8.0.0/16\nalice defunkt\n")
@@ -1248,5 +1337,29 @@ func TestMappingTableShowsFrom(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("status output lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+// An expired restricted grant whose pair another, unexpired line still
+// grants keeps serving the keys cached under its restriction until a sync
+// rewrites them, so status says so.
+func TestExpiredGrantKeysStillServedThroughOtherLine(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	f := newFixture(t, "alice octocat from=10.8.0.0/16 expires=2026-01-01T00:00:00Z\nalice octocat from=10.9.0.0/16\n")
+	f.cache(t, "alice", `from="10.8.0.0/16" `+key+" github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	var expired *Mapping
+	for i := range r.Mappings {
+		if r.Mappings[i].From == "10.8.0.0/16" {
+			expired = &r.Mappings[i]
+		}
+	}
+	if expired == nil || expired.Status != "expired (keys still active)" || expired.CachedKeys != 1 {
+		t.Errorf("mappings = %+v, want the expired grant's key reported as still active", r.Mappings)
+	}
+	if !slices.ContainsFunc(r.Problems, func(p string) bool { return strings.Contains(p, "grant expired") }) {
+		t.Errorf("problems = %q, want the still-active key reported", r.Problems)
 	}
 }
