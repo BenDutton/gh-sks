@@ -112,6 +112,30 @@ func TestConsoleHandler(t *testing.T) {
 	}
 }
 
+// newLogger colours console output when colour is forced, but leaves
+// journal output plain because journalctl colours by priority itself.
+func TestNewLoggerColour(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("CLICOLOR_FORCE", "")
+	t.Setenv("FORCE_COLOR", "1")
+
+	var buf bytes.Buffer
+	t.Setenv("JOURNAL_STREAM", "")
+	newLogger(&buf).Error("Failed to fetch keys", "github_user", "bob", "err", errors.New("timeout"))
+	want := "\x1b[31mERROR\x1b[0m  Failed to fetch keys  \x1b[02mgithub_user=bob\x1b[0m: timeout\n"
+	if buf.String() != want {
+		t.Errorf("console got:\n%q\nwant:\n%q", buf.String(), want)
+	}
+
+	buf.Reset()
+	t.Setenv("JOURNAL_STREAM", "8:12345")
+	newLogger(&buf).Warn("Check config", "path", "/etc/ssh/sshd_config")
+	wantJ := "<4>WARN   Check config  path=/etc/ssh/sshd_config\n"
+	if buf.String() != wantJ {
+		t.Errorf("journal got:\n%q\nwant:\n%q", buf.String(), wantJ)
+	}
+}
+
 func TestStatusRejectsArguments(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	if code := run(context.Background(), []string{"status", "extra"}, &out, &errBuf); code != 2 {

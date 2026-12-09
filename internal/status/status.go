@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/BenDutton/gh-sks/internal/check"
+	"github.com/BenDutton/gh-sks/internal/colour"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/keycache"
 	"github.com/BenDutton/gh-sks/internal/keysync"
@@ -682,9 +683,14 @@ func pubkeyAuthIssues(sshdT []byte) []string {
 
 // Write prints the report for humans.
 func (r *Report) Write(w io.Writer) error {
+	return r.WriteColour(w, colour.Off)
+}
+
+// WriteColour is Write with headings and health highlighted by c.
+func (r *Report) WriteColour(w io.Writer, c colour.Palette) error {
 	bw := bufio.NewWriter(w)
 
-	fmt.Fprintln(bw, "Sync")
+	fmt.Fprintln(bw, c.Bold("Sync"))
 	switch {
 	case r.StateMissing:
 		fmt.Fprintf(bw, "  Last sync:             never (no state in %s)\n", r.StateFile)
@@ -693,11 +699,11 @@ func (r *Report) Write(w io.Writer) error {
 	default:
 		line := "  Last sync:             " + stamp(r.Now, r.LastRun.Finished)
 		if n := len(r.LastRun.Errors); n > 0 {
-			line += fmt.Sprintf(", %d error(s)", n)
+			line += c.Red(fmt.Sprintf(", %d error(s)", n))
 		}
 		fmt.Fprintln(bw, line)
 		for _, e := range r.LastRun.Errors {
-			fmt.Fprintf(bw, "    %s\n", e)
+			fmt.Fprintf(bw, "    %s\n", c.Red(e))
 		}
 	}
 	if !r.StateMissing && r.LastRun != nil {
@@ -708,12 +714,19 @@ func (r *Report) Write(w io.Writer) error {
 		fmt.Fprintf(bw, "  Last error-free sync:  %s\n", last)
 	}
 
-	fmt.Fprintln(bw, "\nMappings")
+	fmt.Fprintln(bw, "\n"+c.Bold("Mappings"))
 	if len(r.Mappings) == 0 {
 		fmt.Fprintln(bw, "  No mappings configured.")
 	} else {
 		tw := tabwriter.NewWriter(bw, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "  LINUX USER\tGITHUB USER\tFROM\tSTATUS\tCACHED KEYS\tMAX STALE\tLAST SUCCESSFUL FETCH")
+		// Every cell but the last column's is styled, so escape codes add
+		// the same width to each and the columns stay aligned.
+		hdr := []string{"LINUX USER", "GITHUB USER", "FROM", "STATUS", "CACHED KEYS", "MAX STALE", "LAST SUCCESSFUL FETCH"}
+		for i, h := range hdr {
+			hdr[i] = c.Bold(h)
+		}
+		fmt.Fprintln(tw, "  "+strings.Join(hdr, "\t"))
+		cell := func(s string) string { return c.Paint(colour.None, s) }
 		for _, m := range r.Mappings {
 			keys := fmt.Sprint(m.CachedKeys)
 			if m.CachedKeys < 0 {
@@ -733,13 +746,14 @@ func (r *Report) Write(w io.Writer) error {
 			if m.MaxStale.Set() {
 				limit = m.MaxStale.String()
 			}
-			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, from, m.Status, keys, limit, last)
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				cell(m.LinuxUser), cell(m.GitHubUser), cell(from), c.Paint(mappingStyle(m.Status), m.Status), cell(keys), cell(limit), last)
 		}
 		tw.Flush()
 	}
 
 	section := func(title string, lines []string) {
-		fmt.Fprintf(bw, "\n%s\n", title)
+		fmt.Fprintf(bw, "\n%s\n", c.Bold(title))
 		if len(lines) == 0 {
 			fmt.Fprintln(bw, "  (no information)")
 		}
@@ -751,20 +765,37 @@ func (r *Report) Write(w io.Writer) error {
 	section("SSH", r.SSHD)
 
 	if len(r.Unchecked) > 0 {
-		fmt.Fprintln(bw, "\nNot checked")
+		fmt.Fprintln(bw, "\n"+c.Bold("Not checked"))
 		for _, u := range r.Unchecked {
-			fmt.Fprintf(bw, "  - %s\n", u)
+			fmt.Fprintf(bw, "  - %s\n", c.Dim(u))
 		}
 	}
 	if r.Healthy() {
-		fmt.Fprintln(bw, "\nNo problems found.")
+		fmt.Fprintln(bw, "\n"+c.Green("No problems found."))
 	} else {
-		fmt.Fprintf(bw, "\nProblems (%d)\n", len(r.Problems))
+		fmt.Fprintln(bw, "\n"+c.Bold(c.Red(fmt.Sprintf("Problems (%d)", len(r.Problems)))))
 		for _, p := range r.Problems {
-			fmt.Fprintf(bw, "  - %s\n", p)
+			fmt.Fprintf(bw, "  %s %s\n", c.Red("-"), p)
 		}
 	}
 	return bw.Flush()
+}
+
+// mappingStyle colours a mapping's Status: green when its keys are served
+// as expected, red when they are not served or should not be, dim for an
+// expired mapping, and yellow for anything else worth a look.
+func mappingStyle(status string) colour.Style {
+	switch {
+	case status == "ok":
+		return colour.Green
+	case strings.Contains(status, "not served"), strings.HasPrefix(status, "failed"),
+		strings.HasPrefix(status, "not found"), strings.HasPrefix(status, "expired (keys still active)"):
+		return colour.Red
+	case strings.HasPrefix(status, "expired"):
+		return colour.Dim
+	default:
+		return colour.Yellow
+	}
 }
 
 func stamp(now, t time.Time) string {

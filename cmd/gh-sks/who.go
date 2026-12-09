@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/BenDutton/gh-sks/internal/attribution"
+	"github.com/BenDutton/gh-sks/internal/colour"
 	"github.com/BenDutton/gh-sks/internal/keycache"
 	"github.com/BenDutton/gh-sks/internal/keysync"
 )
@@ -73,14 +74,16 @@ func (a *app) who(ctx context.Context, args []string) error {
 		}
 	}())
 	if len(matches) == 0 {
-		fmt.Fprintf(a.stderr, "gh-sks: no key managed by gh-sks has fingerprint %s\n", fp)
+		fmt.Fprintf(a.stderr, "%s no key managed by gh-sks has fingerprint %s\n", a.errPrefix(), fp)
 		return errNoMatch
 	}
 	now := a.now()
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tSTATUS")
+	c := a.out
+	fmt.Fprintln(tw, header(c, "LINUX USER", "GITHUB USER", "STATUS"))
 	for _, m := range matches {
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, matchStatus(m, now, policies.login(m.LinuxUser)))
+		st := matchStatus(m, now, policies.login(m.LinuxUser))
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", c.Paint(colour.None, m.LinuxUser), c.Paint(colour.None, m.GitHubUser), c.Paint(matchStyle(st), st))
 	}
 	return tw.Flush()
 }
@@ -114,6 +117,19 @@ func matchStatus(m attribution.Match, now time.Time, policy keycache.Policy) str
 	}
 }
 
+// matchStyle colours a matchStatus result: green for keys that work now,
+// yellow for keys held back, dim for keys no longer in use.
+func matchStyle(status string) colour.Style {
+	switch {
+	case strings.HasPrefix(status, "active"):
+		return colour.Green
+	case strings.HasPrefix(status, "not served"), strings.HasPrefix(status, "withheld"):
+		return colour.Yellow
+	default:
+		return colour.Dim
+	}
+}
+
 func timeText(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
 // logins reads sshd's "Accepted publickey" messages from the journal and
@@ -143,13 +159,19 @@ func (a *app) logins(ctx context.Context, args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "TIME\tLINUX USER\tGITHUB USER\tFROM")
+	c := a.out
+	fmt.Fprintln(tw, header(c, "TIME", "LINUX USER", "GITHUB USER", "FROM"))
 	for _, l := range logins {
 		ts := "-"
 		if !l.Time.IsZero() {
 			ts = timeText(l.Time)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", ts, l.LinuxUser, loginOwner(idx, l), l.From)
+		owner := loginOwner(idx, l)
+		ownerStyle := colour.None
+		if strings.Contains(owner, "(") || owner == "-" || owner == "unknown" {
+			ownerStyle = colour.Yellow
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", c.Dim(ts), c.Paint(colour.None, l.LinuxUser), c.Paint(ownerStyle, owner), l.From)
 	}
 	return tw.Flush()
 }

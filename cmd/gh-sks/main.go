@@ -25,6 +25,7 @@ import (
 
 	"github.com/BenDutton/gh-sks/internal/attribution"
 	"github.com/BenDutton/gh-sks/internal/check"
+	"github.com/BenDutton/gh-sks/internal/colour"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/github"
 	"github.com/BenDutton/gh-sks/internal/keycache"
@@ -78,6 +79,8 @@ type app struct {
 	paths  setup.Paths
 	stdout io.Writer
 	stderr io.Writer
+	out    colour.Palette // for stdout
+	errc   colour.Palette // for stderr
 	log    *slog.Logger
 	clock  func() time.Time // defaults to time.Now
 	// journal runs journalctl; nil runs the real command.
@@ -106,6 +109,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		paths:  setup.Default,
 		stdout: stdout,
 		stderr: stderr,
+		out:    colour.For(stdout),
+		errc:   colour.For(stderr),
 		log:    newLogger(stderr),
 	}
 	if len(args) == 0 {
@@ -161,7 +166,7 @@ func exitCode(a *app, err error) int {
 	case errors.As(err, &es):
 		return int(es)
 	case errors.As(err, &ue):
-		fmt.Fprintf(a.stderr, "gh-sks: %v\n", err)
+		fmt.Fprintf(a.stderr, "%s %v\n", a.errPrefix(), err)
 		return 2
 	case errors.Is(err, errUnhealthy), errors.Is(err, errNoMatch):
 		return 1
@@ -173,6 +178,9 @@ func exitCode(a *app, err error) int {
 		return 1
 	}
 }
+
+// errPrefix is the "gh-sks:" that starts messages on stderr.
+func (a *app) errPrefix() string { return a.errc.Red("gh-sks:") }
 
 // exitStatus ends the command with that status. The command has already
 // reported whatever it needed to.
@@ -385,7 +393,7 @@ func (a *app) list(args []string) error {
 	if err != nil {
 		// The service account may still read it (root:gh-sks 0640), so
 		// logins may apply another limit than shown here.
-		fmt.Fprintf(a.stderr, "gh-sks: cannot read %s, so MAX STALE shows the built-in default; run with sudo to see the configured limit: %v\n", a.paths.SettingsFile, err)
+		fmt.Fprintf(a.stderr, "%s cannot read %s, so MAX STALE shows the built-in default; run with sudo to see the configured limit: %v\n", a.errPrefix(), a.paths.SettingsFile, err)
 		settings = config.Settings{}
 	}
 	cache := keycache.Cache{Dir: a.paths.CacheDir, UID: -1, GID: -1}
@@ -399,11 +407,12 @@ func (a *app) list(args []string) error {
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	now := a.now()
-	fmt.Fprintln(tw, "LINUX USER\tGITHUB USER\tEXPIRES\tFROM\tMAX STALE\tLAST SYNC")
+	c := a.out
+	fmt.Fprintln(tw, header(c, "LINUX USER", "GITHUB USER", "EXPIRES", "FROM", "MAX STALE", "LAST SYNC"))
 	for _, m := range cfg.Mappings {
-		exp := expiresText(m.Expires)
+		exp := c.Paint(colour.None, expiresText(m.Expires))
 		if m.Expired(now) {
-			exp += " (expired)"
+			exp = c.Red(expiresText(m.Expires) + " (expired)")
 		}
 		limit := pairs.MaxStaleFor(m.LinuxUser, m.GitHubUser, settings, now)
 		limitText := limit.String()
@@ -414,20 +423,22 @@ func (a *app) list(args []string) error {
 			synced[m.LinuxUser] = cachedSyncTimes(cache, m.LinuxUser)
 		}
 		last, known := synced[m.LinuxUser][m.GitHubUser]
-		lastText := "-"
+		lastText := c.Dim("-")
 		switch {
 		case known && last.IsZero():
-			lastText = "unknown (cached by an older version)"
+			lastText = c.Yellow("unknown (cached by an older version)")
 		case known && limit.Stale(last, now):
-			lastText = config.FormatExpiry(last) + " (stale, not served)"
+			lastText = c.Red(config.FormatExpiry(last) + " (stale, not served)")
 		case known && limit.Enabled():
 			lastText = config.FormatExpiry(last) + " (max_stale cutoff " + config.FormatExpiry(last.Add(limit.Duration())) + ")"
 		case known:
 			lastText = config.FormatExpiry(last)
 		case state != nil && state.Users[m.GitHubUser] != nil && state.Users[m.GitHubUser].LastSuccess != nil:
-			lastText = config.FormatExpiry(*state.Users[m.GitHubUser].LastSuccess) + " (no keys cached)"
+			lastText = c.Yellow(config.FormatExpiry(*state.Users[m.GitHubUser].LastSuccess) + " (no keys cached)")
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", m.LinuxUser, m.GitHubUser, exp, fromText(m.From), limitText, lastText)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			c.Paint(colour.None, m.LinuxUser), c.Paint(colour.None, m.GitHubUser), exp,
+			c.Paint(colour.None, fromText(m.From)), c.Paint(colour.None, limitText), lastText)
 	}
 	return tw.Flush()
 }
@@ -441,6 +452,14 @@ func cachedSyncTimes(c keycache.Cache, linuxUser string) map[string]time.Time {
 		return map[string]time.Time{}
 	}
 	return keycache.SyncTimes(data)
+}
+
+// header joins table column titles with tabs, in bold.
+func header(c colour.Palette, cols ...string) string {
+	for i, col := range cols {
+		cols[i] = c.Bold(col)
+	}
+	return strings.Join(cols, "\t")
 }
 
 func fromText(from string) string {
@@ -494,7 +513,7 @@ func (a *app) check(ctx context.Context, args []string) error {
 		fh, err := os.Open(path)
 		if err != nil {
 			if !quiet {
-				fmt.Fprintf(a.stderr, "gh-sks: %v\n", err)
+				fmt.Fprintf(a.stderr, "%s %v\n", a.errPrefix(), err)
 			}
 			return exitStatus(2)
 		}
@@ -517,13 +536,13 @@ func (a *app) check(ctx context.Context, args []string) error {
 	})
 	if err != nil {
 		if !quiet {
-			fmt.Fprintf(a.stderr, "gh-sks: reading %s: %v\n", name, err)
+			fmt.Fprintf(a.stderr, "%s reading %s: %v\n", a.errPrefix(), name, err)
 		}
 		return exitStatus(2)
 	}
 	if !quiet {
 		for _, p := range res.Problems {
-			fmt.Fprintln(a.stdout, p.Format(name))
+			fmt.Fprintln(a.stdout, p.FormatColour(name, a.out))
 		}
 	}
 	if res.Errors() || (strict && len(res.Problems) > 0) {
@@ -719,7 +738,7 @@ func (a *app) status(ctx context.Context, args []string) error {
 		return err
 	}
 	r := status.Check(ctx, status.Options{Paths: a.paths, IsRoot: os.Geteuid() == 0})
-	if err := r.Write(a.stdout); err != nil {
+	if err := r.WriteColour(a.stdout, a.out); err != nil {
 		return err
 	}
 	if !r.Healthy() {

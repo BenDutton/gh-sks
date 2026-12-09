@@ -89,6 +89,8 @@ sudo gh-sks add deploy contractor --expires 2027-06-30T17:00:00Z --from 10.8.0.0
 
 Run `gh-sks help` for every option.
 
+Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour off, or `FORCE_COLOR=1` to keep it when piping.
+
 > [!NOTE]
 > `add` and `remove` edit `/etc/gh-sks/github_authorized_users`, one `<linux_user> <github_user> [options]` per line. You can also manage that file with Ansible, Chef and similar tools; run `gh-sks check` after editing it.
 
