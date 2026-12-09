@@ -46,8 +46,66 @@ func validKey(line string) bool {
 	if keyAt(line) {
 		return true
 	}
-	rest, ok := skipOptions(line)
-	return ok && keyAt(rest)
+	opts, rest, ok := splitOptions(line)
+	return ok && validOptions(opts) && keyAt(rest)
+}
+
+// Option names sshd accepts in authorized_keys (OpenSSH auth-options.c),
+// matched case-insensitively. An entry with any other option is rejected
+// whole, so its key authorizes nothing.
+var (
+	flagOptions = map[string]bool{
+		"restrict": true, "cert-authority": true,
+		"port-forwarding": true, "no-port-forwarding": true,
+		"agent-forwarding": true, "no-agent-forwarding": true,
+		"x11-forwarding": true, "no-x11-forwarding": true,
+		"pty": true, "no-pty": true,
+		"user-rc": true, "no-user-rc": true,
+		"touch-required": true, "no-touch-required": true,
+		"verify-required": true,
+	}
+	valueOptions = map[string]bool{
+		"command": true, "environment": true, "expiry-time": true,
+		"from": true, "permitlisten": true, "permitopen": true,
+		"principals": true, "tunnel": true,
+	}
+)
+
+// validOptions reports whether opts is a comma-separated list of options
+// sshd knows: a flag, or a name with a double-quoted value.
+func validOptions(opts string) bool {
+	for _, opt := range splitOutsideQuotes(opts, ',') {
+		name, value, hasValue := strings.Cut(opt, "=")
+		name = strings.ToLower(name)
+		switch {
+		case !hasValue:
+			if !flagOptions[name] {
+				return false
+			}
+		case !valueOptions[name] || len(value) < 2 || value[0] != '"' || value[len(value)-1] != '"':
+			return false
+		}
+	}
+	return true
+}
+
+// splitOutsideQuotes splits s at each sep outside double quotes, where a
+// backslash escapes a quote.
+func splitOutsideQuotes(s string, sep byte) []string {
+	var parts []string
+	quoted, start := false, 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '\\' && quoted && i+1 < len(s) && s[i+1] == '"':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case c == sep && !quoted:
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
 }
 
 // keyAt checks the "type base64" pair at the start of s.
@@ -67,10 +125,10 @@ func keyAt(s string) bool {
 	return keyShapeOK(fields[0], parts)
 }
 
-// skipOptions returns s after its leading authorized_keys options: text up
+// splitOptions splits off the leading authorized_keys options of s: text up
 // to the first whitespace outside double quotes, where a backslash escapes
 // a quote. ok is false if a quote is left open.
-func skipOptions(s string) (rest string, ok bool) {
+func splitOptions(s string) (opts, rest string, ok bool) {
 	quoted := false
 	for i := 0; i < len(s); i++ {
 		switch c := s[i]; {
@@ -79,10 +137,10 @@ func skipOptions(s string) (rest string, ok bool) {
 		case c == '"':
 			quoted = !quoted
 		case !quoted && (c == ' ' || c == '\t'):
-			return strings.TrimLeft(s[i:], " \t"), true
+			return s[:i], strings.TrimLeft(s[i:], " \t"), true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 // keyShapeOK checks the decoded fields of a key of type typ. Types not in

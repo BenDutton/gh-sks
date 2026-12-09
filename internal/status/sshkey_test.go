@@ -134,3 +134,29 @@ func TestValidKeyECDSA(t *testing.T) {
 		})
 	}
 }
+
+// sshd rejects an entry whose options it does not know, or whose value
+// option lacks a quoted value, so its key authorizes nothing.
+func TestValidKeyOptions(t *testing.T) {
+	ed := " ssh-ed25519 " + wire([]byte("ssh-ed25519"), make([]byte, 32)) + " github:octocat"
+	for _, c := range []struct {
+		opts string
+		want bool
+	}{
+		{"restrict", true},
+		{"no-pty,no-port-forwarding", true},
+		{"NO-PTY", true},
+		{`from="10.0.0.0/8,192.168.0.1",command="echo a,b"`, true},
+		{`restrict,command="say \"x, y\""`, true},
+		{"bogus-option", false},
+		{"no-pty,bogus", false},
+		{"from=10.0.0.1", false}, // value must be quoted
+		{`restrict="x"`, false},  // flag given a value
+		{`command`, false},       // value option without a value
+		{"no-pty,", false},       // empty option
+	} {
+		if got := validKey(c.opts + ed); got != c.want {
+			t.Errorf("validKey with options %q = %v, want %v", c.opts, got, c.want)
+		}
+	}
+}
