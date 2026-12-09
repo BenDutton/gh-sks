@@ -23,6 +23,10 @@ type Match struct {
 	// now because the Linux user is granted it under conflicting from=
 	// restrictions.
 	Withheld bool
+	// Damaged is true for a withheld key whose restrictions no longer
+	// conflict: it is held back only because the cache file is damaged,
+	// until a sync rewrites it.
+	Damaged bool
 	// FirstSeen is when a sync first saw the key, or zero if unknown (the
 	// key predates the history).
 	FirstSeen time.Time
@@ -70,7 +74,7 @@ func NewIndexAt(cache keycache.Cache, historyPath string, now time.Time) (Index,
 			m := &idx[c.fp][pos]
 			switch {
 			case m.Withheld && !c.withheld:
-				m.Withheld, m.Expires = false, c.expires
+				m.Withheld, m.Damaged, m.Expires = false, false, c.expires
 			case m.Withheld != c.withheld:
 			case m.Expires.IsZero():
 			case c.expires.IsZero() || c.expires.After(m.Expires):
@@ -78,7 +82,7 @@ func NewIndexAt(cache keycache.Cache, historyPath string, now time.Time) (Index,
 			}
 			continue
 		}
-		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Cached: true, Withheld: c.withheld}
+		m := Match{LinuxUser: c.linux, GitHubUser: c.github, Expires: c.expires, Cached: true, Withheld: c.withheld, Damaged: c.damaged}
 		if i, ok := open[k]; ok {
 			m.FirstSeen = entries[i].FirstSeen
 			current[i] = true
@@ -130,6 +134,7 @@ type cachedEntry struct {
 	github   string
 	expires  time.Time
 	withheld bool // not served by 'gh-sks keys' now
+	damaged  bool // withheld only because the cache file is damaged
 }
 
 // readCache parses every cache entry. Entries that are not regular files
@@ -157,6 +162,7 @@ func readCache(cache keycache.Cache, now time.Time) ([]cachedEntry, error) {
 				served[[2]string{keycache.KeyID(e.Key), e.GitHubUser}] = true
 			}
 		}
+		conflicting := keycache.Conflicting(data, now)
 		for _, line := range strings.Split(string(data), "\n") {
 			if strings.TrimSpace(line) == "" {
 				continue
@@ -172,7 +178,8 @@ func readCache(cache keycache.Cache, now time.Time) ([]cachedEntry, error) {
 				continue
 			}
 			withheld := !served[[2]string{keycache.KeyID(e.Key), e.GitHubUser}]
-			out = append(out, cachedEntry{fp: fp, linux: name, github: e.GitHubUser, expires: e.Expires, withheld: withheld})
+			damaged := withheld && e.Withheld && !conflicting[keycache.KeyID(e.Key)]
+			out = append(out, cachedEntry{fp: fp, linux: name, github: e.GitHubUser, expires: e.Expires, withheld: withheld, damaged: damaged})
 		}
 	}
 	return out, nil

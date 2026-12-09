@@ -355,3 +355,16 @@ func TestClean(t *testing.T) {
 		}
 	}
 }
+
+func TestConflicting(t *testing.T) {
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	data := `#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 K github:a` + "\n" +
+		"#gh-sks-withheld ssh-ed25519 K github:b\n" +
+		`#gh-sks-withheld from="10.8.0.0/16" ssh-ed25519 L github:a` + "\n" +
+		"#gh-sks-withheld ssh-ed25519 L github:b expires=2025-06-01T00:00:00Z\n" +
+		"ssh-rsa M github:c\n"
+	got := Conflicting([]byte(data), now)
+	if !got["ssh-ed25519 K"] || len(got) != 1 {
+		t.Errorf("Conflicting = %v, want only ssh-ed25519 K", got)
+	}
+}

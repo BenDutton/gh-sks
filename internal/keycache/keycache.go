@@ -188,13 +188,54 @@ func validKeyType(key string) bool {
 // a key's unexpired lines still carry different restrictions, none of its
 // lines is served, marked as withheld or not.
 func Active(data []byte, now time.Time) []byte {
-	type line struct {
-		text  string
-		entry Entry
-		id    string // key ID, also for untagged lines; "" if unknown
-	}
 	clean := Clean(data)
-	var live []line
+	live, restrictions := scanLive(data, now)
+	var out []byte
+	for _, l := range live {
+		text := l.text
+		id := l.id
+		if id != "" && len(restrictions[id]) > 1 {
+			continue
+		}
+		if l.entry.Withheld {
+			if !clean || len(restrictions[id]) != 1 {
+				continue
+			}
+			text = strings.TrimPrefix(strings.TrimLeft(text, " \t"), withheldPrefix)
+		}
+		out = append(out, text...)
+		if !strings.HasSuffix(text, "\n") {
+			out = append(out, '\n')
+		}
+	}
+	return out
+}
+
+// Conflicting returns the key IDs that data grants under more than one
+// distinct unexpired from= restriction (no restriction counts as one).
+// Active serves none of their lines. A withheld key that is not in this
+// set is held back only because data is not Clean.
+func Conflicting(data []byte, now time.Time) map[string]bool {
+	_, restrictions := scanLive(data, now)
+	out := map[string]bool{}
+	for id, r := range restrictions {
+		if id != "" && len(r) > 1 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+type liveLine struct {
+	text  string
+	entry Entry
+	id    string // key ID, also for untagged lines; "" if unknown
+}
+
+// scanLive returns the unexpired lines of data that may authorize a login,
+// withheld ones included, and the distinct restrictions of each key ID.
+func scanLive(data []byte, now time.Time) ([]liveLine, map[string][]string) {
+	var live []liveLine
 	restrictions := map[string][]string{} // key ID -> distinct From values
 	for _, text := range strings.SplitAfter(string(data), "\n") {
 		if strings.TrimSpace(text) == "" {
@@ -217,27 +258,9 @@ func Active(data []byte, now time.Time) []byte {
 		if id != "" && !slices.Contains(restrictions[id], e.From) {
 			restrictions[id] = append(restrictions[id], e.From)
 		}
-		live = append(live, line{text, e, id})
+		live = append(live, liveLine{text, e, id})
 	}
-	var out []byte
-	for _, l := range live {
-		text := l.text
-		id := l.id
-		if id != "" && len(restrictions[id]) > 1 {
-			continue
-		}
-		if l.entry.Withheld {
-			if !clean || len(restrictions[id]) != 1 {
-				continue
-			}
-			text = strings.TrimPrefix(strings.TrimLeft(text, " \t"), withheldPrefix)
-		}
-		out = append(out, text...)
-		if !strings.HasSuffix(text, "\n") {
-			out = append(out, '\n')
-		}
-	}
-	return out
+	return live, restrictions
 }
 
 // untaggedKeyID returns the key ID of a line without an owner tag, such as

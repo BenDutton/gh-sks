@@ -272,7 +272,9 @@ func (r *Report) checkConfig(opts Options) []config.Mapping {
 	// otherwise the latest expiration.
 	var out []config.Mapping
 	for _, m := range cfg.Mappings {
-		i := slices.IndexFunc(out, m.Equal)
+		// Grants with different from= values stay separate: each one
+		// has its own cached keys.
+		i := slices.IndexFunc(out, func(o config.Mapping) bool { return m.Equal(o) && m.From == o.From })
 		switch {
 		case i < 0:
 			out = append(out, m)
@@ -335,8 +337,8 @@ func (r *Report) checkLinuxUsers(opts Options, mappings []config.Mapping) {
 func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *syncstate.State, consistent bool) {
 	cache := keycache.Cache{Dir: opts.Paths.CacheDir, UID: -1, GID: -1}
 	type cached struct {
-		byGrant  map[grant]int // keys that still authorize logins
-		withheld map[grant]int // live keys held back by conflicting from= restrictions
+		byGrant  map[grant]int          // keys that still authorize logins
+		withheld map[grant]withheldKeys // live keys 'gh-sks keys' holds back
 		err      error
 	}
 	cachedFor := map[string]cached{}
@@ -411,10 +413,9 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			// still authorize logins.
 			switch {
 			case !consistent:
-			case ms.CachedKeys < u.Keys && ms.CachedKeys+c.withheld[grant{m.GitHubUser, m.From}] >= u.Keys:
-				// Sync withheld them on purpose; another sync does not help.
+			case ms.CachedKeys < u.Keys && ms.CachedKeys+c.withheld[grant{m.GitHubUser, m.From}].total() >= u.Keys:
 				ms.Status = "withheld keys"
-				r.problem("%s: %d key(s) withheld because %s is also granted the same key under a different from= restriction; give every mapping that shares the key the same from= value", label, u.Keys-ms.CachedKeys, m.LinuxUser)
+				r.reportWithheld(label, m.LinuxUser, c.withheld[grant{m.GitHubUser, m.From}])
 			case ms.CachedKeys == 0:
 				ms.Status = "missing keys"
 				r.problem("%s: %d key(s) on GitHub but none cached; run 'sudo gh-sks sync'", label, u.Keys)
@@ -441,8 +442,8 @@ func (r *Report) checkMappings(opts Options, mappings []config.Mapping, st *sync
 			}
 			r.problem("%s: last fetch failed (%s); %d cached key(s) still in use, %s", label, u.Error, max(ms.CachedKeys, 0), last)
 		}
-		if w := c.withheld[grant{m.GitHubUser, m.From}]; w > 0 && u.Result != syncstate.ResultOK {
-			r.problem("%s: %d cached key(s) withheld because %s is also granted the same key under a different from= restriction", label, w, m.LinuxUser)
+		if u.Result != syncstate.ResultOK {
+			r.reportWithheld(label, m.LinuxUser, c.withheld[grant{m.GitHubUser, m.From}])
 		}
 		if stale && u.Result != syncstate.ResultNotFound {
 			ms.Status += " (stale)"
@@ -806,20 +807,40 @@ func activeKeysByGrant(data []byte, now time.Time) map[grant]int {
 	return counts
 }
 
-// withheldKeysByGrant counts distinct unexpired keys per grant that sync
-// withheld because the Linux user is granted the same key under
-// conflicting from= restrictions, and that 'gh-sks keys' does not serve.
-func withheldKeysByGrant(data []byte, now time.Time) map[grant]int {
+// withheldKeys counts the distinct unexpired keys of a grant that
+// 'gh-sks keys' holds back, by reason.
+type withheldKeys struct {
+	conflict int // granted to the Linux user under another from= restriction too
+	damaged  int // held back only because the cache file is damaged
+}
+
+func (w withheldKeys) total() int { return w.conflict + w.damaged }
+
+// reportWithheld reports a mapping's withheld keys, if any, with what fixes
+// each kind: a conflict needs a config change, damage a sync.
+func (r *Report) reportWithheld(label, linuxUser string, w withheldKeys) {
+	if w.conflict > 0 {
+		r.problem("%s: %d key(s) withheld because %s is also granted the same key under a different from= restriction; give every mapping that shares the key the same from= value", label, w.conflict, linuxUser)
+	}
+	if w.damaged > 0 {
+		r.problem("%s: %d key(s) withheld because the cached keys for %s are damaged; run 'sudo gh-sks sync' to rewrite them", label, w.damaged, linuxUser)
+	}
+}
+
+// withheldKeysByGrant counts, per grant, the distinct unexpired keys that
+// sync withheld and that 'gh-sks keys' does not serve now.
+func withheldKeysByGrant(data []byte, now time.Time) map[grant]withheldKeys {
 	served := map[string]bool{}
 	for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
 		served[line] = true
 	}
+	conflicting := keycache.Conflicting(data, now)
 	type withheldKey struct {
 		g  grant
 		id string
 	}
 	seen := map[withheldKey]bool{}
-	counts := map[grant]int{}
+	counts := map[grant]withheldKeys{}
 	for _, line := range strings.Split(string(data), "\n") {
 		e, ok, err := keycache.ParseLine(line)
 		if !ok || err != nil || !e.Withheld || (!e.Expires.IsZero() && !now.Before(e.Expires)) {
@@ -831,7 +852,13 @@ func withheldKeysByGrant(data []byte, now time.Time) map[grant]int {
 			continue
 		}
 		seen[k] = true
-		counts[k.g]++
+		w := counts[k.g]
+		if conflicting[k.id] {
+			w.conflict++
+		} else {
+			w.damaged++
+		}
+		counts[k.g] = w
 	}
 	return counts
 }

@@ -575,3 +575,25 @@ func TestIndexWithheldAndCoalescedEntries(t *testing.T) {
 		t.Errorf("Lookup(B) = %+v, want one served match expiring %v", got, later)
 	}
 }
+
+func TestIndexMarksKeysWithheldByDamage(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	held := keycache.Entry{Key: keyA, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	conflict := keycache.Entry{Key: keyB, GitHubUser: "octocat", From: "10.8.0.0/16", Withheld: true}
+	other := keycache.Entry{Key: keyB, GitHubUser: "contractor", Withheld: true}
+	c := writeCache(t, map[string]string{
+		"deploy": held.String() + "\n" + conflict.String() + "\n" + other.String() + "\n" + `from="bad" ssh-ed25519 X github:z` + "\n",
+	})
+	idx, err := NewIndexAt(c, "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Lookup(fpA); len(got) != 1 || !got[0].Withheld || !got[0].Damaged {
+		t.Errorf("Lookup(A) = %+v, want withheld by damage", got)
+	}
+	for _, m := range idx.Lookup(fpB) {
+		if !m.Withheld || m.Damaged {
+			t.Errorf("Lookup(B) match %+v, want withheld by conflict", m)
+		}
+	}
+}

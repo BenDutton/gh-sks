@@ -1162,8 +1162,8 @@ func TestWithheldKeysDuringOutage(t *testing.T) {
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": failed(), "defunkt": failed()}))
 
 	r := Check(context.Background(), f.opts)
-	assertProblem(t, r, "alice <- octocat: 1 cached key(s) withheld because alice is also granted the same key under a different from= restriction")
-	assertProblem(t, r, "alice <- defunkt: 1 cached key(s) withheld")
+	assertProblem(t, r, "alice <- octocat: 1 key(s) withheld because alice is also granted the same key under a different from= restriction")
+	assertProblem(t, r, "alice <- defunkt: 1 key(s) withheld")
 }
 
 func TestWithheldKeysCountDistinctKeys(t *testing.T) {
@@ -1196,5 +1196,46 @@ func TestChangedRestrictionNotYetSynced(t *testing.T) {
 	assertProblem(t, r, "alice <- octocat: 1 cached key(s) still authorize logins from any address, but the config now has a different from= restriction; run 'sudo gh-sks sync'")
 	if len(r.Mappings) != 1 || r.Mappings[0].Status != "missing keys" || r.Mappings[0].CachedKeys != 0 {
 		t.Errorf("mappings = %+v, want alice <- octocat missing keys", r.Mappings)
+	}
+}
+
+func TestWithheldKeysInDamagedCache(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	f := newFixture(t, "alice octocat from=10.8.0.0/16\n")
+	// The conflicting grant is gone, but a damaged line keeps the key back.
+	f.cache(t, "alice", `#gh-sks-withheld from="10.8.0.0/16" `+key+" github:octocat\n"+
+		`from="bad" `+key+" github:x\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: 1 key(s) withheld because the cached keys for alice are damaged; run 'sudo gh-sks sync'")
+	for _, p := range r.Problems {
+		if strings.Contains(p, "different from= restriction") {
+			t.Errorf("unexpected conflict problem: %q", p)
+		}
+	}
+}
+
+func TestRepeatedPairsKeepTheirOwnRestriction(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWa6tCCZNV5XTkJcYzdBavUlXLoT+VVkO7zGoigj9/9"
+	// An expired restricted line must not lend its from= to the live one.
+	f := newFixture(t, "alice octocat from=10.8.0.0/16 expires=2026-01-01T00:00:00Z\nalice octocat\n")
+	f.cache(t, "alice", key+" github:octocat\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
+
+	r := Check(context.Background(), f.opts)
+	for _, p := range r.Problems {
+		if strings.Contains(p, "different from= restriction") || strings.Contains(p, "missing") {
+			t.Errorf("unexpected problem: %q", p)
+		}
+	}
+	var live *Mapping
+	for i := range r.Mappings {
+		if r.Mappings[i].From == "" {
+			live = &r.Mappings[i]
+		}
+	}
+	if len(r.Mappings) != 2 || live == nil || live.Status != "ok" || live.CachedKeys != 1 {
+		t.Errorf("mappings = %+v, want the unrestricted grant ok with 1 key", r.Mappings)
 	}
 }
