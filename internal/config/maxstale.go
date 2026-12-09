@@ -132,11 +132,32 @@ func (d MaxStale) Stale(synced, now time.Time) bool {
 	return d.Enabled() && !synced.IsZero() && !now.Before(synced.Add(d.Duration()))
 }
 
-// Grants reports whether the file has an unexpired line for the pair at now.
-func (f File) Grants(linuxUser, githubUser string, now time.Time) bool {
-	want := Mapping{LinuxUser: linuxUser, GitHubUser: githubUser}
+// Pairs indexes a file's mappings by pair, so that resolving many pairs
+// does not rescan the whole file for each one. Build it once per operation
+// with File.Pairs.
+type Pairs map[pairKey][]Mapping
+
+type pairKey struct{ linux, github string }
+
+func keyOf(linuxUser, githubUser string) pairKey {
+	// Linux usernames are case-sensitive; GitHub usernames are not.
+	return pairKey{linuxUser, strings.ToLower(githubUser)}
+}
+
+// Pairs indexes f's mappings by pair.
+func (f File) Pairs() Pairs {
+	p := make(Pairs, len(f.Mappings))
 	for _, m := range f.Mappings {
-		if m.Equal(want) && !m.Expired(now) {
+		k := keyOf(m.LinuxUser, m.GitHubUser)
+		p[k] = append(p[k], m)
+	}
+	return p
+}
+
+// Grants reports whether the pair has an unexpired line at now.
+func (p Pairs) Grants(linuxUser, githubUser string, now time.Time) bool {
+	for _, m := range p[keyOf(linuxUser, githubUser)] {
+		if !m.Expired(now) {
 			return true
 		}
 	}
@@ -149,12 +170,11 @@ func (f File) Grants(linuxUser, githubUser string, now time.Time) bool {
 // unexpired lines wins, matching how duplicate expirations are resolved; an
 // expired line grants nothing, so it cannot loosen the limit. A pair with no
 // unexpired line gets the global value.
-func (f File) MaxStaleFor(linuxUser, githubUser string, s Settings, now time.Time) MaxStale {
+func (p Pairs) MaxStaleFor(linuxUser, githubUser string, s Settings, now time.Time) MaxStale {
 	global := s.MaxStale.Or(DefaultMaxStale)
 	var best MaxStale
-	want := Mapping{LinuxUser: linuxUser, GitHubUser: githubUser}
-	for _, m := range f.Mappings {
-		if !m.Equal(want) || m.Expired(now) {
+	for _, m := range p[keyOf(linuxUser, githubUser)] {
+		if m.Expired(now) {
 			continue
 		}
 		if v := m.MaxStale.Or(global); !best.Set() || v.looser(best) {

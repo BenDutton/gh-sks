@@ -341,6 +341,7 @@ func (a *app) list(args []string) error {
 		fmt.Fprintln(a.stdout, "No mappings configured.")
 		return nil
 	}
+	pairs := cfg.Pairs()
 	settings := loadSettings(a.paths.SettingsFile)
 	cache := keycache.Cache{Dir: a.paths.CacheDir, UID: -1, GID: -1}
 	synced := map[string]map[string]time.Time{} // linux user -> github user -> oldest sync
@@ -352,7 +353,7 @@ func (a *app) list(args []string) error {
 		if m.Expired(now) {
 			exp += " (expired)"
 		}
-		limit := cfg.MaxStaleFor(m.LinuxUser, m.GitHubUser, settings, now)
+		limit := pairs.MaxStaleFor(m.LinuxUser, m.GitHubUser, settings, now)
 		limitText := limit.String()
 		if !m.MaxStale.Set() {
 			limitText += " (default)"
@@ -601,10 +602,11 @@ func (a *app) loginPolicy(linuxUser string) keycache.Policy {
 		cfg = config.File{}
 	}
 	settings := loadSettings(a.paths.SettingsFile)
+	pairs := cfg.Pairs()
 	now := a.now()
 	return func(githubUser string) (config.MaxStale, bool) {
-		granted := !readable || cfg.Grants(linuxUser, githubUser, now)
-		return cfg.MaxStaleFor(linuxUser, githubUser, settings, now), granted
+		granted := !readable || pairs.Grants(linuxUser, githubUser, now)
+		return pairs.MaxStaleFor(linuxUser, githubUser, settings, now), granted
 	}
 }
 

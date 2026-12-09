@@ -166,7 +166,7 @@ func TestMaxStaleFor(t *testing.T) {
 		{"unmapped pair uses global", MaxStale(2 * time.Hour), "root", "nobody", MaxStale(2 * time.Hour)},
 		{"unmapped pair uses default", 0, "nobody", "alice", DefaultMaxStale},
 	} {
-		if got := f.MaxStaleFor(tc.linux, tc.github, Settings{MaxStale: tc.global}, time.Time{}); got != tc.want {
+		if got := f.Pairs().MaxStaleFor(tc.linux, tc.github, Settings{MaxStale: tc.global}, time.Time{}); got != tc.want {
 			t.Errorf("%s: MaxStaleFor(%s, %s) = %v, want %v", tc.name, tc.linux, tc.github, got, tc.want)
 		}
 	}
@@ -206,14 +206,41 @@ func TestMaxStaleForIgnoresExpiredDuplicates(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
-	if got := f.MaxStaleFor("alice", "octocat", Settings{}, exp.Add(-time.Second)); got != MaxStaleOff {
+	if got := f.Pairs().MaxStaleFor("alice", "octocat", Settings{}, exp.Add(-time.Second)); got != MaxStaleOff {
 		t.Errorf("before expiry = %v, want off", got)
 	}
-	if got := f.MaxStaleFor("alice", "octocat", Settings{}, exp); got != MaxStale(time.Hour) {
+	if got := f.Pairs().MaxStaleFor("alice", "octocat", Settings{}, exp); got != MaxStale(time.Hour) {
 		t.Errorf("at expiry = %v, want 1h", got)
 	}
 	// With only an expired line left, the pair falls back to the global value.
-	if got := f.MaxStaleFor("bob", "defunkt", Settings{MaxStale: MaxStale(2 * time.Hour)}, exp); got != MaxStale(2*time.Hour) {
+	if got := f.Pairs().MaxStaleFor("bob", "defunkt", Settings{MaxStale: MaxStale(2 * time.Hour)}, exp); got != MaxStale(2*time.Hour) {
 		t.Errorf("only expired line = %v, want global 2h", got)
+	}
+}
+
+func TestPairsGrants(t *testing.T) {
+	f, err := Parse(strings.NewReader("alice OctoCat\n" +
+		"bob defunkt expires=2025-06-30T15:00:00Z\n" +
+		"bob defunkt expires=2025-07-01T00:00:00Z\n" +
+		"carol ghost expires=2025-06-30T15:00:00Z\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := f.Pairs()
+	now := time.Date(2025, 6, 30, 15, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		linux, github string
+		want          bool
+	}{
+		{"alice", "octocat", true},
+		{"alice", "OCTOCAT", true},  // GitHub names are case-insensitive
+		{"Alice", "octocat", false}, // Linux names are not
+		{"bob", "defunkt", true},    // one duplicate is still live
+		{"carol", "ghost", false},   // only line expired
+		{"dave", "octocat", false},  // never mapped
+	} {
+		if got := p.Grants(tc.linux, tc.github, now); got != tc.want {
+			t.Errorf("Grants(%s, %s) = %v, want %v", tc.linux, tc.github, got, tc.want)
+		}
 	}
 }

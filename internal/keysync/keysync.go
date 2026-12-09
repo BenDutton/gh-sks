@@ -147,6 +147,7 @@ func Run(ctx context.Context, opts Options) error {
 		})
 	}
 
+	pairs := cfg.Pairs()
 	userMappings := map[string][]string{}
 	fetched := map[string]bool{}
 	for _, m := range active {
@@ -210,7 +211,7 @@ func Run(ctx context.Context, opts Options) error {
 					// so a slow sync does not eat into the grace.
 					synced = opts.now()
 				}
-				limit := cfg.MaxStaleFor(name, gh, settings, now)
+				limit := pairs.MaxStaleFor(name, gh, settings, now)
 				ml.Error("Failed to fetch keys", "last_synced", config.FormatExpiry(synced), "err", r.err)
 				if limit.Stale(synced, now) {
 					ml.Error("Cached keys are older than max_stale and are no longer served",
