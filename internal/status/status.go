@@ -23,6 +23,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/BenDutton/gh-sks/internal/attribution"
 	"github.com/BenDutton/gh-sks/internal/check"
 	"github.com/BenDutton/gh-sks/internal/config"
 	"github.com/BenDutton/gh-sks/internal/keycache"
@@ -780,7 +781,7 @@ func until(now, t time.Time) string {
 func activeKeysByGitHubUser(data []byte, now time.Time) map[string]int {
 	counts := map[string]int{}
 	for _, line := range strings.Split(string(keycache.Active(data, now)), "\n") {
-		if ignoredBySSHD(line) {
+		if ignoredBySSHD(line) || !validKey(line) {
 			continue
 		}
 		if _, user, _, ok, err := keycache.ParseLine(line); ok && err == nil {
@@ -793,6 +794,15 @@ func activeKeysByGitHubUser(data []byte, now time.Time) map[string]int {
 // ignoredBySSHD reports whether sshd skips line when reading the keys
 // 'gh-sks keys' prints: blank lines and comments. A commented-out key does
 // not authorize logins, and a comment is not a stray key.
+// validKey reports whether line holds a well-formed SSH public key: base64
+// key data carrying the key type named before it. sshd rejects anything
+// else, so a tagged line with mangled key data authorizes nothing and must
+// not count as a cached key.
+func validKey(line string) bool {
+	_, err := attribution.Fingerprint(line)
+	return err == nil
+}
+
 func ignoredBySSHD(line string) bool {
 	line = strings.TrimSpace(line)
 	return line == "" || strings.HasPrefix(line, "#")
@@ -831,7 +841,7 @@ func (r *Report) checkUnconfiguredCache(opts Options, mappings []config.Mapping,
 		counts := map[string]int{}
 		untagged := 0
 		for _, line := range strings.Split(string(keycache.Active(data, r.Now)), "\n") {
-			if ignoredBySSHD(line) {
+			if ignoredBySSHD(line) || !validKey(line) {
 				continue
 			}
 			_, gh, _, ok, err := keycache.ParseLine(line)

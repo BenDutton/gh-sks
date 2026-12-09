@@ -152,8 +152,8 @@ func findMapping(t *testing.T, r *Report, gh string) Mapping {
 
 func TestHealthy(t *testing.T) {
 	f := newFixture(t, "alice octocat\nalice defunkt\nbob octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\nssh-rsa B github:defunkt\n")
-	f.cache(t, "bob", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\nssh-rsa AAAAB3NzaC1yc2FC github:defunkt\n")
+	f.cache(t, "bob", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(5*time.Minute, map[string]*syncstate.User{
 		"octocat": ok(5*time.Minute, 1),
 		"defunkt": ok(5*time.Minute, 1),
@@ -175,7 +175,7 @@ func TestHealthy(t *testing.T) {
 // the cached keys really are from recorded fetch times.
 func TestGitHubUnreachableKeepsCachedKeysButFlagsStaleness(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	st := synced(5*time.Minute, map[string]*syncstate.User{
 		"octocat": {Result: syncstate.ResultError, LastAttempt: *at(5 * time.Minute), LastSuccess: at(3 * time.Hour), Error: "dial tcp: i/o timeout"},
 	}, "github octocat: dial tcp: i/o timeout")
@@ -217,7 +217,7 @@ func TestBeforeFirstSync(t *testing.T) {
 
 func TestMappingProblems(t *testing.T) {
 	f := newFixture(t, "alice octocat\nalice ghost\nalice empty\nalice newbie\nbob octocat\nnobody octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.opts.LookupUser = func(name string) error {
 		if name == "nobody" {
 			return user.UnknownUserError(name)
@@ -247,7 +247,7 @@ func TestMappingProblems(t *testing.T) {
 
 func TestStaleSync(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(2*time.Hour, map[string]*syncstate.User{"octocat": ok(2*time.Hour, 1)}))
 	r := Check(context.Background(), f.opts)
 	assertProblem(t, r, "Last sync ran 2h0m ago")
@@ -259,7 +259,7 @@ func TestStaleSync(t *testing.T) {
 
 func TestTimerAndSSHDProblems(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 	f.timer = "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n"
 	f.service = "Result=exit-code\n"
@@ -284,7 +284,7 @@ func TestTimerAndSSHDProblems(t *testing.T) {
 
 func TestUncheckedWithoutRootOrSystemd(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 	f.opts.IsRoot = false
 	f.sysErr = errors.New("systemctl: not found")
@@ -349,7 +349,7 @@ func fixedClock() time.Time { return now }
 // is still due at that wall-clock time, now 5 minutes away.
 func TestNextRunReadsClocksTogether(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 	elapsed := time.Duration(0)
 	f.opts.Now = func() time.Time { return now.Add(elapsed) }
@@ -397,7 +397,7 @@ func TestMonotonicNow(t *testing.T) {
 // A hand-edited or truncated state file must produce a diagnostic, not a panic.
 func TestOKStateWithoutLastSuccess(t *testing.T) {
 	f := newFixture(t, "alice octocat\nalice empty\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{
 		"octocat": {Result: syncstate.ResultOK, LastAttempt: *at(time.Minute), Keys: 1},
 		"empty":   {Result: syncstate.ResultNoKeys, LastAttempt: *at(time.Minute)},
@@ -440,8 +440,8 @@ func TestExpiringGrants(t *testing.T) {
 		"alice octocat expires=2026-05-01T00:00:00Z\n"+ // older duplicate: latest expiry wins
 		"alice defunkt expires=2026-05-01T00:00:00Z\n"+ // expired grant
 		"bob temp expires=2026-06-01T11:00:00Z\n") // expired after the last sync cached it
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat expires=2026-07-01T00:00:00Z\n")
-	f.cache(t, "bob", "ssh-ed25519 T github:temp expires=2026-06-01T11:00:00Z\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat expires=2026-07-01T00:00:00Z\n")
+	f.cache(t, "bob", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5VA== github:temp expires=2026-06-01T11:00:00Z\n")
 	f.state(t, synced(5*time.Minute, map[string]*syncstate.User{"octocat": ok(5*time.Minute, 1)}))
 
 	r := Check(context.Background(), f.opts)
@@ -468,8 +468,8 @@ func TestExpiredGrantWithActiveCachedKeys(t *testing.T) {
 	// now is 2026-06-01T12:00:00Z; the config now expires the grant at 11:00,
 	// but the last sync cached keys with a later expiration and with none.
 	f := newFixture(t, "alice octocat expires=2026-06-01T11:00:00Z\nbob octocat expires=2026-06-01T11:00:00Z\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat expires=2026-07-01T00:00:00Z\n")
-	f.cache(t, "bob", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat expires=2026-07-01T00:00:00Z\n")
+	f.cache(t, "bob", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(2*time.Minute, map[string]*syncstate.User{"octocat": ok(2*time.Minute, 1)}))
 
 	r := Check(context.Background(), f.opts)
@@ -484,8 +484,8 @@ func TestExpiredGrantWithActiveCachedKeys(t *testing.T) {
 
 func TestPartiallyMissingCachedKeys(t *testing.T) {
 	f := newFixture(t, "alice octocat\nbob octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
-	f.cache(t, "bob", "ssh-ed25519 A github:octocat\nssh-rsa B github:octocat\nssh-ed25519 C github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
+	f.cache(t, "bob", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\nssh-rsa AAAAB3NzaC1yc2FC github:octocat\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5Qw== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 3)}))
 
 	r := Check(context.Background(), f.opts)
@@ -527,7 +527,7 @@ func holdLock(t *testing.T, path string) (release func()) {
 func partialFixture(t *testing.T) *fixture {
 	f := newFixture(t, "alice octocat\n")
 	f.opts.Paths.CacheLock = filepath.Join(t.TempDir(), "cache.lock")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 2)}))
 	return f
 }
@@ -622,8 +622,8 @@ func TestStatusDoesNotTouchSyncLock(t *testing.T) {
 
 func TestUnconfiguredCachedGrants(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\nssh-rsa B github:defunkt\nssh-ed25519 MANUAL someone@laptop\n")
-	f.cache(t, "carol", "ssh-ed25519 C github:ghost\nssh-ed25519 D github:ghost expires=2026-05-01T00:00:00Z\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\nssh-rsa AAAAB3NzaC1yc2FC github:defunkt\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5TUFOVUFM someone@laptop\n")
+	f.cache(t, "carol", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5Qw== github:ghost\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5RA== github:ghost expires=2026-05-01T00:00:00Z\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 
 	r := Check(context.Background(), f.opts)
@@ -679,9 +679,9 @@ func TestStatusRejectsFIFOCacheLock(t *testing.T) {
 
 func TestSurplusCachedKeys(t *testing.T) {
 	f := newFixture(t, "alice octocat\nbob ghost\ncarol empty\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\nssh-rsa OLD github:octocat\n")
-	f.cache(t, "bob", "ssh-ed25519 G github:ghost\n")
-	f.cache(t, "carol", "ssh-ed25519 E github:empty\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\nssh-rsa AAAAB3NzaC1yc2FPTEQ= github:octocat\n")
+	f.cache(t, "bob", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5Rw== github:ghost\n")
+	f.cache(t, "carol", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5RQ== github:empty\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{
 		"octocat": ok(time.Minute, 1),
 		"ghost":   {Result: syncstate.ResultNotFound, LastAttempt: *at(time.Minute)},
@@ -800,8 +800,8 @@ func TestBinaryAccessThroughSymlinks(t *testing.T) {
 func TestCacheAccessForServiceAccount(t *testing.T) {
 	f := newFixture(t, "alice octocat\nbob octocat\n")
 	openTree(t, f.opts.Paths.CacheDir)
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
-	f.cache(t, "bob", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
+	f.cache(t, "bob", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	if err := os.Chmod(filepath.Join(f.opts.Paths.CacheDir, "bob"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -826,7 +826,7 @@ func TestCacheAccessForServiceAccount(t *testing.T) {
 func TestCacheDirectoryNeedsRead(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
 	openTree(t, f.opts.Paths.CacheDir)
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 	f.opts.ServiceAccount = func() (*Account, error) { return nobody, nil }
 	if err := os.Chmod(f.opts.Paths.CacheDir, 0o711); err != nil {
@@ -840,7 +840,7 @@ func TestCacheDirectoryNeedsRead(t *testing.T) {
 // its timestamps shown as being in the future.
 func TestReportTimeTakenAfterLockWait(t *testing.T) {
 	f := partialFixture(t)
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\nssh-rsa B github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\nssh-rsa AAAAB3NzaC1yc2FC github:octocat\n")
 	var mu sync.Mutex
 	clock := now
 	f.opts.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
@@ -894,7 +894,7 @@ func TestExpiredGrantKeepsFetchHistory(t *testing.T) {
 // must not make status claim the user is missing.
 func TestUnverifiedLinuxUser(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 	f.opts.LookupUser = func(string) error { return errors.New("getent passwd: exit status 1") }
 
@@ -952,8 +952,8 @@ func TestAccountLookupsRunOutsideCacheLock(t *testing.T) {
 	if err := os.WriteFile(f.opts.Paths.CacheLock, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
-	f.cache(t, "bob", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
+	f.cache(t, "bob", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 	lockFree := func(who string) {
 		fd, err := syscall.Open(f.opts.Paths.CacheLock, syscall.O_RDONLY, 0)
@@ -984,7 +984,7 @@ func TestAccountLookupsRunOutsideCacheLock(t *testing.T) {
 func TestServiceAccountLookupFailures(t *testing.T) {
 	setupFixture := func(t *testing.T) *fixture {
 		f := newFixture(t, "alice octocat\n")
-		f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+		f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 		f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 		f.opts.CheckBinary = nil // the default, which uses the account
 		f.opts.Paths.Binary = os.Args[0]
@@ -1017,7 +1017,7 @@ func TestServiceAccountLookupFailures(t *testing.T) {
 // key must not count as cached, and a comment is not a stray key.
 func TestCacheComments(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "# keys for alice\n  # ssh-ed25519 A github:octocat\n#ssh-rsa B github:octocat\n")
+	f.cache(t, "alice", "# keys for alice\n  # ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n#ssh-rsa AAAAB3NzaC1yc2FC github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 
 	r := Check(context.Background(), f.opts)
@@ -1054,7 +1054,7 @@ func TestPubkeyAuthIssues(t *testing.T) {
 // when AuthorizedKeysCommand is set correctly.
 func TestPubkeyAuthenticationDisabled(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 	f.sshdT["alice"] += "pubkeyauthentication no\n"
 
@@ -1067,7 +1067,7 @@ func TestPubkeyAuthenticationDisabled(t *testing.T) {
 // reports it.
 func TestUnreadableUnmappedCacheEntry(t *testing.T) {
 	f := newFixture(t, "alice octocat\n")
-	f.cache(t, "alice", "ssh-ed25519 A github:octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5QQ== github:octocat\n")
 	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 1)}))
 	// A sparse file over keycache.MaxEntrySize cannot be read, even as root.
 	if err := os.WriteFile(filepath.Join(f.opts.Paths.CacheDir, "dave"), nil, 0o644); err != nil {
@@ -1115,5 +1115,21 @@ func TestBinaryAccessDotDotAfterSymlink(t *testing.T) {
 	}
 	if got := binaryAccessIssues(path, nobody); len(got) != 1 || !strings.Contains(got[0], "cannot traverse "+acctReal(deep)) {
 		t.Errorf("0700 directory left through '..': %q", got)
+	}
+}
+
+// sshd rejects a key whose data is mangled, even when gh-sks's tag is
+// intact, so status must not count it as cached.
+func TestMalformedCachedKey(t *testing.T) {
+	f := newFixture(t, "alice octocat\n")
+	f.cache(t, "alice", "ssh-ed25519 not-base64!! github:octocat\nssh-rsa AAAAC3NzaC1lZDI1NTE5 github:octocat\nssh-ed25519 junk github:defunkt\n")
+	f.state(t, synced(time.Minute, map[string]*syncstate.User{"octocat": ok(time.Minute, 2)}))
+
+	r := Check(context.Background(), f.opts)
+	assertProblem(t, r, "alice <- octocat: 2 key(s) on GitHub but none cached")
+	for _, p := range r.Problems {
+		if strings.Contains(p, "defunkt") {
+			t.Errorf("malformed key reported as still authorizing logins: %q", p)
+		}
 	}
 }
