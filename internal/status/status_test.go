@@ -1055,3 +1055,40 @@ func TestUnreadableUnmappedCacheEntry(t *testing.T) {
 	r := Check(context.Background(), f.opts)
 	assertProblem(t, r, "Cannot read cached keys for dave, which no mapping covers")
 }
+
+// The kernel follows a symlink before applying a later "..", and looking up
+// ".." needs search permission on the directory it leaves. Cleaning the
+// path lexically would check a different file, or none at all.
+func TestBinaryAccessDotDotAfterSymlink(t *testing.T) {
+	root := t.TempDir()
+	openTree(t, root)
+	deep := filepath.Join(root, "x", "y")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "x", "gh-sks")
+	write(t, bin, "#!/bin/sh\n")
+	if err := os.Chmod(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(deep, filepath.Join(root, "a", "link")); err != nil {
+		t.Fatal(err)
+	}
+	// a/link/../gh-sks is x/y/../gh-sks = x/gh-sks; lexically it would be
+	// a/gh-sks, which does not exist.
+	path := root + "/a/link/../gh-sks"
+	acctReal := func(p string) string { r, _ := filepath.EvalSymlinks(p); return r }
+	if final, blocked, ok := nobody.reach(path); !ok || blocked != "" || final != acctReal(bin) {
+		t.Fatalf("reach(%s) = %q, %q, %v; want %s", path, final, blocked, ok, bin)
+	}
+
+	if err := os.Chmod(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := binaryAccessIssues(path, nobody); len(got) != 1 || !strings.Contains(got[0], "cannot traverse "+acctReal(deep)) {
+		t.Errorf("0700 directory left through '..': %q", got)
+	}
+}

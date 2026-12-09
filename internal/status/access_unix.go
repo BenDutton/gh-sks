@@ -90,28 +90,34 @@ func (acct *Account) dirHint(p setup.Paths, dir string, perm os.FileMode) string
 // or the first directory acct cannot traverse. ok is false when the path
 // cannot be resolved at all, which other checks report.
 func (acct *Account) reach(path string) (final, blocked string, ok bool) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", "", false
+	// Not filepath.Abs: it cleans "link/.." away lexically, but the kernel
+	// follows link first and then takes ".." from the link's target.
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", "", false
+		}
+		path = wd + "/" + path
 	}
-	todo := strings.Split(abs, "/")
+	todo := strings.Split(path, "/")
 	cur := "/"
 	for links := 0; len(todo) > 0; {
 		c := todo[0]
 		todo = todo[1:]
-		switch c {
-		case "", ".":
-			continue
-		case "..":
-			cur = filepath.Dir(cur)
+		if c == "" || c == "." {
 			continue
 		}
+		// Looking up any name in cur, ".." included, needs search on it.
 		fi, err := os.Stat(cur)
 		if err != nil {
 			return "", "", false
 		}
 		if !acct.allows(fi, permSearch) {
 			return "", cur, true
+		}
+		if c == ".." {
+			cur = filepath.Dir(cur) // cur is physical, so this is too
+			continue
 		}
 		next := filepath.Join(cur, c)
 		li, err := os.Lstat(next)
